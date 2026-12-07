@@ -1,0 +1,13 @@
+# Python 3.12.14. Install the CUDA 12.8 PyTorch wheels as described in README.md.
+# mjlab checkout 0fb8a681136be94ffc636a3dd423cabb97d91f10 (v1.6.0).
+torch==2.10.0+cu128
+torchvision==0.25.0+cu128
+mjlab==1.6.0
+mujoco==3.11.0
+mujoco-warp==3.11.0
+warp-lang==1.14.0
+numpy==2.4.2
+triton==3.6.0
+tensordict==0.11.0
+matplotlib==3.10.8
+pillow==12.2.0

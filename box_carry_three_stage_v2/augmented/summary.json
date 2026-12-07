@@ -1,0 +1,140 @@
+{
+  "variant": "augmented",
+  "layout": "augmented/<stage>/train/*.npz",
+  "canonical_layout": "augmented/<stage>/train/*.npz",
+  "manifest_rows": 1036,
+  "stage_counts": {
+    "01_approach_lift": 156,
+    "02_carry_move": 501,
+    "03_lower_place": 343,
+    "04_locomotion": 30,
+    "05_stand_up": 6
+  },
+  "split_counts": {
+    "train": 1036
+  },
+  "classes": [
+    {
+      "stage": "01_approach_lift",
+      "variant": "augmented",
+      "clips": 156,
+      "source_captures": 110,
+      "minutes": 14.49,
+      "splits": {
+        "train": 156
+      }
+    },
+    {
+      "stage": "02_carry_move",
+      "variant": "augmented",
+      "clips": 501,
+      "source_captures": 184,
+      "minutes": 63.214,
+      "splits": {
+        "train": 501
+      }
+    },
+    {
+      "stage": "03_lower_place",
+      "variant": "augmented",
+      "clips": 343,
+      "source_captures": 174,
+      "minutes": 21.43,
+      "splits": {
+        "train": 343
+      }
+    },
+    {
+      "stage": "04_locomotion",
+      "variant": "augmented",
+      "clips": 30,
+      "source_captures": 30,
+      "minutes": 2.608,
+      "splits": {
+        "train": 30
+      }
+    },
+    {
+      "stage": "05_stand_up",
+      "variant": "augmented",
+      "clips": 6,
+      "source_captures": 6,
+      "minutes": 15.578,
+      "splits": {
+        "train": 6
+      }
+    }
+  ],
+  "npz_payload": "self-contained NPZ files",
+  "root": "/home/daji/Xukuan/Academic/Carry_Box_AMP/box_carry_three_stage_v2",
+  "init_cleanup": {
+    "trimmed_clips": 179,
+    "removed_frames": 27596,
+    "removed_seconds": 551.92,
+    "per_stage_variant": {
+      "01_approach_lift/source": 102,
+      "01_approach_lift/augmented": 77
+    },
+    "settings": {
+      "roll_threshold_rad": 0.9,
+      "hand_separation_m": 0.85,
+      "minimum_spread_s": 0.2,
+      "minimum_contact_s": 0.12,
+      "minimum_initial_tail_s": 0.08,
+      "minimum_peak_roll_rad": 1.15,
+      "maximum_root_excursion_m": 0.15,
+      "maximum_box_excursion_m": 0.05,
+      "settled_roll_rad": 0.65,
+      "settled_separation_m": 0.75,
+      "settled_roll_speed_rad_s": 1.5,
+      "settled_window_s": 0.2
+    },
+    "report": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_init_cleanup_20261111",
+    "backup": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_init_cleanup_20261111/backup",
+    "source_index": "start_frame is floor of exact source_frame_index[0]; start_frame_exact preserves the fractional source index"
+  },
+  "terminal_init_cleanup": {
+    "audited_clips": 2246,
+    "retained_clips": 2246,
+    "trimmed_clips": 266,
+    "quarantined_clips": 0,
+    "trimmed_by_stage_variant": {
+      "03_lower_place/source": 140,
+      "03_lower_place/augmented": 126
+    },
+    "removed_frames": 9777,
+    "removed_seconds": 195.54,
+    "overlapping_recovery_clips": 115,
+    "endpoint_reasons": {
+      "arm_clearance_limit_during_recovery": 57,
+      "near_upright_during_overlap": 59,
+      "near_upright_before_init": 150
+    },
+    "report": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111",
+    "backup": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111/backup",
+    "policy": "keep_as_much_recovery_as_possible_before_visible_arm_spread",
+    "settings": {
+      "full_roll_rad": 0.9,
+      "full_hand_separation_m": 0.85,
+      "partial_roll_rad": 0.5,
+      "partial_hand_separation_m": 0.58,
+      "minimum_event_s": 0.06,
+      "minimum_contact_s": 0.12,
+      "roll_rate_rad_s": 0.25,
+      "separation_rate_m_s": 0.08,
+      "minimum_roll_increase_rad": 0.13,
+      "minimum_separation_increase_m": 0.08,
+      "maximum_box_displacement_m": 0.035,
+      "retained_recovery_tilt_deg": 25.0,
+      "overlap_max_bilateral_outward_roll_rad": 0.75,
+      "overlap_max_hand_separation_m": 0.72,
+      "overlap_max_hand_height_relative_pelvis_m": 0.02
+    },
+    "source_boundaries": "source_frame_index is authoritative; end_frame_exclusive=floor(last retained source index)+1; end_frame_exclusive_exact is the next 50 Hz source-grid index"
+  },
+  "recovery_status_counts": {
+    "near_upright_without_stable_window": 92,
+    "partial_recovery_before_init": 34,
+    "stable_upright": 217
+  }
+}
