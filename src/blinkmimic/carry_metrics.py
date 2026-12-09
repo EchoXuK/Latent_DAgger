@@ -14,11 +14,17 @@ class CarryStageStats:
         "angular_velocity_rad_s": "e_box_angvel",
     }
 
-    def __init__(self, motion, num_envs, device):
+    def __init__(self, motion, num_envs, device, action_metrics=False):
         self.motion = motion
         self.totals = torch.zeros((num_envs, 3 + len(self.errors)), device=device)
         self.failed = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self.depth_swap = None
+        self.commands = torch.zeros(num_envs, 2, device=device, dtype=torch.long) if action_metrics else None
+
+    def add_commands(self, worlds, raw, alive):
+        if self.commands is not None:
+            self.commands[worlds, 0] += ((raw.abs() > 20) & alive[:, None]).sum(-1)
+            self.commands[worlds, 1] += alive.long() * raw.shape[-1]
 
     def add(self, out, alive):
         self.failed |= alive & out["term"]

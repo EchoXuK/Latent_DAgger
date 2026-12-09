@@ -77,7 +77,7 @@ def record(a):
     env = TrackingSim(make_sim(robot), n, robot, motion, mdp, dev, eval_mode=True)
     camera = CarryCamera(env) if tri else None
     world_variant = wc.get("tri_variant", "original")
-    expanded = tri and world_variant == "expanded"
+    expanded = tri and world_variant in ("expanded", "direct_body")
     if tri:
         pi = TriLatentPolicy(hist, cfg.get("tri_variant", "original"))
         # A separately saved WM uses its own encoders and running statistics.

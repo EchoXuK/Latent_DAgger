@@ -1,4 +1,4 @@
-"""Render paired MuJoCo rollouts, reference and aligned WM forecasts into a film per stage."""
+"""Render aligned MuJoCo rollouts, reference and WM forecasts into a film per stage."""
 import argparse
 import csv
 import io
@@ -206,33 +206,47 @@ def caption(image, xy, string, size, color=INK):
     ImageDraw.Draw(image).text(xy, string, font=FONT[size], fill=color, anchor="lm")
 
 
-def template(stage, number, total, name, left, right, has_box, right_failed, elevation):
-    sheet = Image.new("RGB", (2 * W, TOP + H + BOTTOM), (247, 248, 246))
+def template(stage, number, total, name, left, right, has_box, right_failed, elevation, final=None, scores=None):
+    runs = (left, right) if final is None else (left, right, final)
+    width = W * len(runs)
+    sheet = Image.new("RGB", (width, TOP + H + BOTTOM), (247, 248, 246))
     d = ImageDraw.Draw(sheet)
-    d.rectangle((0, 0, 2 * W, 42), fill=(29, 42, 53))
+    d.rectangle((0, 0, width, 42), fill=(29, 42, 53))
     caption(sheet, (22, 20), STAGE_LABELS[stage], 25, (248, 250, 251))
     caption(sheet, (222, 21), f"{number:02d} / {total:02d}    {name.split('/')[-1]}", 17, (204, 215, 222))
-    caption(sheet, (2 * W - 397, 21), "右侧失败样本" if right_failed else "右侧成功样本", 17, (230, 238, 241))
-    caption(sheet, (2 * W - 177, 21), f"{elevation:g}° 俯视跟踪  ·  1×", 17, (230, 238, 241))
-    for i, (label, mark, run) in enumerate((("BlinkMimic 强基线", "97.6%", left),
-                                            ("三路潜变量策略", "84.2%", right))):
+    anchor = "右侧" if final is None else "最佳 A "
+    caption(sheet, (width - 397, 21), anchor + ("失败样本" if right_failed else "成功样本"), 17, (230, 238, 241))
+    caption(sheet, (width - 177, 21), f"{elevation:g}° 俯视跟踪  ·  1×", 17, (230, 238, 241))
+    labels = ("BlinkMimic 强基线", "三路潜变量策略") if final is None else (
+        "BlinkMimic 强基线 B", "本体直连 A · 已测最佳", "本体直连 A · 末轮")
+    for i, (label, run) in enumerate(zip(labels, runs)):
         x = i * W + 22
         caption(sheet, (x, 66), label, 25)
         wm_source = "（同次训练末轮）" if run.meta["world_iteration"] != run.meta["actor_iteration"] else ""
         caption(sheet, (x, 96), f"策略 #{int(run.meta['actor_iteration']):,}    ·    WM #{int(run.meta['world_iteration']):,}{wm_source}", 17, MUTED)
-        caption(sheet, (x + W - 180, 76), f"历史全库  {mark}", 17, MUTED)
+        if scores is None and final is None:
+            mark = ("97.6%", "84.2%")[i]
+            caption(sheet, (x + W - 180, 76), f"历史全库  {mark}", 17, MUTED)
+        else:
+            n = len(run.meta["names"])
+            count = scores[i] if scores is not None else int((~run.failed).sum())
+            source = "全库" if scores is not None else "录制"
+            caption(sheet, (x + W - 240, 76), f"{source}  {count:,}/{n:,}  ({count/n:.1%})", 17, MUTED)
     y = TOP + H + 65
     for x, color, label in ((22, INK, "机器人本体"), (205, GREEN, "参考虚影"),
                             (388, BLUE, f"WM 预测虚影  ·  {int(right.meta['horizon'])} 步 / {int(right.meta['horizon']) * .02:.2f} s")):
         d.rounded_rectangle((x, y-6, x+15, y+6), radius=3, fill=color)
         caption(sheet, (x + 24, y), label, 17)
-    d.line((0, TOP + H + 45, 2 * W, TOP + H + 45), fill=(214, 223, 225))
-    d.line((W, 43, W, TOP - 1), fill=(205, 215, 219))
+    d.line((0, TOP + H + 45, width, TOP + H + 45), fill=(214, 223, 225))
+    for edge in range(W, width, W):
+        d.line((edge, 43, edge, TOP - 1), fill=(205, 215, 219))
     if has_box:
         d.rounded_rectangle((W + 22, y - 6, W + 37, y + 6), radius=3, fill=(176, 113, 53))
         caption(sheet, (W + 47, y), "箱体  ·  尺寸、姿态与支撑面来自本条动作", 17, MUTED)
     else:
         caption(sheet, (W + 22, y), "原始动作无箱体", 17, MUTED)
+    if final is right:
+        caption(sheet, (2 * W + 22, y), "最佳与末轮为同一检查点", 17, MUTED)
     return np.asarray(sheet).copy()
 
 
@@ -243,7 +257,7 @@ def timeline(end):
     return ticks
 
 
-def add_chapters(video, final, rows):
+def add_chapters(video, final, rows, anchor="右侧"):
     # H.264 frames are stream-copied. Chapter boundaries use the output frame clock.
     with tempfile.TemporaryDirectory(dir=final.parent) as folder:
         metadata = Path(folder) / "chapters.txt"
@@ -251,7 +265,7 @@ def add_chapters(video, final, rows):
         parts = [";FFMETADATA1"]
         for _, index, name, t0, t1, _, success, *_ in rows:
             status = "成功" if success else "失败"
-            parts.append(f"[CHAPTER]\nTIMEBASE=1/{FPS}\nSTART={round(t0*FPS)}\nEND={round(t1*FPS)}\ntitle={index:02}  右侧{status}  {name.split('/')[-1]}")
+            parts.append(f"[CHAPTER]\nTIMEBASE=1/{FPS}\nSTART={round(t0*FPS)}\nEND={round(t1*FPS)}\ntitle={index:02}  {anchor}{status}  {name.split('/')[-1]}")
         metadata.write_text("\n".join(parts) + "\n", encoding="utf-8")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-f", "ffmetadata",
                         "-i", str(metadata), "-map", "0:v", "-map_chapters", "1", "-c", "copy",
@@ -268,7 +282,8 @@ def compose(sheet, panels, runs, clip, times, playing, reference_steps):
         progress = min(1., step / reference_steps)
         cv2.line(image, (x, TOP + H - 2), (x + W - 1, TOP + H - 2), (200, 209, 213), 3)
         cv2.line(image, (x, TOP + H - 2), (x + int((W - 1) * progress), TOP + H - 2), (67, 105, 122), 3)
-    image[TOP:TOP + H, W-1:W+1] = (190, 201, 207)
+    for edge in range(W, W * len(runs), W):
+        image[TOP:TOP + H, edge-1:edge+1] = (190, 201, 207)
     pil = Image.fromarray(image)
     y = TOP + H + 21
     for side, (run, step) in enumerate(zip(runs, times)):
@@ -282,13 +297,13 @@ def compose(sheet, panels, runs, clip, times, playing, reference_steps):
     return pil
 
 
-def render_group(view, runs, ids, stage, output, preview=False):
-    left, right = runs
+def render_group(view, runs, ids, stage, output, preview=False, scores=None):
+    left, right = runs[:2]
     meta = right.meta
     final = output / (stage + ".mp4")
     partial = final.with_suffix(".partial.mp4")
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{W * 2}x{TOP + H + BOTTOM}", "-r", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
+           "-s", f"{W * len(runs)}x{TOP + H + BOTTOM}", "-r", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
            "-threads", "5", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(partial)]
     rows, written = [], 0
     encoder = None if preview else subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -298,25 +313,25 @@ def render_group(view, runs, ids, stage, output, preview=False):
             start, ref_steps = int(meta["starts"][clip]), int(meta["lengths"][clip]) - 1
             scene = meta["scenes"][clip]
             view.set_scene(scene, right.reference[start])
-            camera = [angles(view, run, clip, scene[1:4] if scene[0] else None) for run in runs]
+            camera = {run: angles(view, run, clip, scene[1:4] if scene[0] else None) for run in dict.fromkeys(runs)}
             last = [int(run.steps[clip]) for run in runs]
             end = max(last)
             sheet = template(stage, number, len(ids), name, left, right, bool(scene[0]), right.failed[clip],
-                             -view.cam.elevation)
+                             -view.cam.elevation, final=runs[2] if len(runs) == 3 else None, scores=scores)
             ticks = [min(end, max(2, min(last) // 2))] if preview else timeline(end)
-            old, panels = [-1, -1], [None, None]
+            old, panels = {}, {}
             print(f"{stage} {number}/{len(ids)} {name} frames={len(ticks)}", flush=True)
             for step in ticks:
                 times = [min(step, t) for t in last]
-                # Both panels share the zoom while active. An ended panel holds its terminal framing.
-                zoom = max(cam[1][t] for cam, t in zip(camera, times))
-                for side, (run, t) in enumerate(zip(runs, times)):
-                    if t == old[side]:
+                # Active panels share the zoom. Each ended panel holds its terminal framing.
+                zoom = max(camera[run][1][t] for run, t in zip(runs, times))
+                for run, t in zip(runs, times):
+                    if t == old.get(run):
                         continue
                     k = start + t
-                    panels[side] = view.picture(run.real[k], run.reference[k], run.forecast[k], camera[side][0][t], zoom)
-                    old[side] = t
-                image = compose(sheet, panels, runs, clip, times, step, ref_steps)
+                    panels[run] = view.picture(run.real[k], run.reference[k], run.forecast[k], camera[run][0][t], zoom)
+                    old[run] = t
+                image = compose(sheet, [panels[run] for run in runs], runs, clip, times, step, ref_steps)
                 if preview:
                     image.save(output / (stage + ".png"))
                     return
@@ -326,14 +341,14 @@ def render_group(view, runs, ids, stage, output, preview=False):
                 encoder.stdin.write(payload)
             count = len(ticks) + HOLD
             rows.append((stage, number, name, written / FPS, (written + count) / FPS,
-                         int(not left.failed[clip]), int(not right.failed[clip]), last[0]/50, last[1]/50, ref_steps/50))
+                         *(int(not run.failed[clip]) for run in runs), *(t/50 for t in last), ref_steps/50))
             written += count
     finally:
         if encoder is not None:
             encoder.stdin.close()
             if encoder.wait():
                 raise RuntimeError(f"ffmpeg failed for {stage}")
-    add_chapters(partial, final, rows)
+    add_chapters(partial, final, rows, anchor="最佳 A " if len(runs) == 3 else "右侧")
     return rows
 
 
@@ -342,6 +357,8 @@ def main():
     p.add_argument("left", type=Path)
     p.add_argument("right", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--final", type=Path, help="append the last policy as a third column; select clips by the middle policy")
+    p.add_argument("--success-counts", type=int, nargs="+", help="formal full-library successes in column order")
     p.add_argument("--mesh-dir", type=Path, default=CARRY_ASSET.parent / "meshes")
     p.add_argument("--elevation", type=float, default=45, help="downward tracking angle from horizontal, in degrees")
     p.add_argument("--seed", type=int, default=20261206)
@@ -349,10 +366,18 @@ def main():
     p.add_argument("--preview", action="store_true")
     a = p.parse_args()
     cv2.setNumThreads(1)
-    runs = Run(a.left), Run(a.right)
-    for key in ("names", "starts", "lengths", "scenes", "horizon"):
-        if not np.array_equal(runs[0].meta[key], runs[1].meta[key]):
-            raise ValueError(f"Rollout mismatch: {key}")
+    paths = [a.left.resolve(), a.right.resolve()]
+    if a.final:
+        paths.append(a.final.resolve())
+    recordings = {path: Run(path) for path in dict.fromkeys(paths)}
+    runs = [recordings[path] for path in paths]
+    for run in runs[1:]:
+        for key in ("names", "stages", "starts", "lengths", "scenes", "horizon"):
+            if not np.array_equal(runs[0].meta[key], run.meta[key]):
+                raise ValueError(f"Rollout mismatch: {key}")
+    if a.success_counts is not None and (len(a.success_counts) != len(runs)
+                                         or any(not 0 <= n <= len(runs[0].failed) for n in a.success_counts)):
+        p.error("provide one full-library success count per column")
     a.output.mkdir(parents=True, exist_ok=True)
     selected = select(runs[1].meta["stages"], runs[1].failed, np.random.default_rng(a.seed))
     if not 0 < a.elevation <= 90:
@@ -362,13 +387,17 @@ def main():
         for stage, ids in selected.items():
             if a.stage and a.stage != stage:
                 continue
-            rows = render_group(view, runs, ids, stage, a.output, a.preview)
+            rows = render_group(view, runs, ids, stage, a.output, a.preview, a.success_counts)
             if rows:
-                with (a.output / (stage + ".csv")).open("w", newline="", encoding="utf-8-sig") as f:
+                csv_path = a.output / (stage + ".csv")
+                pending = csv_path.with_suffix(".csv.tmp")
+                with pending.open("w", newline="", encoding="utf-8-sig") as f:
                     w = csv.writer(f)
-                    w.writerow(("stage", "number", "clip", "video_from_s", "video_to_s", "baseline_success",
-                                "new_success", "baseline_end_s", "new_end_s", "reference_s"))
+                    columns = ("baseline", "best", "final") if a.final else ("baseline", "new")
+                    w.writerow(("stage", "number", "clip", "video_from_s", "video_to_s",
+                                *(c + "_success" for c in columns), *(c + "_end_s" for c in columns), "reference_s"))
                     w.writerows(rows)
+                pending.replace(csv_path)
     finally:
         view.close()
 

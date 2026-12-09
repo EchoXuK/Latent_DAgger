@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import math
+import itertools
 import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -16,7 +17,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 parser = argparse.ArgumentParser()
 parser.add_argument("--task", choices=("tracking", "box_carry"), default="tracking")
 parser.add_argument("--policy_mode", choices=("legacy", "tri_latent"), default="legacy")
-parser.add_argument("--tri_variant", choices=("original", "expanded"), help="three-latent architecture (inherited on resume)")
+parser.add_argument("--tri_variant", choices=("original", "expanded", "direct_body"), help="carry architecture (inherited on resume)")
 parser.add_argument("--tri_actor_input", choices=("residual", "reencoded"),
                     help="expanded actor imagination input (inherited on resume)")
 parser.add_argument("--carry_nconmax", type=int, help="pooled contact slots per parallel carry world (checked during collection)")
@@ -32,8 +33,12 @@ parser.add_argument("--hist", type=int, default=10)
 parser.add_argument("--wm_window", type=int, default=8)
 parser.add_argument("--wm_batches", type=int, default=10)
 parser.add_argument("--actor_updates", type=int, default=None,
-                    help="actor updates per collection iteration after WM warm-up, evenly interleaved with --wm_batches; "
-                         "the critic fits the final imagined batch once per collection iteration (default 1, inherited on resume)")
+                    help="actor updates per collection iteration after WM warm-up, evenly interleaved with --wm_batches "
+                         "(default 1, inherited on resume)")
+parser.add_argument("--critic_cadence", choices=("collection", "actor"),
+                    help="fit the critic on each collection's last rollout or after each actor (default collection, inherited on resume)")
+parser.add_argument("--wrist_sampling", choices=("native", "uniform", "importance", "balanced"),
+                    help="expanded tri-latent wrist supervision (default native, inherited on resume)")
 parser.add_argument("--wm_batch", type=int, default=2048)
 parser.add_argument("--pi_batch", type=int, default=4096)
 parser.add_argument("--lr", type=float, default=2e-4)
@@ -130,10 +135,16 @@ parser.add_argument("--cuda_graph", action="store_true",
                     help="systems: capture one world-model update and one policy + critic update (forward, backward, optimizer, "
                          "EMA) as CUDA graphs once the replay buffer is full, then replay them (needs --no_sync --fused_adam)")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000)
+parser.add_argument("--full_at_updates", type=int, nargs="+", default=(),
+                    help="save full checkpoints at successful actor updates, stopping at the final requested update (one actor per collection)")
 parser.add_argument("--ckpt_every", type=int, default=2000)
-parser.add_argument("--ckpt_light", action="store_true", help="periodic checkpoints hold only the deployed policy (what the evaluators read), are written by a background thread, and last.pt is written only at the end (checkpoint I/O off the training clock)")
+parser.add_argument("--ckpt_light", action="store_true", help="periodic checkpoints hold only the deployed policy (what the evaluators read), are written by a background thread, and full checkpoints follow --full_at_updates, --rolling_full and the run end")
+parser.add_argument("--rolling_full", action="store_true",
+                    help="also atomically refresh full last.pt at each timed policy checkpoint")
 parser.add_argument("--ckpt_minutes", type=float, default=3.0, help="also checkpoint every n minutes of training wall-clock")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
+parser.add_argument("--throughput_every", type=int, default=0,
+                    help="benchmark only: synchronize and record real transition counts every N training iterations")
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
@@ -153,10 +164,6 @@ if args.actor_updates is None and not args.resume:
     args.actor_updates = 1
 if args.actor_updates is not None:
     validate_schedule(args.actor_updates)
-if TRI and (args.task != "box_carry" or args.goal_frames != 10 or args.depth_chunk < 1
-            or args.pi_ref_skip or args.wm_mirror or args.pi_ema or args.eprobe_share or args.collect_graph
-            or args.wm_opt != "adam" or args.pi_opt != "adam"):
-    parser.error("tri_latent uses the box_carry tri_latent preset (10 goal frames, separate Adam optimizers)")
 if args.task == "box_carry" and args.reset_masked:
     parser.error("box_carry updates per-world box geometry at reset; omit --reset_masked")
 if args.motion_dir:
@@ -193,25 +200,43 @@ if args.resume:
     if args.tri_variant is not None and args.tri_variant != saved_variant:
         parser.error(f"--resume uses --tri_variant {saved_variant}")
     args.tri_variant = saved_variant
-    if saved_variant == "expanded":
+    if saved_variant in ("expanded", "direct_body"):
         saved_input = ck["args"].get("tri_actor_input", "residual")
         if args.tri_actor_input is not None and args.tri_actor_input != saved_input:
             parser.error(f"--resume uses --tri_actor_input {saved_input}")
         args.tri_actor_input = saved_input
     if args.carry_nconmax is None:
         args.carry_nconmax = ck["args"].get("carry_nconmax")
+    if args.critic_cadence is None:
+        args.critic_cadence = ck["args"].get("critic_cadence")
+    if args.wrist_sampling is None:
+        args.wrist_sampling = ck["args"].get("wrist_sampling")
+args.critic_cadence = args.critic_cadence or "collection"
+args.wrist_sampling = args.wrist_sampling or "native"
 args.tri_variant = args.tri_variant or "original"
-EXPANDED = args.tri_variant == "expanded"
+DIRECT = args.tri_variant == "direct_body"
+EXPANDED = args.tri_variant in ("expanded", "direct_body")
+if TRI and (args.task != "box_carry" or args.goal_frames != 10 or args.depth_chunk < 1 or
+            args.pi_ref_skip or args.eprobe_share or args.collect_graph):
+    parser.error("incompatible sensor-policy task, reference or collection configuration")
+if TRI and not DIRECT and (args.pi_ema or args.wm_mirror or args.pi_opt != "adam" or args.wm_opt != "adam"):
+    parser.error("the historical tri-latent variants use their original optimizer and augmentation settings")
+if DIRECT and (args.wm_mirror not in (0., .5) or args.tri_actor_input not in (None, "reencoded")):
+    parser.error("direct_body uses reencoded feedback and supports paired half-batch mirror augmentation")
+if DIRECT and args.wm_mirror and args.wm_batch % 2:
+    parser.error("half-batch mirror augmentation needs an even --wm_batch")
 if EXPANDED:
     args.tri_actor_input = args.tri_actor_input or "reencoded"
 elif args.tri_actor_input is not None:
     parser.error("--tri_actor_input requires --tri_variant expanded")
 REENCODED = args.tri_actor_input == "reencoded"
+if args.wrist_sampling != "native" and not EXPANDED:
+    parser.error("--wrist_sampling requires the expanded tri-latent model")
 if args.carry_nconmax is not None and (not TRI or args.carry_nconmax < 1):
     parser.error("--carry_nconmax needs a positive capacity and the tri_latent carry collector")
 if EXPANDED and not TRI:
     parser.error("--tri_variant expanded requires --policy_mode tri_latent")
-if EXPANDED and args.buffer_steps < args.hist + args.wm_window - 1:
+if EXPANDED and not DIRECT and args.buffer_steps < args.hist + args.wm_window - 1:
     parser.error("expanded replay needs buffer_steps >= hist + wm_window - 1")
 
 robot = task_robot(args.robot, args.task)
@@ -244,7 +269,7 @@ if TRI:
     pi = TriLatentPolicy(Hh, args.tri_variant).to(dev)
     decoders = ReconstructionHeads(Hh, args.tri_variant).to(dev)
     fail_head = Critic(CRITIC_IN).to(dev)
-    vector_encoders = (pi.body_encoder, pi.priv_encoder)
+    vector_encoders = (pi.priv_encoder,) if DIRECT else (pi.body_encoder, pi.priv_encoder)
     wm_params = [p for module in (wm, *vector_encoders, pi.depth_encoder, decoders) for p in module.parameters()]
     actor_params = list(pi.actor.parameters())
 else:
@@ -268,11 +293,16 @@ adam_kw = lambda: {"fused": True, "capturable": True, "lr": torch.tensor(args.lr
 if args.wm_opt == "muon" or args.pi_opt == "muon":
     from blinkmimic.optim import MuonAdam
 if args.wm_opt == "muon":
-    opt_wm = MuonAdam(wm, [wm.net], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH)
+    wm_modules = nn.ModuleList([wm, *vector_encoders, pi.depth_encoder, decoders]) if DIRECT else wm
+    # Include the separated output Linear so the final hidden trunk matrix is still a Muon matrix.
+    wm_mlp = nn.Sequential(wm.net, wm.dynamics_head) if DIRECT else wm.net
+    opt_wm = MuonAdam(wm_modules, [wm_mlp], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH)
 else:
     opt_wm = torch.optim.Adam(wm_params, **adam_kw())
 if args.pi_opt == "muon":
-    opt_pi = MuonAdam(pi, [pi.enc, pi.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=args.fused_adam, capturable=GRAPH)
+    pi_module = pi.actor if DIRECT else pi
+    pi_mlps = [pi.actor] if DIRECT else [pi.enc, pi.dec]
+    opt_pi = MuonAdam(pi_module, pi_mlps, lr=args.lr, betas=(args.pi_beta1, 0.95), fused=args.fused_adam, capturable=GRAPH)
 elif TRI:
     opt_pi = torch.optim.AdamW(actor_params, betas=(.9, .95), weight_decay=0., **adam_kw())
 else:
@@ -288,6 +318,19 @@ if TRI:
     tri = TriLatentUpdates(pi, wm, decoders, fail_head, mdp, motion, normalize_xi, args)
 
 start_it, wall_offset, sim_steps = 0, 0.0, 0
+# Raw action components outside the command boundary / components seen, for real and imagined actions.
+budget_counts = torch.zeros(5, dtype=torch.long, device=dev)
+def count_commands(commands, index, valid=None):
+    with torch.no_grad():
+        outside = commands.detach().abs() > 20
+        if valid is not None:
+            outside = outside & valid[..., None]
+            size = valid.sum() * commands.shape[-1]
+        else:
+            size = commands.numel()
+        budget_counts[index].add_(outside.sum())
+        budget_counts[index + 1].add_(size)
+
 
 
 def load_opt_states(ck: dict):
@@ -330,6 +373,10 @@ if args.resume:
             pi_avg.module.load_state_dict(ck["pi"])
             pi_avg.n_averaged.fill_(1)
             print(f"--resume: no pi_avg in {args.resume}; EMA continued from the saved averaged policy 'pi'", flush=True)
+    if args.full_at_updates:
+        NONFINITE.fill_(ck.get("nonfinite", 0))
+        if "budget_counts" in ck:
+            budget_counts.copy_(ck["budget_counts"])
     RESUME_CTRL = ck.get("ctrl")
     if RESUME_CTRL is not None:
         INIT_BINS = {k: v.to(dev) for k, v in RESUME_CTRL["env_bins"].items()}
@@ -337,6 +384,10 @@ if args.resume:
         print(f"--resume: no control state in {args.resume}; LR trigger, probe failures and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
     del ck
+
+if args.full_at_updates and (args.actor_updates != 1 or args.wm_only_iters != 0
+                            or min(args.full_at_updates) < 1 or args.iterations != max(args.full_at_updates)):
+    parser.error("--full_at_updates uses one actor per collection from iteration zero and ends at --iterations")
 
 
 with open(os.path.join(args.log_dir, "args.json"), "w") as args_file:
@@ -474,6 +525,10 @@ def set_requires_grad(m: nn.Module, flag: bool):
 mirror = Mirror(robot, layout.slices, dev) if args.wm_mirror > 0 else None
 
 
+if DIRECT:
+    tri.mirror = mirror
+
+
 def _mirror_windows(w: dict, n: int) -> dict:
     """Replace the first n windows by their mirror images (states, actions, sim context)."""
     out = dict(w)
@@ -568,7 +623,7 @@ class Graphed:
 
 
 def actor_update():
-    if TRI:
+    if TRI and not DIRECT:
         s, h = buffer.eligible_starts(args.pi_batch, Hh)
     else:
         s, h = buffer.sample_starts(args.pi_batch, Hh) if OBJECT_STATE else sample_valid_starts(args.pi_batch)
@@ -579,14 +634,20 @@ def actor_update():
         for enc in vector_encoders:
             set_requires_grad(enc, False)
         with torch.no_grad():
-            o_hist = h["measured"][..., :BODY]
-            clean = mdp.obs(S, a_prev, xi, f)
-            current = torch.cat((h["measured"][:, -1], clean[:, 99:]), -1)
             frames = f[None, :] + torch.arange(HZ + 1, device=dev)[:, None]
+            if DIRECT:
+                frames = torch.minimum(frames, motion.clip_end[motion.clip_id[f]])
+                clean_history = mdp.obs(decode_state(h["s"]), h["a_prev"], h["xi"], h["f"])
+                o_hist = mdp.add_noise(clean_history)[..., :BODY]
+                current = torch.cat((o_hist[:, -1], s["relative"], clean_history[:, -1, 99:]), -1)
+            else:
+                o_hist = h["measured"][..., :BODY]
+                clean = mdp.obs(S, a_prev, xi, f)
+                current = torch.cat((h["measured"][:, -1], clean[:, 99:]), -1)
             all_goals = motion.goal(frames.flatten(), K).view(HZ + 1, args.pi_batch, -1)
             if EXPANDED:
                 z = pi.encode_all(o_hist, s["depth"], privileged(current, all_goals[0]))
-                actor_input = z
+                actor_input = torch.cat((pi.body_norm(o_hist).flatten(1), z), -1) if DIRECT else z
                 scene = motion.scene(f)
                 references = pi.normalize_goal(all_goals[1:])
             else:
@@ -604,12 +665,18 @@ def actor_update():
     g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
+    raw_actions = []
     for t in range(HZ):
         Aps.append(a_prev)
         if TRI:
             if EXPANDED:
                 f = frames[t + 1]
-                S, a_prev, z = tri.imagine_step(S, z, actor_input, a_prev, xi_n, scene, references[t])
+                if DIRECT:
+                    S, a_prev, z, raw = tri.direct_step(S, z, actor_input, o_hist[:, -1], a_prev, xi_n, scene, references[t])
+                    if args.full_at_updates:
+                        raw_actions.append(raw)
+                else:
+                    S, a_prev, z = tri.imagine_step(S, z, actor_input, a_prev, xi_n, scene, references[t])
                 if t + 1 < HZ:
                     if REENCODED:
                         o_hist, actor_input = tri.reencode_actor_input(S, o_hist, a_prev, xi, f, all_goals[t + 1], z)
@@ -635,6 +702,11 @@ def actor_update():
         valid = torch.arange(HZ, device=dev).unsqueeze(1) < remaining
         r = torch.where(valid, r, 0.0)
         d = torch.where(torch.stack(Fs) >= last, 1.0, d)
+    if args.full_at_updates:
+        with torch.no_grad():
+            valid_count = valid.sum() if valid is not None else HZ * B
+            budget_counts[4].add_(valid_count)
+            count_commands(torch.stack(raw_actions if DIRECT else As), 2, valid)
     v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
@@ -688,7 +760,7 @@ def actor_update():
 
 
 def critic_update(initial, predicted, first_frame, frames, goals, xi_n, rews, dones, valid):
-    # Consume the final actor rollout of this collection iteration. Both graphs use the same CUDA stream.
+    # Consume the caller's current actor rollout. Both graphs use the same CUDA stream.
     B = xi_n.shape[0]
     v_loss = torch.zeros((), device=dev)
     with torch.no_grad():
@@ -729,7 +801,10 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
                   bin_fix=args.bin_fix, reset_noise=not OBJECT_STATE)
 if TRI:
     camera = CarryCamera(env, compile_noise=args.compile_more)
-    depth_current = None
+    paired_images = DIRECT and mirror is not None
+    if paired_images:
+        camera.prepare_mirror(mirror)
+    depth_current = mirror_current = None
     measured_current = None
     depth_events = None
 if args.carry_nconmax is not None:
@@ -745,7 +820,7 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
-                      object_state=OBJECT_STATE, tri_latent=TRI, tri_variant=args.tri_variant)
+                      object_state=OBJECT_STATE, tri_latent=TRI, tri_variant=args.tri_variant, mirror_depth=DIRECT and mirror is not None)
 obs_hist = torch.zeros(args.num_envs, Hh, BODY if TRI else mdp.obs_dim, device=dev)
 
 
@@ -827,10 +902,10 @@ def collect_graphed_step():
 @torch.no_grad()
 def collect_depth(ids=None):
     if depth_events is None:
-        return camera.images(ids)
+        return camera.images(ids, paired=paired_images)
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
-    images = camera.images(ids)
+    images = camera.images(ids, paired=paired_images)
     end.record()
     depth_events.append((start, end))
     return images
@@ -838,28 +913,41 @@ def collect_depth(ids=None):
 
 @torch.no_grad()
 def collect_tri_step():
-    global depth_current, measured_current, obs_hist
+    global depth_current, mirror_current, measured_current, obs_hist
     o = env.observe() if measured_current is None else measured_current
     if depth_current is None:
-        depth_current = collect_depth()[0]
+        initial_images = collect_depth()
+        depth_current = initial_images[0]
+        if paired_images:
+            mirror_current = initial_images[2]
     body = o[:, :BODY]
     fresh = (env.ep_step == 0)[:, None, None]
     obs_hist = torch.where(fresh, body[:, None], torch.cat((obs_hist[:, 1:], body[:, None]), 1))
     x = privileged(o, motion.goal(env.f, K))
     pi.update_norms(body, depth_current, x)
     act = pi(obs_hist, depth_current, x)
-    out = env.step_core((act + args.action_noise * torch.randn_like(act)).clamp(-20, 20))
+    act = act + args.action_noise * torch.randn_like(act)
+    if args.full_at_updates:
+        count_commands(act, 0)
+    out = env.step_core(act.clamp(-20, 20))
     if args.carry_nconmax is not None:
         # Warp ORs substep overflow bits until reset. Inspect them before step_tail resets ended worlds.
         torch._assert_async(((overflow_flags & collision_bits) == 0).all(), "carry collision workspace overflow")
         torch.maximum(collision_peak, torch.cat(collision_counts), out=collision_peak)
     out["contact"] = camera.contacts()
-    depth1, clean1 = collect_depth()
+    next_images = collect_depth()
+    depth1, clean1 = next_images[:2]
+    if paired_images:
+        out.update(mirror_depth=mirror_current, mirror_depth1=next_images[2])
+        mirror_current = next_images[2]
     if EXPANDED:
         # s1 is the terminal/pre-push state. Continuing worlds use exactly this noise draw on the next call.
         clean_next = mdp.obs(decode_state(out["s1"]), out["a"], out["xi"], out["f"] + 1)
         measured_current = mdp.add_noise(clean_next)
-        out["measured1"] = measured_current[:, :99]
+        if DIRECT:
+            out.update(relative=o[:, BODY:99], relative1=measured_current[:, BODY:99])
+        else:
+            out["measured1"] = measured_current[:, :99]
     out.update(measured=o[:, :99], depth=depth_current, depth1=depth1, clean1=clean1,
                eligible=out["f"] + HZ <= motion.clip_end[motion.clip_id[out["f"]]])
     buffer.add(out)
@@ -867,7 +955,10 @@ def collect_tri_step():
     depth_current = depth1
     ids = out["reset_ids"]
     if len(ids):
-        depth_current.index_copy_(0, ids, collect_depth(ids)[0])
+        reset_images = collect_depth(ids)
+        depth_current.index_copy_(0, ids, reset_images[0])
+        if paired_images:
+            mirror_current.index_copy_(0, ids, reset_images[2])
     if EXPANDED:
         changed = out["cut"].nonzero(as_tuple=False).flatten() if env.push_enabled else ids
         if len(changed):
@@ -907,7 +998,10 @@ def collect(n_steps: int, stats: dict):
             pi.obs_norm.update(o)
             pi.goal_norm.update(g)
             a = pi(obs_hist, g)
-            a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+            a = a + args.action_noise * torch.randn_like(a)
+            if args.full_at_updates:
+                count_commands(a, 0)
+            a = torch.clamp(a, -20, 20)
             out = env.step(a)
             buffer.add(out)
         update_wm_normalizers(out)
@@ -1134,7 +1228,9 @@ if TRI:
     tri_log = open(os.path.join(args.log_dir, "tri_metrics.csv"), "a", buffering=1)
     if tri_log.tell() == 0:
         latent_columns = "body_latent_mse_scaled,depth_latent_mse_scaled,priv_latent_mse_scaled," if EXPANDED else ""
-        tri_log.write("iteration,body_l1,priv_loss,depth_l1,latent_mse_scaled,contact_bce,fail_bce," + latent_columns +
+        if DIRECT:
+            latent_columns = "depth_latent_mse_scaled,priv_latent_mse_scaled,"
+        tri_log.write("iteration," + ("" if DIRECT else "body_l1,") + "priv_loss,depth_l1,latent_mse_scaled,contact_bce,fail_bce," + latent_columns +
                       "collect_ms,render_and_noise_ms,wm_updates_ms,actor_ms,critic_ms,peak_allocated_gib,peak_reserved_gib\n")
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1) if args.ckpt_light else None), []
@@ -1153,7 +1249,7 @@ def _save_atomic(obj, path):
 t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
-step_acc = 0.0
+step_acc = RESUME_CTRL.get("step_acc", 0.) if RESUME_CTRL else 0.
 agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
 # first iteration with a policy update (after --wm_only_iters); a resumed run is past it
 POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
@@ -1173,7 +1269,15 @@ def timestamp():
     return event
 
 
-for it in range(start_it, args.iterations):
+milestones = sorted(set(args.full_at_updates))
+successful = start_it - int(NONFINITE) if milestones else 0
+pending_updates = [u for u in milestones if u > successful]
+next_attempt = pending_updates[0] + (start_it - successful) if pending_updates else None
+iterations = itertools.count(start_it) if pending_updates else range(start_it, args.iterations)
+if args.throughput_every > 0:
+    rate_log = open(os.path.join(args.log_dir, "throughput.csv"), "w", buffering=1)
+    rate_log.write("iteration,sim_steps,monotonic_s,nonfinite\n")
+for it in iterations:
     lr = lr_at(it)
     pi_mult = args.pi_lr_mult  # --lr_decay_ret: ramps to 1 after the trigger
     if DECAY_AT[0] is not None:
@@ -1203,7 +1307,7 @@ for it in range(start_it, args.iterations):
     groups = args.actor_updates if joint else 1
     timed_tri = TRI and (it + 1) % args.log_every == 0
     if timed_tri:
-        depth_events, wm_times, actor_times = [], [], []
+        depth_events, wm_times, actor_times, critic_times = [], [], [], []
         collect_start = timestamp()
     collect(n, stats)
     if timed_tri:
@@ -1225,8 +1329,15 @@ for it in range(start_it, args.iterations):
             if timed_tri:
                 cursor = timestamp()
                 actor_times.append((wm_end, cursor))
+            if args.critic_cadence == "actor":
+                (vl,) = critic_update_g(*rollout)
+                agg["v"].append(vl.clone())
+                if timed_tri:
+                    critic_end = timestamp()
+                    critic_times.append((cursor, critic_end))
+                    cursor = critic_end
     agg["wm"].append(l), agg["wm8"].append(e8)
-    if joint:
+    if joint and args.critic_cadence == "collection":
         (vl,) = critic_update_g(*rollout)
         agg["v"].append(vl)
     if (it + 1) % args.log_every == 0:
@@ -1235,9 +1346,18 @@ for it in range(start_it, args.iterations):
             end.synchronize()
             total_ms = lambda events: sum(a.elapsed_time(b) for a, b in events)
             phase_ms = [collect_start.elapsed_time(collect_end), total_ms(depth_events), total_ms(wm_times),
-                        total_ms(actor_times), cursor.elapsed_time(end) if joint else 0.]
+                        total_ms(actor_times), total_ms(critic_times) if critic_times else (cursor.elapsed_time(end) if joint else 0.)]
             memory = [torch.cuda.max_memory_allocated() / 2**30, torch.cuda.max_memory_reserved() / 2**30]
             tri_log.write(",".join(str(v) for v in [it + 1, *tri.metrics.tolist(), *phase_ms, *memory]) + "\n")
+            if DIRECT and tri.wrist is not None:
+                tri.wrist.record_last(buffer)
+                aux_start, aux_end = tri.wrist.timers
+                with open(os.path.join(args.log_dir, "wrist.jsonl"), "a") as summary:
+                    summary.write(json.dumps(dict(iteration=it+1, sampled_wm_updates=1,
+                                                  auxiliary_forward_ms=aux_start.elapsed_time(aux_end), tally=tri.wrist.tally.tolist(),
+                                                  diagnostics=tri.wrist.diagnostics.tolist())) + "\n")
+                tri.wrist.tally.zero_()
+                tri.wrist.diagnostics.zero_()
             if args.carry_nconmax is not None:
                 broad, contacts = collision_peak.tolist()
                 print(f"collision pool peaks: broadphase {broad}, contacts {contacts}, capacity {env.sim.wp_data.naconmax}", flush=True)
@@ -1262,40 +1382,69 @@ for it in range(start_it, args.iterations):
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
+    if args.throughput_every > 0 and (it + 1) % args.throughput_every == 0:
+        torch.cuda.synchronize()
+        rate_log.write(f"{it+1},{sim_steps},{time.perf_counter():.9f},{int(NONFINITE)}\n")
     wall = time.time() - t_start
     out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
     timed = args.ckpt_minutes > 0 and wall >= next_ckpt_s
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
-    final_ck = it + 1 == args.iterations or out_of_time
-    if args.ckpt_light and not final_ck and ((it + 1) % args.ckpt_every == 0 or timed):
+    milestone = None
+    if next_attempt is not None and it + 1 == next_attempt:
+        skipped = int(NONFINITE)
+        successful = it + 1 - skipped
+        if successful == pending_updates[0]:
+            milestone = pending_updates.pop(0)
+        next_attempt = pending_updates[0] + skipped if pending_updates else None
+    final_ck = (not pending_updates if milestones else it + 1 == args.iterations) or out_of_time
+    rolling = args.rolling_full and timed
+    if args.ckpt_light and not rolling and not final_ck and milestone is None and ((it + 1) % args.ckpt_every == 0 or timed):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
                  "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
+        if milestones:
+            small["actor_updates_done"] = it + 1 - int(NONFINITE)
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
+    elif (it + 1) % args.ckpt_every == 0 or milestone is not None or timed or final_ck:
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
               "pi_avg": pi_avg.state_dict() if pi_avg is not None else None,
               "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
-        ck["ctrl"] = {"decay_at": DECAY_AT[0], "ep_fail": EP_FAIL.cpu() if EPROBE else None,
+        ck["ctrl"] = {"step_acc": step_acc, "decay_at": DECAY_AT[0], "ep_fail": EP_FAIL.cpu() if EPROBE else None,
                       "focus_q": env.focus_q.cpu() if env.focus_q is not None else None,
                       "focus_share": float(env.focus_share_t) if env.focus_static else env.focus_share,
                       "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
         if TRI:
             ck.update(decoders=decoders.state_dict(), fail_head=fail_head.state_dict(), opt_fail=opt_fail.state_dict())
+        if milestones:
+            ck.update(actor_updates_done=it + 1 - int(NONFINITE), nonfinite=int(NONFINITE),
+                      budget_counts=budget_counts.clone())
         last = os.path.join(args.log_dir, "last.pt")
-        torch.save(ck, last + ".tmp")
-        os.replace(last + ".tmp", last)
-        inference_keys = ("pi",) if TRI else ("pi", "pi_live", "wm")
+        _save_atomic(ck, last)
+        if milestone is not None:
+            full = os.path.join(args.log_dir, f"full_U{milestone:06d}.pt")
+            # A killed writer can leave a staged hard link. Only rename after the new link exists.
+            link_tmp = full + f".{os.getpid()}.tmp"
+            try:
+                os.link(last, link_tmp)
+                os.replace(link_tmp, full)
+            finally:
+                if os.path.lexists(link_tmp):
+                    os.unlink(link_tmp)
+        policy_only = TRI or (args.ckpt_light and rolling and not final_ck and milestone is None)
+        inference_keys = ("pi",) if policy_only else ("pi", "pi_live", "wm")
         small = {k: ck[k] for k in (*inference_keys, "iteration", "wall_time", "sim_steps", "args", "saved_at")}
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
-        torch.save(small, path + ".tmp")
-        os.replace(path + ".tmp", path)
+        if milestones:
+            small["actor_updates_done"] = ck["actor_updates_done"]
+        _save_atomic(small, path)
+    if milestones and not pending_updates:
+        break
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break

@@ -30,15 +30,22 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state: bool = False, tri_latent: bool = False,
-                 tri_variant: str = "original"):
+                 tri_variant: str = "original", mirror_depth: bool = False):
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state)
         self.object_state = object_state
         self.tri_latent = tri_latent
+        self.direct_body = tri_variant == "direct_body"
+        self.mirror_depth = mirror_depth
         if tri_latent:
             self.fields.update({k: ((1, 18, 32), torch.float16) for k in ("depth", "depth1", "clean1")})
-            self.fields.update(measured=(99, torch.float32), contact=(4, torch.bool),
-                               term=((), torch.bool), eligible=((), torch.bool))
+            self.fields.update(contact=(4, torch.bool), term=((), torch.bool))
+            if self.direct_body:
+                self.fields.update(relative=(6, torch.float32), relative1=(6, torch.float32))
+                if mirror_depth:
+                    self.fields.update({k: ((1, 18, 32), torch.float16) for k in ("mirror_depth", "mirror_depth1")})
+            else:
+                self.fields.update(measured=(99, torch.float32), eligible=((), torch.bool))
             if tri_variant == "expanded":
                 self.fields["measured1"] = (99, torch.float32)
         self.data = {}
@@ -92,13 +99,21 @@ class ReplayBuffer:
         size = self.size_t if self.size_t is not None else self.size
         return (ptr - size + age) % self.T
 
-    def sample_windows(self, B: int, k: int, hist: int = 0):
-        """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
+    def window_indices(self, B: int, k: int, hist: int):
         size = self.size_t if self.size_t is not None else self.size
         # At ring wrap, earlier starts could require observations that have already been overwritten.
         first = (size == self.T) * (hist - 1) if hist else 0
         t0 = first + self._randint(size - k + 1 - first, B)
         env = torch.randint(0, self.N, (B,), device=self.device)
+        return t0, env
+
+    def sample_windows(self, B: int, k: int, hist: int = 0, include_indices: bool = False):
+        """k-step windows and their pre-cut validity mask."""
+        t0, env = self.window_indices(B, k, hist)
+        return self.windows_at(t0, env, k, hist, include_indices)
+
+    def windows_at(self, t0, env, k, hist=0, include_indices=False, wrist_only=False):
+        B = len(t0)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
@@ -106,11 +121,24 @@ class ReplayBuffer:
         if self.object_state:
             keys += ("f",)
         if self.tri_latent:
-            keys += ("term", "contact", "depth1")
+            keys += ("contact",) if wrist_only else ("term", "contact")
+            if self.direct_body and not wrist_only:
+                keys += ("relative1",)
         out = {key: self.data[key][rows, e] for key in keys}
         if self.tri_latent:
-            out["depth0"] = self.data["depth"][rows[:, 0], env]
-            out["clean1"] = self.data["clean1"][rows.flatten()[:512], e.reshape(-1)[:512]]
+            rows0 = rows[:, 0]
+            out["depth0"] = self.data["depth"][rows0, env]
+            if self.direct_body:
+                out["relative0"] = self.data["relative"][rows0, env]
+            if self.mirror_depth:
+                out["depth0"][1::2] = self.data["mirror_depth"][rows0[1::2], env[1::2]]
+            if not wrist_only:
+                sample_rows, sample_env = rows.flatten()[:512], e.reshape(-1)[:512]
+                out["clean1"] = self.data["clean1"][sample_rows, sample_env]
+                out["depth1"] = self.data["depth1"][rows, e]
+                if self.mirror_depth:
+                    out["recon_depth"] = out["depth1"].flatten(0, 1)[:512].clone()
+                    out["depth1"][1::2] = self.data["mirror_depth1"][rows[1::2], e[1::2]]
         if hist:
             hrows = self._history_rows(t0, env, hist)
             out["measured_history"] = self.data["measured"][hrows, env[:, None]]
@@ -118,6 +146,8 @@ class ReplayBuffer:
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
         mask = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
+        if include_indices:
+            out["age"], out["env"] = t0, env
         out["mask"] = mask
         return out
 
@@ -159,5 +189,8 @@ class ReplayBuffer:
         if self.tri_latent:
             if with_depth:
                 start["depth"] = self.data["depth"][row, env]
-            hist_d["measured"] = self.data["measured"][hrows, henv]
+            if self.direct_body:
+                start["relative"] = self.data["relative"][row, env]
+            else:
+                hist_d["measured"] = self.data["measured"][hrows, henv]
         return start, hist_d

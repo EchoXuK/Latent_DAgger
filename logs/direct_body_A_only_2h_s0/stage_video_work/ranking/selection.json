@@ -1,0 +1,106 @@
+{
+  "clips": 1036,
+  "best": "ckpt_013087.pt",
+  "final": "ckpt_013087.pt",
+  "selection": "User selected the 994/1036 final EMA checkpoint and requested immediate production.",
+  "evaluated": 16,
+  "available": 25,
+  "scores": {
+    "ckpt_000509.pt": {
+      "seed0": {
+        "success": 222,
+        "result": "training/eval/stage_video_ckpt_000509_deployed_e0.json"
+      }
+    },
+    "ckpt_001071.pt": {
+      "seed0": {
+        "success": 942,
+        "result": "training/eval/stage_video_ckpt_001071_deployed_e0.json"
+      }
+    },
+    "ckpt_001624.pt": {
+      "seed0": {
+        "success": 959,
+        "result": "training/eval/stage_video_ckpt_001624_deployed_e0.json"
+      }
+    },
+    "ckpt_002175.pt": {
+      "seed0": {
+        "success": 972,
+        "result": "training/eval/stage_video_ckpt_002175_deployed_e0.json"
+      }
+    },
+    "ckpt_002730.pt": {
+      "seed0": {
+        "success": 981,
+        "result": "training/eval/stage_video_ckpt_002730_deployed_e0.json"
+      }
+    },
+    "ckpt_003280.pt": {
+      "seed0": {
+        "success": 985,
+        "result": "training/eval/stage_video_ckpt_003280_deployed_e0.json"
+      }
+    },
+    "ckpt_003830.pt": {
+      "seed0": {
+        "success": 975,
+        "result": "training/eval/stage_video_ckpt_003830_deployed_e0.json"
+      }
+    },
+    "ckpt_004384.pt": {
+      "seed0": {
+        "success": 973,
+        "result": "training/eval/stage_video_ckpt_004384_deployed_e0.json"
+      }
+    },
+    "ckpt_004930.pt": {
+      "seed0": {
+        "success": 990,
+        "result": "training/eval/stage_video_ckpt_004930_deployed_e0.json"
+      }
+    },
+    "ckpt_005476.pt": {
+      "seed0": {
+        "success": 982,
+        "result": "training/eval/stage_video_ckpt_005476_deployed_e0.json"
+      }
+    },
+    "ckpt_008762.pt": {
+      "seed0": {
+        "success": 993,
+        "result": "training/eval/stage_video_ckpt_008762_deployed_e0.json"
+      }
+    },
+    "ckpt_009311.pt": {
+      "seed0": {
+        "success": 993,
+        "result": "training/eval/stage_video_ckpt_009311_deployed_e0.json"
+      }
+    },
+    "ckpt_009855.pt": {
+      "seed0": {
+        "success": 986,
+        "result": "training/eval/stage_video_ckpt_009855_deployed_e0.json"
+      }
+    },
+    "ckpt_010383.pt": {
+      "seed0": {
+        "success": 989,
+        "result": "training/eval/stage_video_ckpt_010383_deployed_e0.json"
+      }
+    },
+    "ckpt_010925.pt": {
+      "seed0": {
+        "success": 979,
+        "result": "training/eval/stage_video_ckpt_010925_deployed_e0.json"
+      }
+    },
+    "ckpt_013087.pt": {
+      "seed0": {
+        "success": 994,
+        "result": "training/eval/final_deployed_e0.json"
+      }
+    }
+  }
+}

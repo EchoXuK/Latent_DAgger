@@ -1,0 +1,83 @@
+{
+  "seed": 20261206,
+  "sample_by": "recorded outcome of best A",
+  "fps": 25,
+  "elevation": 45,
+  "checkpoints": [
+    "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_php_termination_resume_20261204_gpu1/ckpt_025176.pt",
+    "/home/daji/Xukuan/Engineer/blinkmimic/logs/direct_body_A_only_2h_s0/training/ckpt_013087.pt",
+    "/home/daji/Xukuan/Engineer/blinkmimic/logs/direct_body_A_only_2h_s0/training/ckpt_013087.pt"
+  ],
+  "world_iterations": [
+    25176,
+    13087,
+    13087
+  ],
+  "formal_success": [
+    1011,
+    994,
+    994
+  ],
+  "recorded_success": [
+    1009,
+    996,
+    996
+  ],
+  "stages": {
+    "01_approach_lift": {
+      "clips": 20,
+      "frames": 2658,
+      "seconds": 106.32,
+      "bytes": 36242456,
+      "recorded_successes": {
+        "baseline": 15,
+        "best": 10,
+        "final": 10
+      }
+    },
+    "02_carry_move": {
+      "clips": 20,
+      "frames": 6488,
+      "seconds": 259.52,
+      "bytes": 68381456,
+      "recorded_successes": {
+        "baseline": 20,
+        "best": 10,
+        "final": 10
+      }
+    },
+    "03_lower_place": {
+      "clips": 20,
+      "frames": 2257,
+      "seconds": 90.28,
+      "bytes": 30991904,
+      "recorded_successes": {
+        "baseline": 19,
+        "best": 16,
+        "final": 16
+      }
+    },
+    "04_locomotion": {
+      "clips": 20,
+      "frames": 2811,
+      "seconds": 112.44,
+      "bytes": 45220336,
+      "recorded_successes": {
+        "baseline": 18,
+        "best": 18,
+        "final": 18
+      }
+    },
+    "05_stand_up": {
+      "clips": 6,
+      "frames": 19356,
+      "seconds": 774.24,
+      "bytes": 281366930,
+      "recorded_successes": {
+        "baseline": 2,
+        "best": 2,
+        "final": 2
+      }
+    }
+  }
+}

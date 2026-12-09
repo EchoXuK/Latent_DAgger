@@ -1,5 +1,6 @@
 """G1 torso depth, on the same GPU worlds and per-episode geometry as the carry simulator."""
 
+import copy
 import math
 
 import mujoco
@@ -178,25 +179,74 @@ class CarryCamera:
                   c.worldid, self.contact_lookup, wp.from_torch(out)], stream=wp.stream_from_torch(torch.cuda.current_stream()))
         return out.bool()
 
-    def raw(self, ids=None):
+    def prepare_mirror(self, mirror):
+        """Independent FK output buffers for reflecting a pose without advancing or altering the simulator."""
+        self.mirror = mirror
+        sim = self.env.sim
+        self.mirror_data = copy.copy(sim.wp_data)
+        names = ("qpos", "mocap_pos", "mocap_quat", "xpos", "xquat", "xanchor", "xaxis", "xmat",
+                 "xipos", "ximat", "geom_xpos", "geom_xmat", "site_xpos", "site_xmat")
+        with wp.ScopedDevice(sim.wp_device):
+            for name in names:
+                # Warp leaves world and fixed geoms at their initialized poses during FK.
+                setattr(self.mirror_data, name, wp.clone(getattr(sim.wp_data, name)))
+        self.mirror_q = wp.to_torch(self.mirror_data.qpos)
+        self.mirror_mp = wp.to_torch(self.mirror_data.mocap_pos)
+        self.mirror_mq = wp.to_torch(self.mirror_data.mocap_quat)
+        self.pos_sign = self.mirror_q.new_tensor((1., -1., 1.))
+        self.quat_sign = self.mirror_q.new_tensor((1., -1., 1., -1.))
+        # Express reflected-camera rays in the original scene, outputting mirrored pixel coordinates directly.
+        rays, rotation = camera_rays()
+        self.reflected_directions = wp.array((rays @ rotation.T) * (1., -1., 1.), dtype=wp.vec3, device=sim.wp_device)
+        self.reflected_pos = (MOUNT_POS[0], -MOUNT_POS[1], MOUNT_POS[2])
+        self.fast_mirror = False
+
+    def _mirror_pose(self):
+        env, sim = self.env, self.env.sim
+        origin = env.scene.env_origins
+        q = wp.to_torch(sim.wp_data.qpos)
+        self.mirror_q.copy_(q)
+        for entity in (env.robot, env.box):
+            index = entity.indexing.free_joint_q_adr
+            self.mirror_q[:, index[:3]] = origin + (q[:, index[:3]] - origin) * self.pos_sign
+            self.mirror_q[:, index[3:7]] = q[:, index[3:7]] * self.quat_sign
+        joints = env.robot.indexing.joint_q_adr
+        self.mirror_q[:, joints] = self.mirror.joints(q[:, joints])
+        self.mirror_mp.copy_(origin[:, None] + (wp.to_torch(sim.wp_data.mocap_pos) - origin[:, None]) * self.pos_sign)
+        self.mirror_mq.copy_(wp.to_torch(sim.wp_data.mocap_quat) * self.quat_sign)
+
+    def raw(self, ids=None, *, mirrored=False, reuse_bvh=False):
         ids = self.ids if ids is None else ids.int().contiguous()
         sim = self.env.sim
         model, data, rc = sim.wp_model, sim.wp_data, self.rc
         out = torch.empty((len(ids), HEIGHT * WIDTH), device=self.env.device)
+        directions, offset = self.directions, MOUNT_POS
+        if mirrored:
+            if self.fast_mirror:
+                directions, offset = self.reflected_directions, self.reflected_pos
+            else:
+                self._mirror_pose()
+                data = self.mirror_data
         with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
-            mjw.kinematics(model, data)
-            mjw.refit_bvh(model, data, rc)
+            if not reuse_bvh:
+                mjw.kinematics(model, data)
+                mjw.refit_bvh(model, data, rc)
             wp.launch(_depth_rays, dim=out.shape, inputs=[
-                wp.from_torch(ids), self.torso, data.xpos, data.xmat, wp.vec3(*MOUNT_POS),
-                self.directions, self.forward, rc.bvh_ngeom, model.body_weldid, model.geom_type, model.geom_bodyid,
+                wp.from_torch(ids), self.torso, data.xpos, data.xmat, wp.vec3(*offset),
+                directions, self.forward, rc.bvh_ngeom, model.body_weldid, model.geom_type, model.geom_bodyid,
                 model.geom_dataid, model.geom_matid, model.geom_group, model.geom_size, model.geom_rgba, model.mat_rgba,
                 data.geom_xpos, data.geom_xmat, self.allowed, rc.bvh_id, rc.group_root, rc.enabled_geom_ids,
                 rc.mesh_bvh_id, rc.hfield_bvh_id, wp.from_torch(out)])
         return out.view(-1, HEIGHT, WIDTH)
 
-    def images(self, ids=None):
+    def images(self, ids=None, paired=False):
         meters = self.raw(ids)
         clean = clean_depth(meters)
         noise = self.full_noise if ids is None else noisy_depth
         noisy = noise(meters, self.artifact_cdf, self.close_cdf, self.values) if self.env.randomize else clean
+        if paired:
+            reflected = self.raw(ids, mirrored=True, reuse_bvh=self.fast_mirror)
+            mirror_image = (noise(reflected, self.artifact_cdf, self.close_cdf, self.values)
+                            if self.env.randomize else clean_depth(reflected))
+            return noisy, clean, mirror_image
         return noisy, clean

@@ -249,6 +249,112 @@ def check_replay(device):
     print("OK: expanded windows preserve terminal measurements and exclude overwritten body history")
 
 
+def check_direct_body(device):
+    from blinkmimic.box_carry import box_features
+    from blinkmimic.mirror import Mirror
+    from blinkmimic.robot import get_robot
+    from blinkmimic.optim import MuonAdam
+
+    n, k = 6, 3
+    pi = TriLatentPolicy(10, "direct_body").to(device)
+    wm = WorldModel(29, 30, hidden=(64, 64, 64), object_state=True, structured=True,
+                    **tri_world_kwargs("direct_body")).to(device)
+    dec = ReconstructionHeads(10, "direct_body").to(device)
+    assert not hasattr(pi, "body_encoder") and not hasattr(dec, "body")
+    assert pi.actor[0].in_features == 1250 and wm.z_mean.numel() == 320
+    mirror = Mirror(get_robot("g1"), {"joint_offset": slice(1,30), "com": slice(30,33)}, device)
+    goal = torch.randn(n, 881, device=device)
+    goal[:, 730] = torch.arange(n, device=device) % 2
+    torch.testing.assert_close(mirror.goal(mirror.goal(goal)), goal)
+    scenes = torch.randn(n, 10, device=device)
+    scenes[:, 0] = goal[:, 730]
+    hist = torch.randn(n, 10, 93, device=device) * .1
+    obs = torch.randn(n, 124, device=device)
+    priv = privileged(obs, goal)
+    image = torch.rand(n, 1, 18, 32, device=device)
+    features = torch.cat((pi.body_norm(hist).flatten(1), pi.encode_all(None, image, priv)), -1)
+    torch.testing.assert_close(pi(hist, image, priv), pi.command(features, hist[:, -1]))
+    torch.testing.assert_close(pi(hist, image, priv) - networks.run_mlp(pi.actor, features), hist[:, -1, :29] / pi.action_scale)
+
+    v = torch.randn(n, 3, device=device)
+    rot = torch.eye(3, device=device).expand(n, -1, -1)
+    q = hist[:, -1, :29].clone()
+    state = (v, rot, v, v, q, q, v, rot, v, v)
+    flat = flatten_state(state)
+    torch.testing.assert_close(mirror.flat_state(flat), flatten_state(mirror.state(state)))
+    tri = object.__new__(TriLatentUpdates)
+    tri.policy, tri.world, tri.mirror = pi, wm, mirror
+    tri.args = SimpleNamespace(depth_chunk=4, goal_frames=10)
+    f = torch.arange(n*k, device=device).view(n,k)
+    goal_at = lambda frame, _: goal[frame % n].clone()
+    tri.motion = SimpleNamespace(goal=goal_at, scene=lambda frame: scenes.clone())
+    xi = torch.randn(n,k,33,device=device)
+    images = torch.rand(n,k,1,18,32,device=device)
+    relative = torch.randn(n,k,6,device=device)
+    w = dict(s=flat[:,None].expand(-1,k,-1).clone(), f=f, xi=xi, a=q[:,None].expand(-1,k,-1).clone(),
+             a_prev=q[:,None].expand(-1,k,-1).clone(), s1=flat[:,None].expand(-1,k,-1).clone(),
+             contact=torch.zeros(n,k,4,device=device,dtype=torch.bool),
+             relative0=relative[:,0].clone(), relative1=relative.clone(), mask=torch.ones(n,k,device=device),
+             depth0=image, depth1=images)
+    w["mask"][0,-1] = 0
+    _, oriented, z, refs, targets, var = tri.direct_window(w, True)
+    assert not targets.requires_grad and not z.requires_grad
+    for i in range(n):
+        st = tuple(t[i:i+1] for t in state)
+        sc = scenes[i:i+1]
+        if i % 2:
+            st, sc = mirror.state(st), mirror.box_scene(sc)
+        for j in range(k):
+            g = goal_at(f[i:i+1,j]+1, 10)
+            rel = relative[i:i+1,j]
+            if i % 2:
+                g, rel = mirror.goal(g), rel*mirror.rotation6
+            x = torch.cat((rel, box_features(st, sc)[:,1:], g), -1)
+            torch.testing.assert_close(targets[i:i+1,j], pi.encode_all(None,images[i:i+1,j],x), atol=2e-6, rtol=1e-5)
+            torch.testing.assert_close(refs[i:i+1,j], pi.normalize_goal(g))
+    torch.testing.assert_close(var, targets[w["mask"].bool()].var(0,unbiased=False))
+    if torch.device(device).type == "cuda":
+        # Include gathering, both transforms and the detached sensor targets in a real captured graph.
+        graph = torch.cuda.CUDAGraph()
+        static = {name: value.clone() for name, value in w.items()}
+        with torch.cuda.graph(graph):
+            _, _, _, captured_ref, captured_target, _ = tri.direct_window(static, targets=True)
+        graph.replay()
+        expected = {name: value.clone() for name, value in w.items()}
+        _, _, _, eager_ref, eager_target, _ = tri.direct_window(expected, targets=True)
+        torch.testing.assert_close(captured_target, eager_target)
+        torch.testing.assert_close(captured_ref, eager_ref)
+    opt_wm = MuonAdam(torch.nn.ModuleList((wm,pi.priv_encoder,pi.depth_encoder,dec)),
+                      [torch.nn.Sequential(wm.net,wm.dynamics_head)], lr=.0004, fused=False)
+    opt_pi = MuonAdam(pi.actor, [pi.actor], lr=.0004, fused=False)
+    params = lambda opt: {id(p) for group in opt.param_groups for p in group["params"]}
+    assert params(opt_pi) == {id(p) for p in pi.actor.parameters()} and not params(opt_pi) & params(opt_wm)
+    assert len(opt_wm.muon.param_groups[0]["params"]) == 2
+    loss_p, loss_d = dec.sensor_losses(pi, priv, priv, image, image)
+    (loss_p + loss_d).backward()
+    assert all(p.grad is not None for m in (pi.priv_encoder, pi.depth_encoder) for p in m.parameters())
+    assert all(p.grad is None for p in pi.actor.parameters())
+    pi.zero_grad(set_to_none=True)
+    for head in (wm.dynamics_head, wm.priv_delta[-1]):
+        torch.nn.init.normal_(head.weight, std=.01)
+    for module in (wm, pi.priv_encoder, pi.depth_encoder):
+        module.requires_grad_(False)
+    tri.mdp = SimpleNamespace(add_noise=lambda o:o, obs=lambda s,a,xi,f: torch.cat(
+        (s[4],s[5],s[2],s[3],a,obs[:,93:]),-1))
+    context = torch.zeros(n,30,device=device)
+    st1,a1,z1,_ = tri._direct_step(state,z,features.detach(),hist[:,-1],q,context,oriented,refs[:,0])
+    history, x1 = tri._reencode_actor_input(st1,hist,a1,context,f[:,0]+1,goal,z1)
+    st2,a2,_,_ = tri._direct_step(st1,z1,x1,history[:,-1],a1,context,oriented,refs[:,1])
+    assert torch.autograd.grad(a2.sum(),z1,allow_unused=True,retain_graph=True)[0] is None
+    assert torch.autograd.grad(a2.sum(),a1,retain_graph=True)[0].abs().sum() > 0
+    gz = torch.autograd.grad(st2[4].sum(),z1,retain_graph=True)[0]
+    assert all(g.abs().sum() > 0 for g in gz.split((64,256),-1))
+    a2.sum().backward()
+    assert all(p.grad is None for m in (wm,pi.depth_encoder,pi.priv_encoder) for p in m.parameters())
+    assert any(p.grad is not None for p in pi.actor.parameters())
+    print("OK: direct-body command, two natural/mirrored targets, parameter ownership and recurrent control gradients")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
@@ -258,3 +364,4 @@ if __name__ == "__main__":
     check_networks(args.device)
     check_networks(args.device, "expanded")
     check_replay(args.device)
+    check_direct_body(args.device)

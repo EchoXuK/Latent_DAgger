@@ -14,9 +14,10 @@ from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
+from blinkmimic.mirror import Mirror
 
 
-def check():
+def check(mirrored=False):
     robot = task_robot("g1", "box_carry")
     root = Path(robot.motion_dir)
     with (root / "manifest.csv").open() as stream:
@@ -41,8 +42,16 @@ def check():
     for selected, full in zip(env.state(subset), env.state()):
         torch.testing.assert_close(selected, full[subset])
     camera = CarryCamera(env)
-    gpu = camera.raw().clamp(max=2)
-    torch.testing.assert_close(camera.raw(ids[::2]).clamp(max=2), gpu[::2])
+    if mirrored:
+        camera.prepare_mirror(Mirror(robot, XiLayout(robot, dev).slices, dev))
+    gpu = camera.raw(mirrored=mirrored).clamp(max=2)
+    torch.testing.assert_close(camera.raw(ids[::2], mirrored=mirrored).clamp(max=2), gpu[::2])
+    if mirrored:
+        camera.fast_mirror = True
+        fast = camera.raw(mirrored=True).clamp(max=2)
+        difference = (gpu-fast).abs()
+        print(f"shared-BVH vs actual mirrored FK, max {difference.max().item():.6g} m, "
+              f"p99 {difference.quantile(.99).item():.6g} m")
     model = env.sim.mj_model
     data = mujoco.MjData(model)
     rays, rotation = camera_rays()
@@ -54,6 +63,19 @@ def check():
     for i in range(15):
         data.qpos[:] = qpos[i]
         data.mocap_pos[:] = mocap_pos[i]
+        if mirrored:
+            origin = env.scene.env_origins[i].cpu().numpy()
+            for entity in (env.robot, env.box):
+                adr = entity.indexing.free_joint_q_adr.cpu().numpy()
+                data.qpos[adr[1]] = 2 * origin[1] - qpos[i, adr[1]]
+                data.qpos[adr[[4, 6]]] *= -1
+            joints = env.robot.indexing.joint_q_adr.cpu().numpy()
+            for j, name in enumerate(robot.joint_names):
+                other = name.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+                sign = -1 if "_roll_" in name or "_yaw_" in name else 1
+                data.qpos[joints[j]] = sign * qpos[i, joints[robot.joint_names.index(other)]]
+            data.mocap_pos[:, 1] = 2 * origin[1] - data.mocap_pos[:, 1]
+            data.mocap_quat[:, 1::2] *= -1
         model.geom_size[env.box_geom] = sizes[i]
         model.geom_rbound[env.box_geom] = np.linalg.norm(sizes[i])
         model.geom_aabb[env.box_geom, 3:] = sizes[i]
@@ -85,3 +107,4 @@ def check():
 
 if __name__ == "__main__":
     check()
+    check(mirrored=True)

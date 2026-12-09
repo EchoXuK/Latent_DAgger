@@ -33,6 +33,8 @@ parser.add_argument("--dr_from", type=str, default=None, help="evaluate under th
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
                     help="with --dr_from: take only its simulator randomization or only its sensing")
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
+parser.add_argument("--online", action="store_true", help="evaluate the online policy stored in a full checkpoint")
+parser.add_argument("--pair_details", action="store_true", help="record first failure frames and raw command saturation")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
 
@@ -49,7 +51,7 @@ from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
-from blinkmimic.networks import Policy, policy_kwargs
+from blinkmimic.networks import Policy, evaluation_weights, policy_kwargs
 from blinkmimic.robot import RobotSpec, get_robot
 from blinkmimic.rotations import mat_to_quat
 from blinkmimic.tri_latent import BODY, TriLatentPolicy, privileged
@@ -111,15 +113,19 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     else:
         pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                     dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    pi.load_state_dict(ck["pi"])
+    pi.load_state_dict(evaluation_weights(ck, args.online))
     pi.eval()
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
+    if args.pair_details:
+        torch.manual_seed(args.seed)
     env.reset(ids, motion.clip_start[clip_of].clone())
     clip_end = motion.clip_end[clip_of]
     ret = torch.zeros(N, device=dev)
-    stage_stats = CarryStageStats(motion, N, dev) if motion.object_state else None
+    stage_stats = CarryStageStats(motion, N, dev, action_metrics=args.pair_details) if motion.object_state else None
+    first_failure = torch.full((N,), -1, device=dev, dtype=torch.long) if args.pair_details else None
+    first_bits = torch.zeros_like(first_failure) if args.pair_details else None
     hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     box_traj = {"box_pos": [], "box_quat": [], "box_linvel": [], "box_angvel": []} if stage_stats else {}
@@ -132,6 +138,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         goal = motion.goal(env.f, K)
         if camera is None:
             a = pi(hist, goal)
+            if args.pair_details and stage_stats is not None:
+                stage_stats.add_commands(slice(None), a, alive)
         else:
             depth = camera.images()[0]
             x = privileged(o, goal)
@@ -148,6 +156,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 for states, value in zip(box_traj.values(), (S[6], mat_to_quat(S[7]), S[8], S[9])):
                     states.append(value.cpu())
         out = env.step(a)
+        if args.pair_details:
+            frame = out["f"] + 1 - motion.clip_start[clip_of]
+            hit = alive & out["term"]
+            first_failure = torch.where(hit, frame, first_failure)
+            if motion.object_state:
+                state = env.state()
+                dest = out["f"] + 1
+                cfg, terms = mdp.cfg, out["terms"]
+                boxed = motion.scene(dest)[:, 0].bool()
+                flags = ((state[0][:, 2] - motion.root_p[dest, 2]).abs() > cfg.term_height,
+                         (state[1][:, 2, 2] - motion.root_R[dest, 2, 2]).abs() > cfg.term_tilt,
+                         terms["e_root_pos"] > cfg.term_root_pos**2, terms["e_key_body_pos"] > cfg.term_body_pos**2,
+                         boxed & (terms["e_box_pos"] > cfg.term_box_pos**2),
+                         boxed & (terms["e_box_ori"] > cfg.term_box_ori**2))
+                bits = sum(flag.long() << j for j, flag in enumerate(flags))
+                first_bits = torch.where(hit, bits, first_bits)
         ret += torch.where(alive, out["r"], 0.0)
         if stage_stats:
             stage_stats.add(out, alive)
@@ -166,6 +190,19 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
         "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
     }
+    if args.pair_details:
+        res["weights"] = "online" if args.online else "deployed"
+        res["evaluation_seed"] = args.seed
+        res["wall_seconds"] = ck["wall_time"]
+        res["successful_updates"] = ck.get("actor_updates_done")
+        if motion.object_state:
+            if not torch.equal(first_bits > 0, env.failed_eval):
+                raise RuntimeError("evaluation failure reasons disagree with the official termination")
+            res["first_failure_bits"] = dict(zip(motion.names, first_bits.view(args.repeats, C).T.tolist()))
+        res["first_failure_frames"] = dict(zip(motion.names, first_failure.view(args.repeats, C).T.tolist()))
+        if stage_stats is not None:
+            exceeded, total = stage_stats.commands.sum(0).tolist()
+            res["command_saturation"] = dict(exceeded=exceeded, total=total)
     if stage_stats:
         res["per_stage"] = stage_stats.summary()
         res.update(n_clips=C, n_rollouts=N, success_rate=1 - res["fail_rate"], iteration=ck["iteration"])

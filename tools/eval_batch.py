@@ -20,6 +20,7 @@ parser.add_argument("--group", type=int, default=None, help="checkpoints evaluat
 parser.add_argument("--reps", type=int, default=1,
                     help="independent replicas of every clip per checkpoint (the simulator is not bitwise "
                          "reproducible, so borderline clips can flip); results are averaged and written to eval_r<reps>.csv")
+parser.add_argument("--online", action="store_true", help="evaluate online policy weights")
 args = parser.parse_args()
 
 import torch
@@ -31,7 +32,7 @@ from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
-from blinkmimic.networks import Policy, check_pruned, policy_kwargs
+from blinkmimic.networks import Policy, check_pruned, evaluation_weights, policy_kwargs
 from blinkmimic.tri_latent import BODY, TriLatentPolicy, privileged
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -53,12 +54,12 @@ def load_policy(ck):
     a_ = ck["args"]
     if tri_latent:
         pi = TriLatentPolicy(a_["hist"], a_.get("tri_variant", "original")).to(dev)
-        pi.load_state_dict(ck["pi"])
+        pi.load_state_dict(evaluation_weights(ck, args.online))
         return pi.eval()
     widths = lambda key: tuple(int(x) for x in a_.get(key, "2048,1024,512,256").split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(a_["goal_frames"]), robot.num_joints, hist=a_["hist"],
                 enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    pi.load_state_dict(ck["pi"])
+    pi.load_state_dict(evaluation_weights(ck, args.online))
     return pi.eval()
 
 

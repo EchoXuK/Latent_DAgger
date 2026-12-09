@@ -13,6 +13,7 @@ declare -A PRESET=(
   [main]="$BLINKMIMIC_UPDATE --fused_rot --collect_graph --reset_masked --eprobe_share 0.15 --eprobe_graph --eprobe_async 20 --eprobe_start 1000 --eprobe_every 125 --eprobe_decay 0.7"
   # Per-world box geometry is set by eager resets. Evaluation runs separately from collection.
   [box_carry]="$BLINKMIMIC_UPDATE --fused_rot"
+  [direct_body]="${BLINKMIMIC_UPDATE/--pi_ref_skip/} --fused_rot --policy_mode tri_latent --tri_variant direct_body --num_envs 3027 --buffer_steps 320 --actor_updates 1 --critic_cadence actor --wrist_sampling importance --warmup_steps 64 --wm_window 8 --wm_batch 2048 --hist 10 --horizon 32 --depth_chunk 512 --log_every 100 --iterations 25176 --ckpt_every 100000 --ckpt_minutes 5 --rolling_full --full_at_updates 8582 18828 25176"
   [tri_latent]="--num_envs 1024 --buffer_steps 1000 --hist 10 --pi_batch 1024 --wm_hidden 1024,1024,1024 --wm_structured --bin_fix --fail_reset 0.3 --contact_reward 0.25 --ref_contact_fix --no_sync --fused_adam --fused_rot --compile_more --cuda_graph --graph_early --iterations 8000 --ckpt_every 2000 --ckpt_minutes 10"
 )
 unset BLINKMIMIC_UPDATE

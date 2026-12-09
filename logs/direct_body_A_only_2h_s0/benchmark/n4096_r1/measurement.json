@@ -1,0 +1,20 @@
+{
+ "num_envs": 4096,
+ "repetition": 1,
+ "gpu": "6",
+ "returncode": 0,
+ "status": "ok",
+ "steps_per_second": 19003.401767831736,
+ "window_rates": [
+  19150.796854087577,
+  19105.304002019155,
+  19003.401767831736,
+  18981.396326940987,
+  18911.610108650428
+ ],
+ "updates_per_second": 1.855800953889818,
+ "peak_torch_reserved_gib": 28.328125,
+ "actor_updates": 160,
+ "wm_updates": 800,
+ "critic_updates": 3200
+}

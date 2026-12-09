@@ -371,6 +371,14 @@ def check_pruned(a_: dict, nets_only: bool = False, what: str = "this run") -> N
         raise ValueError(f"{what} uses switches that this code does not have: {bad}")
 
 
+def evaluation_weights(checkpoint, online=False):
+    if online and "pi_live" in checkpoint:
+        return checkpoint["pi_live"]
+    if online and checkpoint["args"].get("pi_ema", 0):
+        raise ValueError("Online evaluation needs a checkpoint containing pi_live")
+    return checkpoint["pi"]
+
+
 def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)

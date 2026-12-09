@@ -1,5 +1,34 @@
 # Latent_DAgger · BlinkMimic 搬箱实验
 
+## 12 月 9 日 · 本体直连 A
+
+本轮 G1 策略将十帧本体观测直接送入 actor，同时学习 64 维深度与 256 维参考＋特权表示。WM 使用带重要性权重的腕箱接触采样。训练种子为 0，4,096 个环境运行两小时，完成 13,087 次 actor 更新。代码采用训练启动时的快照。[训练参数](logs/direct_body_A_only_2h_s0/training/args.json) · [训练日志](logs/direct_body_A_only_2h_s0/training/train_log.csv) · [训练与评测报告](logs/direct_body_A_only_2h_s0/A两小时训练结果.md)
+
+第 13,087 轮的末轮 EMA 是已评测的 16 个检查点中成绩最高的一份。评测种子 0、1 分别完成 994/1,036 和 991/1,036 段，搬运分别完成 481/501 和 482/501 段。部署文件与完整检查点保存相同的 EMA 权重，完整检查点还包含在线策略、WM、critic 和优化器状态。[部署权重](logs/direct_body_A_only_2h_s0/training/ckpt_013087.pt) · [完整检查点](logs/direct_body_A_only_2h_s0/training/last.pt) · [选模记录](logs/direct_body_A_only_2h_s0/stage_video_work/ranking/selection.json)
+
+从仓库根目录校验权重并复现种子 0 的严格评测。
+
+```bash
+run=logs/direct_body_A_only_2h_s0/training
+git lfs pull --include="$run/*.pt"
+(cd "$run" && sha256sum -c SHA256SUMS)
+PYTHONPATH=src .venv/bin/python -m blinkmimic.evaluate --run_dir "$run" \
+  --ckpt "$run/ckpt_013087.pt" --pair_details --seed 0 --repeats 1 --output /tmp/direct_body_A_seed0.json
+```
+
+当次从头训练使用下列参数，输出写入新的运行目录。
+
+```bash
+PYTHON=.venv/bin/python OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=3 \
+  bash scripts/train.sh logs/reproduce_direct_body_2h --task box_carry --policy_mode tri_latent \
+  --tri_variant direct_body --seed 0 --num_envs 4096 --buffer_steps 320 --utd 0.4 --warmup_steps 64 \
+  --wm_window 8 --wm_batch 2048 --wm_batches 5 --actor_updates 1 --critic_cadence actor \
+  --pi_batch 2048 --horizon 32 --log_every 100 --iterations 100000 \
+  --full_at_updates 8582 18828 100000 --ckpt_minutes 5 --rolling_full --max_hours 2
+```
+
+## 12 月 7 日 · 三路潜变量 A
+
 本仓库保存了 G1 三路潜变量策略的两小时训练快照，包含训练与评估代码、G1 仿真资产、实际使用的五类参考动作、最优与末轮权重。配置为 `expanded` / `reencoded`，本体、视觉、参考与特权三路分别为 128、64、256 维。训练种子为 0，并行环境数为 8,192，每轮更新世界模型 10 次、actor 2 次。[训练参数](logs/box_carry_tri_expanded_reencoded_s0_2h/args.json) · [模型实现](src/blinkmimic/tri_latent.py) · [更新逻辑](src/blinkmimic/tri_training.py)
 
 ## 权重与闭环评估
