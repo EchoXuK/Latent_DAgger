@@ -7,12 +7,54 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
 
 def _linears(m: nn.Module) -> list[nn.Linear]:
     return [x for x in m.modules() if isinstance(x, nn.Linear)]
+
+
+def cosine_lr(initial: float, floor: float, end: int, iteration: int) -> float:
+    if iteration >= end:
+        return initial * floor
+    return initial * (floor + (1 - floor) * .5 * (1 + math.cos(math.pi * iteration / end)))
+
+
+def slow_adam_group(adam: torch.optim.Adam, parameters, scale: float):
+    """Move parameters out of the base Adam group while keeping an independent capturable LR."""
+    base = adam.param_groups[0]
+    slow_ids = {id(p) for p in parameters}
+    slow = [p for p in base["params"] if id(p) in slow_ids]
+    if len(slow) != len(slow_ids):
+        raise ValueError("Slow encoder parameters must belong to the base Adam group")
+    base["params"] = [p for p in base["params"] if id(p) not in slow_ids]
+    adam.add_param_group(dict(params=slow, lr=base["lr"] * scale, lr_scale=scale))
+
+
+def adam_state_with_added_params(adam, saved, added_params):
+    """Insert new parameters into a packed Adam state, leaving their moments uninitialized."""
+    added = {id(p) for p in added_params}
+    saved_groups = saved["param_groups"]
+    if len(saved_groups) != len(adam.param_groups):
+        raise ValueError("Adam checkpoint group count differs from the optimizer")
+    next_id = 1 + max(i for group in saved_groups for i in group["params"])
+    groups = []
+    for live, old in zip(adam.param_groups, saved_groups):
+        if len(old["params"]) != sum(id(p) not in added for p in live["params"]):
+            raise ValueError("Adam checkpoint parameter count differs from the previous architecture")
+        old_ids = iter(old["params"])
+        param_ids = []
+        for p in live["params"]:
+            if id(p) in added:
+                param_ids.append(next_id)
+                next_id += 1
+            else:
+                param_ids.append(next(old_ids))
+        groups.append(dict(old, params=param_ids))
+    return dict(saved, param_groups=groups)
 
 
 class MuonAdam:

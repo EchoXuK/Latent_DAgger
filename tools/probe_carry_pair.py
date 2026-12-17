@@ -10,7 +10,7 @@ from blinkmimic.box_carry import STAGES, task_motion, task_robot
 from blinkmimic.dr import XiLayout
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.networks import WorldModel, evaluation_weights
-from blinkmimic.tri_latent import TriLatentPolicy, tri_world_kwargs
+from blinkmimic.tri_latent import CAUSAL_VARIANTS, TriLatentPolicy, tri_world_kwargs
 from blinkmimic.tri_training import carry_state
 
 
@@ -80,7 +80,10 @@ def probe(wm, pi, motion, layout, data, device):
     horizons, probs = {}, []
     for t in range(32):
         args = state, x["a"][t], x["a_prev"][t], xi, scene
-        if pi is None:
+        if wm.causal_carry:
+            state, logits = wm.step_carry(*args)
+            probs.append(logits[:, 2:].sigmoid())
+        elif pi is None:
             state = wm.step(*args)
         else:
             state, logits, z = wm.step_latent(*args, z, references[t])
@@ -117,7 +120,8 @@ def check_models(checkpoints, tapes, destination, device):
         return
     robot = task_robot("g1", "box_carry")
     layout = XiLayout(robot, device)
-    motion = task_motion("box_carry", None, robot, Kinematics(robot, device), device)
+    kin = Kinematics(robot, device)
+    motion = task_motion("box_carry", None, robot, kin, device)
     torch.backends.cuda.matmul.allow_tf32 = False
     for path in checkpoints:
         output = destination / f"wm_{path.stem}.json"
@@ -125,14 +129,15 @@ def check_models(checkpoints, tapes, destination, device):
         args = ck["args"]
         variant = args.get("tri_variant") if args.get("policy_mode") == "tri_latent" else None
         pi = None
-        if variant:
+        if variant and variant not in CAUSAL_VARIANTS:
             pi = TriLatentPolicy(args["hist"], variant).to(device).eval()
             pi.load_state_dict(evaluation_weights(ck, online=True))
         wm = WorldModel(29, layout.dim, use_prev_action=robot.has_action_delay, object_state=True,
                         hidden=tuple(map(int, args["wm_hidden"].split(","))), structured=args["wm_structured"],
-                        **(tri_world_kwargs(variant) if variant else {})).to(device).eval()
+                        **(tri_world_kwargs(variant, kin, wm_weights=ck["wm"]) if variant else {})).to(device).eval()
         wm.load_state_dict(ck["wm"])
-        result = dict(checkpoint=str(path.resolve()), iteration=ck["iteration"], encoder_weights="online", tapes={})
+        result = dict(checkpoint=str(path.resolve()), iteration=ck["iteration"],
+                      encoder_weights=None if wm.causal_carry else "online", tapes={})
         for tag in ("A55", "A120", "B120"):
             data = torch.load(tapes / f"windows_{tag}.pt", mmap=True, map_location="cpu", weights_only=True)
             result["tapes"][tag] = probe(wm, pi, motion, layout, data, device)

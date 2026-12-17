@@ -62,7 +62,17 @@ class Kinematics:
         self.q_lo = torch.tensor(lo, dtype=torch.float32, device=device)
         self.q_hi = torch.tensor(hi, dtype=torch.float32, device=device)
 
-    def forward(self, p, R, v, w, q, qd, all_bodies: bool = False):
+    def body_chain(self, names: tuple[str, ...]):
+        """Output bodies and the ordered ancestor set needed by their FK."""
+        outputs = tuple(self.body_names.index(name) for name in names)
+        required = set()
+        for body in outputs:
+            while body >= 0 and body not in required:
+                required.add(body)
+                body = self.parent[body]
+        return outputs, tuple(sorted(required))
+
+    def forward(self, p, R, v, w, q, qd, all_bodies: bool = False, *, body_chain=None):
         """Tracked-body world positions, rotations, linear (link-origin) and angular velocities.
 
         Args:
@@ -70,7 +80,11 @@ class Kinematics:
             q, qd: joint positions/velocities (B,J) in joint_names order.
         """
         P, Rs, V, W = [None] * self.num_bodies, [None] * self.num_bodies, [None] * self.num_bodies, [None] * self.num_bodies
-        for i in range(self.num_bodies):
+        required = range(self.num_bodies)
+        idx = required if all_bodies else self.tracked_idx
+        if body_chain is not None:
+            idx, required = body_chain
+        for i in required:
             par = self.parent[i]
             if par < 0:
                 P[i], Rs[i], V[i], W[i] = p, R, v, w
@@ -87,7 +101,6 @@ class Kinematics:
                 wi = W[par] + axis_w * qd[..., j : j + 1]
             vi = V[par] + torch.cross(W[par], pi - P[par], dim=-1)
             P[i], Rs[i], V[i], W[i] = pi, Ri, vi, wi
-        idx = range(self.num_bodies) if all_bodies else self.tracked_idx
         return (
             torch.stack([P[i] for i in idx], -2),
             torch.stack([Rs[i] for i in idx], -3),

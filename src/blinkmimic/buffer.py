@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from .mdp import state_dim
+from .tri_latent import BODY, CAUSAL_VARIANTS, DIRECT_VARIANTS, GEOMETRY_VARIANTS
 
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
@@ -30,24 +31,49 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state: bool = False, tri_latent: bool = False,
-                 tri_variant: str = "original", mirror_depth: bool = False):
+                 tri_variant: str = "original", mirror_depth: bool = False, with_commands: bool = False,
+                 with_student: bool = False, cmd_dim: int = 7):
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state)
         self.object_state = object_state
         self.tri_latent = tri_latent
-        self.direct_body = tri_variant == "direct_body"
+        self.direct_body = tri_variant in DIRECT_VARIANTS
+        self.causal_carry = tri_variant in CAUSAL_VARIANTS
         self.mirror_depth = mirror_depth
+        self.with_commands = with_commands
+        self.with_depth_targets = with_commands or tri_variant in GEOMETRY_VARIANTS
+        self.with_student = with_student
+        if with_student:
+            if not with_commands:
+                raise ValueError("A/B replay requires command observations")
+            self.fields.update(is_student=((), torch.bool), cmd_state=(4, torch.int16), track_term=((), torch.bool))
+            self._cmd_cumulative = torch.empty(T * N, dtype=torch.int32, device=device)
+            self._cmd_count = self._cmd_cumulative[-1]
+            self._cmd_rows = torch.arange(T, device=device)
         if tri_latent:
             self.fields.update({k: ((1, 18, 32), torch.float16) for k in ("depth", "depth1", "clean1")})
             self.fields.update(contact=(4, torch.bool), term=((), torch.bool))
             if self.direct_body:
-                self.fields.update(relative=(6, torch.float32), relative1=(6, torch.float32))
+                self.fields["relative"] = (6, torch.float32)
+                if not self.causal_carry:
+                    self.fields["relative1"] = (6, torch.float32)
                 if mirror_depth:
                     self.fields.update({k: ((1, 18, 32), torch.float16) for k in ("mirror_depth", "mirror_depth1")})
             else:
                 self.fields.update(measured=(99, torch.float32), eligible=((), torch.bool))
             if tri_variant == "expanded":
                 self.fields["measured1"] = (99, torch.float32)
+        if with_commands:
+            if not tri_latent or not self.direct_body:
+                raise ValueError("Command replay requires a direct-body carry policy")
+            self.fields.update(cmd=(cmd_dim, torch.float32), body=(BODY, torch.float32),
+                               contact0=(4, torch.bool), visible=((), torch.bool), in_teacher_domain=((), torch.bool))
+            self._teacher_domain = torch.ones(N, dtype=torch.bool, device=device)
+            if self.causal_carry and mirror_depth:
+                self.fields["mirror_visible"] = ((), torch.bool)
+        if self.with_depth_targets:
+            self.fields.update(visible1=((), torch.bool), foreground1=((1, 18, 32), torch.uint8),
+                               ankle_height1=((), torch.float32), table_visible1=((), torch.bool))
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -70,7 +96,14 @@ class ReplayBuffer:
             return torch.randint(0, n, (B,), device=self.device)
         return torch.minimum((torch.rand(B, device=self.device) * n).long(), n - 1)
 
+    def _with_domain_latch(self, tr):
+        if self.with_commands and "in_teacher_domain" not in tr:
+            domain = ~tr["is_student"].bool() if self.with_student else self._teacher_domain
+            return dict(tr, in_teacher_domain=domain)
+        return tr
+
     def add(self, tr: dict):
+        tr = self._with_domain_latch(tr)
         for k in self.fields:
             self.data[k][self.ptr] = tr[k]
         self.ptr = (self.ptr + 1) % self.T
@@ -83,6 +116,7 @@ class ReplayBuffer:
     def add_device(self, tr: dict):
         """add() at the device-side write head (train.py --collect_graph: capturable). Advances ptr_t / size_t on the
         device; the host-side ptr / size are advanced by advance_host() after each replay."""
+        tr = self._with_domain_latch(tr)
         row = self.ptr_t.view(1)
         for k in self.fields:
             self.data[k].index_copy_(0, row, tr[k].unsqueeze(0).to(self.data[k].dtype))  # add() casts the same way
@@ -122,22 +156,33 @@ class ReplayBuffer:
             keys += ("f",)
         if self.tri_latent:
             keys += ("contact",) if wrist_only else ("term", "contact")
-            if self.direct_body and not wrist_only:
+            if "relative1" in self.fields and not wrist_only:
                 keys += ("relative1",)
+            if self.with_student and not wrist_only:
+                keys += ("is_student", "track_term", "in_teacher_domain")
         out = {key: self.data[key][rows, e] for key in keys}
         if self.tri_latent:
             rows0 = rows[:, 0]
-            out["depth0"] = self.data["depth"][rows0, env]
-            if self.direct_body:
-                out["relative0"] = self.data["relative"][rows0, env]
-            if self.mirror_depth:
-                out["depth0"][1::2] = self.data["mirror_depth"][rows0[1::2], env[1::2]]
+            if not (wrist_only and self.causal_carry):
+                out["depth0"] = self.data["depth"][rows0, env]
+                if self.direct_body and not self.causal_carry:
+                    out["relative0"] = self.data["relative"][rows0, env]
+                if self.mirror_depth:
+                    out["depth0"][1::2] = self.data["mirror_depth"][rows0[1::2], env[1::2]]
             if not wrist_only:
-                sample_rows, sample_env = rows.flatten()[:512], e.reshape(-1)[:512]
+                if self.with_depth_targets:
+                    # Take the natural first transition of each selected window before mirrored depth is substituted.
+                    sample_rows, sample_env = rows0[:512], env[:512]
+                    out["recon_depth"] = self.data["depth1"][sample_rows, sample_env]
+                    for key in ("visible1", "foreground1", "ankle_height1", "table_visible1"):
+                        out[key] = self.data[key][sample_rows, sample_env]
+                else:
+                    sample_rows, sample_env = rows.flatten()[:512], e.reshape(-1)[:512]
                 out["clean1"] = self.data["clean1"][sample_rows, sample_env]
                 out["depth1"] = self.data["depth1"][rows, e]
                 if self.mirror_depth:
-                    out["recon_depth"] = out["depth1"].flatten(0, 1)[:512].clone()
+                    if not self.with_depth_targets:
+                        out["recon_depth"] = out["depth1"].flatten(0, 1)[:512].clone()
                     out["depth1"][1::2] = self.data["mirror_depth1"][rows[1::2], e[1::2]]
         if hist:
             hrows = self._history_rows(t0, env, hist)
@@ -149,6 +194,48 @@ class ReplayBuffer:
         if include_indices:
             out["age"], out["env"] = t0, env
         out["mask"] = mask
+        return out
+
+    def prepare_command_sampling(self, hist):
+        """Refresh the fixed-address CDF once after the last write of a collection."""
+        size = self.size_t if self.size_t is not None else self.size
+        ages = (self._cmd_rows - self._row(0)) % self.T
+        first = (size == self.T) * (hist - 1)
+        domain = self.data["in_cmd_domain"] if "in_cmd_domain" in self.data else self.data["in_teacher_domain"]
+        eligible = ~self.data["is_student"] | domain
+        eligible &= ((ages >= first) & (ages < size))[:, None]
+        torch.cumsum(eligible.flatten(), 0, dtype=torch.int32, out=self._cmd_cumulative)
+
+    def sample_commands(self, batch_size, hist, *, teacher_only=False, prepared=False):
+        """Draw command observations, with a false sample_mask if every A/B row is out of domain."""
+        filter_students = self.with_student and (not teacher_only or self.size == 0)
+        if filter_students:
+            if not prepared:
+                self.prepare_command_sampling(hist)
+            oldest = self._row(0)
+            cumulative, count = self._cmd_cumulative, self._cmd_count
+            picks = (torch.rand(batch_size, device=self.device) * count).int().clamp_max((count - 1).clamp_min(0))
+            flat = torch.searchsorted(cumulative, picks, right=True).clamp_max(self.T * self.N - 1)
+            row, env = flat // self.N, flat % self.N
+            age = (row - oldest) % self.T
+        else:
+            age, env = self.window_indices(batch_size, 1, hist)
+            row = self._row(age)
+        hrows = self._history_rows(age, env, hist)
+        keys = ("s", "f", "relative", "depth", "cmd", "contact0", "ep_step", "visible", "in_teacher_domain")
+        if self.with_student:
+            keys += ("is_student",)
+        if "mirror_visible" in self.fields:
+            keys += ("mirror_depth", "mirror_visible")
+        if "depth_gate" in self.data:
+            keys += ("depth_gate",)
+        out = {key: self.data[key][row, env] for key in keys}
+        body = self.data["body"][hrows, env[:, None]]
+        if self.causal_carry:
+            body = torch.cat((body, self.data["relative"][hrows, env[:, None]]), -1)
+        out["body"] = body
+        if self.with_student:
+            out["sample_mask"] = (count > 0).expand_as(env) if filter_students else torch.ones_like(env, dtype=torch.bool)
         return out
 
     def sample_starts(self, B: int, hist: int, with_depth=True):
@@ -191,6 +278,12 @@ class ReplayBuffer:
                 start["depth"] = self.data["depth"][row, env]
             if self.direct_body:
                 start["relative"] = self.data["relative"][row, env]
+                if self.causal_carry:
+                    hist_d["relative"] = self.data["relative"][hrows, henv]
+                if self.with_student:
+                    for key in ("cmd", "cmd_state", "is_student", "ep_step"):
+                        start[key] = self.data[key][row, env]
+                    hist_d["body"] = self.data["body"][hrows, henv]
             else:
                 hist_d["measured"] = self.data["measured"][hrows, henv]
         return start, hist_d

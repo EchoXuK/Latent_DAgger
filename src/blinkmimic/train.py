@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import json
-import math
 import itertools
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -17,14 +18,50 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 parser = argparse.ArgumentParser()
 parser.add_argument("--task", choices=("tracking", "box_carry"), default="tracking")
 parser.add_argument("--policy_mode", choices=("legacy", "tri_latent"), default="legacy")
-parser.add_argument("--tri_variant", choices=("original", "expanded", "direct_body"), help="carry architecture (inherited on resume)")
+parser.add_argument("--tri_variant", choices=("original", "expanded", "direct_body", "direct_body_p0", "direct_body_p1", "direct_body_p2"),
+                    help="carry architecture (inherited on resume)")
+parser.add_argument("--render_mesh_dedup", choices=("on", "off"), help="deduplicate P2 depth-render meshes (default on)")
+parser.add_argument("--render_reset_subset", choices=("on", "off"),
+                    help="render small P2 reset batches in a separate context (default off)")
 parser.add_argument("--tri_actor_input", choices=("residual", "reencoded"),
                     help="expanded actor imagination input (inherited on resume)")
+parser.add_argument("--student_mode", choices=("off", "shadow", "alternating"),
+                    help="latent-B distillation or A/B training (inherited on resume)")
+parser.add_argument("--teacher_ckpt", help="full pretrained teacher checkpoint for a fresh latent-B run")
+parser.add_argument("--stage1_wm_updates", type=int, help="world-model updates per P2 shadow iteration (default 0)")
+parser.add_argument("--stage1_5_iters", type=int, help="P2 conditional Critic warmup length (default 100)")
+parser.add_argument("--pi_warmup_iters", type=int, help="P2 alternating Actor LR warmup length (default 100)")
+parser.add_argument("--pi_lr", type=float, help="P2 alternating Actor peak LR (default 8e-5)")
+parser.add_argument("--anchor_weight", type=float, help="P2 teacher-slice anchor weight (default 0.2)")
+parser.add_argument("--dagger_weight", type=float, help="P2 initial student DAgger weight (default 0.25)")
+parser.add_argument("--stage2_cmd_bptt_lr", type=float,
+                    help="P2 Stage 2 Rung >= 2 command-encoder RL BPTT LR (default 1.5e-5; 0 disables)")
+parser.add_argument("--gate_chunk_envs", type=int, help="maximum parallel gate worlds (default 512)")
+parser.add_argument("--stage3_unfreeze_depth", action="store_true", default=None,
+                    help="P2 Stage 3 depth-encoder ablation at LR 5e-6")
+parser.add_argument("--alternating_test", choices=("m6", "m3", "m3_smoke"), help="run a P2 curriculum acceptance experiment")
+parser.add_argument("--cmd_lr", type=float, help="initial shadow_p2 command learning rate (default 3e-4)")
+parser.add_argument("--cmd_lr_min", type=float, help="final shadow_p2 command learning rate (default 6e-5)")
+parser.add_argument("--cmd_action_weight", type=float, help="P2 command action-alignment weight (default 8.0)")
+parser.add_argument("--predict_rel_root", action="store_true", default=None,
+                    help="P2 command-policy ablation that predicts relative-root features")
+parser.add_argument("--cmd_dim", type=int, choices=(7, 10),
+                    help="P2 command vector dimension: 7 (3D vel + 4-mode) or 10 (+ root_z, pitch, box_z_rel)")
+parser.add_argument("--student_reward_blend", type=float,
+                    help="P2 student blend between reference_reward (0.0) and command_reward (1.0) (default 1.0)")
+parser.add_argument("--student_track_term", action="store_true", default=None,
+                    help="P2 student termination combines expert tracking termination with physical failure")
+parser.add_argument("--stage3_dagger_weight", type=float,
+                    help="P2 Stage 3 imagined-DAgger weight; > 0 retains frozen teacher and cmd_aux supervision (default 0.0)")
+parser.add_argument("--tracking_gate_min", type=float,
+                    help="minimum student_tracking_success required for P2 Stage 3 promotion (default 0.0)")
+parser.add_argument("--student_reward", choices=("soft_track", "command"),
+                    help="student reward after specialization (default soft_track, inherited on resume)")
 parser.add_argument("--carry_nconmax", type=int, help="pooled contact slots per parallel carry world (checked during collection)")
 parser.add_argument("--depth_chunk", type=int, default=512, help="target images per detached CNN forward")
 parser.add_argument("--robot", type=str, default="g1", help="robot package under blinkmimic/ (g1)")
 parser.add_argument("--num_envs", type=int, default=4096)
-parser.add_argument("--iterations", type=int, default=320_000)
+parser.add_argument("--iterations", type=int)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
 parser.add_argument("--horizon", type=int, default=32)
@@ -60,10 +97,10 @@ parser.add_argument("--pi_clip_value", type=float, default=0.1, help="element-wi
 parser.add_argument("--fused_rot", action="store_true", help="elementwise 3x3 products (fused by torch.compile) instead of cuBLAS bmm")
 parser.add_argument("--compile_more", action="store_true",
                     help="also compile the per-sim-step MDP heads (reward, termination, obs, goal), the WM normalizer inputs, and the critic bootstrap")  # fmt: skip
-parser.add_argument("--pi_ema", type=float, default=0.0,
+parser.add_argument("--pi_ema", type=float,
                     help="Polyak average of the policy weights (decay per update); checkpoints store the average as 'pi'")  # fmt: skip
 parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps before any update")
-parser.add_argument("--contact_reward", type=float, default=0.0,
+parser.add_argument("--contact_reward", type=float,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
 # ---- method changes of this release (defaults = SuperMimic baseline; scripts/train.sh sets the released recipe) ----
 parser.add_argument("--wm_structured", action="store_true",
@@ -76,10 +113,10 @@ parser.add_argument("--pi_opt", type=str, default="adam", choices=["adam", "muon
 parser.add_argument("--wm_opt", type=str, default="adam", choices=["adam", "muon"],
                     help="world-model optimizer: adam, or muon = Muon on the hidden weight matrices of the world-model MLP (same "
                          "scheme as --pi_opt muon), Adam elsewhere")
-parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-only iterations at the start")
+parser.add_argument("--wm_only_iters", type=int, help="world-model-only iterations at the start")
 parser.add_argument("--bin_fix", action="store_true",
                     help="correct per-bin reset statistics when several episodes of one step share a bin (env.py _bin_ema)")
-parser.add_argument("--pi_lr_mult", type=float, default=1.0,
+parser.add_argument("--pi_lr_mult", type=float, default=None,
                     help="policy learning rate = --lr x this (world model and critic keep --lr)")
 parser.add_argument("--lr_decay_ret", type=float, default=0.0,
                     help="progress-triggered decay of --pi_lr_mult (0 = off): once the logged training return (ep_ret_norm) "
@@ -93,17 +130,15 @@ parser.add_argument("--ref_contact_fix", action="store_true",
                          "(height < 5th-percentile + 1.5 cm and horizontal speed < 0.5 m/s) instead of a fixed 4.5 cm")
 parser.add_argument("--pi_ref_skip", action="store_true",
                     help="reference-action skip connection, a = (q_ref(f+1) - q0) / alpha + network output")
-parser.add_argument("--eprobe_share", type=float, default=0.0,
-                    help="evaluation-guided allocation (0 = off): this share of the resets goes to the --eprobe_win bins before "
-                         "places where the deployed policy (EMA, deterministic, no randomization or noise) fails in a sweep over "
-                         "all clips run every --eprobe_every iterations in a separate evaluation-mode simulator: one world per "
-                         "--eprobe_tile frames of each clip, started a random lead in [--eprobe_lead_min, --eprobe_lead_max] "
-                         "frames earlier on the reference")
-parser.add_argument("--eprobe_tile", type=int, default=300)
-parser.add_argument("--eprobe_lead_min", type=int, default=200)
-parser.add_argument("--eprobe_lead_max", type=int, default=450)
-parser.add_argument("--eprobe_every", type=int, default=250)
-parser.add_argument("--eprobe_start", type=int, default=1250, help="first sweep (before it, nearly every probe fails and the focus is ~uniform)")
+parser.add_argument("--eprobe_share", type=float,
+                    help="reset share for bins before EMA failures (0 = off), before the P1/P2 rare-stage floor. "
+                         "The separate deterministic simulator sweeps --eprobe_tile-frame windows with a randomized lead "
+                         "every --eprobe_every iterations. P1/P2 rotate up to 128 windows per sweep")
+parser.add_argument("--eprobe_tile", type=int)
+parser.add_argument("--eprobe_lead_min", type=int)
+parser.add_argument("--eprobe_lead_max", type=int)
+parser.add_argument("--eprobe_every", type=int)
+parser.add_argument("--eprobe_start", type=int, help="first sweep (before it, nearly every probe fails and the focus is ~uniform)")
 parser.add_argument("--eprobe_win", type=int, default=10, help="bins (1 s each) before a failure that receive the focus resets")
 parser.add_argument("--eprobe_decay", type=float, default=0.5, help="per-sweep decay of the failure counts")
 parser.add_argument("--eprobe_graph", action="store_true",
@@ -134,7 +169,7 @@ parser.add_argument("--graph_early", action="store_true",
 parser.add_argument("--cuda_graph", action="store_true",
                     help="systems: capture one world-model update and one policy + critic update (forward, backward, optimizer, "
                          "EMA) as CUDA graphs once the replay buffer is full, then replay them (needs --no_sync --fused_adam)")
-parser.add_argument("--lr_decay_iters", type=int, default=250_000)
+parser.add_argument("--lr_decay_iters", type=int)
 parser.add_argument("--full_at_updates", type=int, nargs="+", default=(),
                     help="save full checkpoints at successful actor updates, stopping at the final requested update (one actor per collection)")
 parser.add_argument("--ckpt_every", type=int, default=2000)
@@ -169,24 +204,36 @@ if args.task == "box_carry" and args.reset_masked:
 if args.motion_dir:
     args.motion_dir = os.path.abspath(args.motion_dir)
 
+import mujoco
 import torch
 import torch.nn as nn
 
-from blinkmimic.box_carry import task_motion, task_robot
+from blinkmimic.box_carry import BOX_FEATURE_DIM, STAGES, box_features, task_motion, task_robot
+from blinkmimic.alternating import (
+    GATE_VERSION, RUNGS, RUNG_STEPS, GateController, action_mse, cmd_domain_exit, command_lr, imagined_dagger,
+    legacy_imagined_dagger, m3_result, soft_cmd_domain_exit, teacher_domain_after_step,
+)
 from blinkmimic.buffer import ReplayBuffer
+from blinkmimic.carry_reset import cap_stage_focus, inverse_sweep_weights, sole_collision_spheres
+from blinkmimic.carry_task import CarryStudentTask
+from blinkmimic.cmd_gen import CommandState, mirror_cmd
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import PHYSICS_DT, TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MDP, inv_dim, unflatten_state
+from blinkmimic.mdp import MDP, RewardCfg, flatten_state, inv_dim, invariant_features, unflatten_state
 from blinkmimic.motion import CONTROL_DT
 import blinkmimic.networks as networks
 import blinkmimic.rotations as rotations
 from blinkmimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
 from blinkmimic.mirror import Mirror
 from blinkmimic.objective import actor_objective
-from blinkmimic.mdp import flatten_state
+from blinkmimic.optim import adam_state_with_added_params, cosine_lr, slow_adam_group
 from blinkmimic.sensing import ObsPipeline
-from blinkmimic.tri_latent import BODY, ReconstructionHeads, TriLatentPolicy, privileged, tri_world_kwargs
+from blinkmimic.tri_latent import (
+    BODY, BODY_WITH_ROOT, CAUSAL_VARIANTS, DIRECT_VARIANTS, GEOMETRY_VARIANTS, P0_VARIANT, P2_VARIANT,
+    SHADOW_VERSION, ReconstructionHeads, TriLatentPolicy, expand_rel_root_rows, init_depth_gate, step_depth_gate,
+    tri_world_kwargs,
+)
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -196,11 +243,21 @@ dev = "cuda:0"
 os.makedirs(args.log_dir, exist_ok=True)
 if args.resume:
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
+    saved_student = ck["args"].get("student_mode", "off")
+    migrate_alternating = saved_student == "shadow" and args.student_mode == "alternating"
+    if args.student_mode is not None and args.student_mode != saved_student and not migrate_alternating:
+        parser.error(f"--resume uses --student_mode {saved_student}")
+    args.student_mode = args.student_mode or saved_student
+    saved_reward = ck["args"].get("student_reward", "soft_track")
+    if saved_student == "alternating" and args.student_reward not in (None, saved_reward):
+        parser.error(f"--resume uses --student_reward {saved_reward}")
+    if not migrate_alternating:
+        args.student_reward = args.student_reward or saved_reward
     saved_variant = ck["args"].get("tri_variant", "original")
     if args.tri_variant is not None and args.tri_variant != saved_variant:
         parser.error(f"--resume uses --tri_variant {saved_variant}")
     args.tri_variant = saved_variant
-    if saved_variant in ("expanded", "direct_body"):
+    if saved_variant == "expanded" or saved_variant in DIRECT_VARIANTS:
         saved_input = ck["args"].get("tri_actor_input", "residual")
         if args.tri_actor_input is not None and args.tri_actor_input != saved_input:
             parser.error(f"--resume uses --tri_actor_input {saved_input}")
@@ -214,11 +271,174 @@ if args.resume:
 args.critic_cadence = args.critic_cadence or "collection"
 args.wrist_sampling = args.wrist_sampling or "native"
 args.tri_variant = args.tri_variant or "original"
-DIRECT = args.tri_variant == "direct_body"
-EXPANDED = args.tri_variant in ("expanded", "direct_body")
+args.student_mode = args.student_mode or "off"
+CAUSAL = args.tri_variant in CAUSAL_VARIANTS
+GEOMETRY_SUPERVISION = args.tri_variant in GEOMETRY_VARIANTS
+saved = ck["args"] if CAUSAL and args.resume else {}
+if args.iterations is None:
+    default_iterations = 16_000 if GEOMETRY_SUPERVISION else 5_000 if CAUSAL else 320_000
+    args.iterations = saved.get("iterations", default_iterations)
+ALTERNATING = args.student_mode == "alternating"
+WITH_COMMANDS = args.student_mode != "off"
+P2 = args.tri_variant == P2_VARIANT
+MODEL_B_SHADOW = P2 and args.student_mode == "shadow"
+MODEL_B_ALTERNATING = P2 and ALTERNATING
+MODEL_B_COMMANDS = P2 and WITH_COMMANDS
+M3_TEST = args.alternating_test in ("m3", "m3_smoke")
+m3_windows = list(ck.get("m3_windows", ())) if M3_TEST and args.resume else []
+saved_gate_version = ck.get("alternating_gate_version", 1) if args.resume else GATE_VERSION
+alternating_defaults = dict(stage1_5_iters=100, pi_warmup_iters=100, pi_lr=8e-5, anchor_weight=.2,
+                            dagger_weight=.25, stage2_cmd_bptt_lr=0., gate_chunk_envs=512,
+                            stage3_unfreeze_depth=False, student_reward_blend=1., student_track_term=False,
+                            stage3_dagger_weight=0., tracking_gate_min=0.)
+if MODEL_B_ALTERNATING:
+    for key, default in alternating_defaults.items():
+        if getattr(args, key) is None:
+            value = saved.get(key)
+            if key == "dagger_weight" and saved_gate_version < 4 and value == .5:
+                value = None
+            setattr(args, key, value if value is not None else default)
+    if (args.stage1_5_iters < 1 or args.pi_warmup_iters < 2 or not 2e-5 <= args.pi_lr < float("inf")
+            or not 0 <= args.anchor_weight < float("inf") or not 0 <= args.dagger_weight < float("inf")
+            or not 0 <= args.stage2_cmd_bptt_lr < float("inf")
+            or not 0. <= args.student_reward_blend <= 1.
+            or not 0. <= args.stage3_dagger_weight < float("inf")
+            or not 0. <= args.tracking_gate_min <= 1.
+            or not 1 <= args.gate_chunk_envs <= 512):
+        parser.error("invalid alternating_p2 warmup length, LR, loss weight or gate chunk size")
+    if args.alternating_test == "m6" and args.num_envs != 4096:
+        parser.error("the M6 experiment requires 4096 training environments")
+    if args.student_reward not in (None, "command"):
+        parser.error("alternating_p2 uses the command task reward")
+elif args.alternating_test or any(getattr(args, key) is not None for key in alternating_defaults):
+    parser.error("P2 alternating controls require --tri_variant direct_body_p2 --student_mode alternating")
+if ALTERNATING and args.pi_lr_mult is None:
+    args.pi_lr_mult = .5
+args.student_reward = args.student_reward or ("command" if MODEL_B_ALTERNATING else "soft_track")
+def check_depth_resume(parser, stage, unfreeze_depth, previous_args):
+    if stage == 3 and unfreeze_depth != bool(previous_args.get("stage3_unfreeze_depth", False)):
+        parser.error("--stage3_unfreeze_depth must match the Stage 3 checkpoint's depth optimizer architecture")
+
+
+gate_state = ck.get("gate", {}) if ALTERNATING and args.resume else {}
+gate_fields = set(GateController.__dataclass_fields__)
+gate = GateController(**({k: v for k, v in gate_state.items() if k in gate_fields} | {"model_b": MODEL_B_ALTERNATING}))
+if ALTERNATING:
+    if saved_gate_version < 2 or (MODEL_B_ALTERNATING and saved_gate_version < GATE_VERSION):
+        gate.passed_windows = 0
+        m3_windows.clear()
+    command_decay_end = ck.get("command_decay_end", ck["args"]["iterations"]) if args.resume else args.iterations
+    if args.pi_ema is None:
+        args.pi_ema = ck["args"].get("pi_ema", .995) if args.resume and not migrate_alternating else .995
+    if (args.wm_batches, args.actor_updates or 1, args.critic_epochs * args.critic_minibatches) != (5, 1, 20):
+        parser.error("alternating uses five WM updates, one Actor update and twenty Critic updates per iteration")
+    if args.horizon != 32:
+        parser.error("alternating uses a 32-step imagination horizon")
+    if MODEL_B_ALTERNATING:
+        if args.resume:
+            check_depth_resume(parser, gate.stage, args.stage3_unfreeze_depth, saved)
+            if gate.stage == 3 and args.stage3_dagger_weight > 0 and "teacher_pi" not in ck:
+                parser.error("--stage3_dagger_weight > 0 cannot resume a Stage 3 checkpoint without teacher_pi")
+        gate.stage1_5_iters = args.stage1_5_iters
+        gate.pi_warmup_iters = args.pi_warmup_iters
+        if "pi_warmup_total" not in gate_state:
+            gate.pi_warmup_total = gate.pi_warmup_iters
+        gate.initial_dagger_weight = args.dagger_weight
+        gate.stage3_dagger_weight = args.stage3_dagger_weight
+        gate.student_reward_blend = args.student_reward_blend
+        gate.tracking_gate_min = args.tracking_gate_min
+        if saved_gate_version < GATE_VERSION or any(saved.get(key) != getattr(args, key)
+                                                    for key in ("gate_chunk_envs", "motion_dir", "seed")):
+            gate.teacher_success = gate.teacher_fast_success = None
+        joint_decay_end = ck.get("joint_decay_end", args.iterations) if args.resume else args.iterations
+elif args.student_reward == "command":
+    parser.error("--student_reward command requires --student_mode alternating")
+DIRECT = args.tri_variant in DIRECT_VARIANTS
+EXPANDED = DIRECT or args.tri_variant == "expanded"
+if MODEL_B_COMMANDS:
+    saved_predict_rel = bool(saved.get("predict_rel_root", False))
+    if args.resume and args.predict_rel_root and not saved_predict_rel:
+        parser.error("--predict_rel_root does not match the saved policy architecture")
+    args.predict_rel_root = saved_predict_rel if args.predict_rel_root is None else args.predict_rel_root
+    saved_cmd_dim = int(saved.get("cmd_dim", 7))
+    if args.resume and args.cmd_dim is not None and args.cmd_dim != saved_cmd_dim:
+        parser.error(f"--cmd_dim does not match the saved policy architecture ({saved_cmd_dim})")
+    args.cmd_dim = saved_cmd_dim if args.cmd_dim is None else args.cmd_dim
+    for key, default in (("stage1_wm_updates", 0), ("cmd_lr", 3e-4), ("cmd_lr_min", 6e-5), ("cmd_action_weight", 8.)):
+        if getattr(args, key) is None:
+            setattr(args, key, saved.get(key) if saved.get(key) is not None else default)
+    if args.stage1_wm_updates < 0 or not 0 < args.cmd_lr_min <= args.cmd_lr < float("inf"):
+        parser.error("shadow_p2 needs nonnegative WM updates and finite, positive command learning rates")
+    if not 0 <= args.cmd_action_weight < float("inf"):
+        parser.error("--cmd_action_weight must be finite and nonnegative")
+    if args.wm_mirror != .5 or args.wm_batch % 2:
+        parser.error("shadow_p2 requires --wm_mirror 0.5 and an even --wm_batch for paired camera frames")
+    if MODEL_B_ALTERNATING and args.stage1_wm_updates != 0:
+        parser.error("alternating_p2 requires zero Stage 1 WM updates")
+    decay_default = 1500 if MODEL_B_ALTERNATING else args.iterations
+    command_decay_end = ck.get("command_decay_end", decay_default) if args.resume else decay_default
+    if MODEL_B_ALTERNATING and args.resume and migrate_alternating:
+        gate.stage1_step = ck["iteration"]
+    print(f"shadow_p2 schedule: {args.stage1_wm_updates} WM updates/iteration, command LR {args.cmd_lr:g} to "
+          f"{args.cmd_lr_min:g} over {command_decay_end} iterations", flush=True)
+else:
+    if any(value is not None for value in (args.stage1_wm_updates, args.cmd_lr, args.cmd_lr_min, args.cmd_action_weight,
+                                            args.predict_rel_root)) or args.cmd_dim not in (None, 7):
+        parser.error("command LR, action weight, Stage 1 WM updates, --predict_rel_root and --cmd_dim 10 require P2 command training")
+    args.predict_rel_root = False
+    args.cmd_dim = 7
+FROZEN_STAGE1_WM = MODEL_B_SHADOW and args.stage1_wm_updates == 0
+legacy_defaults = dict(wm_only_iters=500, lr_decay_iters=250_000, pi_lr_mult=1., pi_ema=0., render_mesh_dedup="off",
+                       render_reset_subset="off",
+                       eprobe_share=0., eprobe_tile=300, eprobe_lead_min=200, eprobe_lead_max=450,
+                       eprobe_every=250, eprobe_start=1250)
+carry_defaults = dict(wm_only_iters=200, lr_decay_iters=args.iterations, pi_lr_mult=2., pi_ema=.995,
+                      render_mesh_dedup="on" if P2 else "off", eprobe_share=.15, eprobe_tile=150,
+                      eprobe_lead_min=30, eprobe_lead_max=75, eprobe_start=1000)
+defaults = legacy_defaults
+if GEOMETRY_SUPERVISION:
+    defaults = legacy_defaults | carry_defaults
+elif args.tri_variant == P0_VARIANT:
+    defaults = legacy_defaults | dict(wm_only_iters=0, pi_lr_mult=4., pi_ema=.995)
+if MODEL_B_SHADOW:
+    defaults |= dict(wm_only_iters=0, pi_lr_mult=1., pi_ema=0., eprobe_share=0.)
+elif MODEL_B_ALTERNATING:
+    defaults |= dict(wm_only_iters=0, eprobe_share=0.)
+for key, default in defaults.items():
+    if getattr(args, key) is None:
+        setattr(args, key, saved.get(key, default))
+if args.wm_only_iters < 0 or args.lr_decay_iters < 1:
+    parser.error("--wm_only_iters must be nonnegative and --lr_decay_iters must be positive")
+if args.render_mesh_dedup == "on" and not P2:
+    parser.error("--render_mesh_dedup on requires --tri_variant direct_body_p2")
+if args.render_reset_subset == "on" and not P2:
+    parser.error("--render_reset_subset on requires --tri_variant direct_body_p2")
+if CAUSAL:
+    print(f"Training schedule: iterations={args.iterations}, lr_decay_iters={args.lr_decay_iters}, "
+          f"wm_only_iters={args.wm_only_iters}, pi_lr_mult={args.pi_lr_mult}, pi_ema={args.pi_ema}", flush=True)
+if args.eprobe_share and (not 0 < args.eprobe_share <= 1 or args.eprobe_every < 1 or args.eprobe_tile < 1
+                          or not 0 <= args.eprobe_lead_min <= args.eprobe_lead_max):
+    parser.error("invalid evaluation-guided reset schedule")
+if args.contact_reward is None:
+    args.contact_reward = (ck["args"].get("contact_reward", .60) if args.resume else .60) if CAUSAL else 0.
+if CAUSAL:
+    args.ref_contact_fix = True
+if args.teacher_ckpt and (not WITH_COMMANDS or args.resume):
+    parser.error("--teacher_ckpt is for a fresh latent-B run")
+if WITH_COMMANDS:
+    if not (TRI and (args.tri_variant == "direct_body" or MODEL_B_COMMANDS) and args.hist == 10) or (not ALTERNATING and args.pi_ema) or args.full_at_updates:
+        parser.error("latent-B training needs direct_body or direct_body_p2, ten history frames and iteration-based checkpointing")
+    if not (args.resume or args.teacher_ckpt):
+        parser.error("shadow needs --teacher_ckpt or --resume")
+    if min(args.buffer_steps, args.warmup_steps) < max(args.hist, args.wm_window):
+        parser.error("shadow replay and warmup must cover both the body history and the WM window")
+    if args.teacher_ckpt:
+        args.teacher_ckpt = os.path.abspath(args.teacher_ckpt)
 if TRI and (args.task != "box_carry" or args.goal_frames != 10 or args.depth_chunk < 1 or
-            args.pi_ref_skip or args.eprobe_share or args.collect_graph):
+            args.pi_ref_skip or args.collect_graph):
     parser.error("incompatible sensor-policy task, reference or collection configuration")
+if TRI and args.eprobe_share and (not GEOMETRY_SUPERVISION or args.eprobe_graph or args.eprobe_async or not args.pi_ema):
+    parser.error("tri_latent evaluation-guided resets require P1 or P2, an EMA policy and eager probes")
 if TRI and not DIRECT and (args.pi_ema or args.wm_mirror or args.pi_opt != "adam" or args.wm_opt != "adam"):
     parser.error("the historical tri-latent variants use their original optimizer and augmentation settings")
 if DIRECT and (args.wm_mirror not in (0., .5) or args.tri_actor_input not in (None, "reencoded")):
@@ -235,48 +455,94 @@ if args.wrist_sampling != "native" and not EXPANDED:
 if args.carry_nconmax is not None and (not TRI or args.carry_nconmax < 1):
     parser.error("--carry_nconmax needs a positive capacity and the tri_latent carry collector")
 if EXPANDED and not TRI:
-    parser.error("--tri_variant expanded requires --policy_mode tri_latent")
+    parser.error("the selected --tri_variant requires --policy_mode tri_latent")
 if EXPANDED and not DIRECT and args.buffer_steps < args.hist + args.wm_window - 1:
     parser.error("expanded replay needs buffer_steps >= hist + wm_window - 1")
 
 robot = task_robot(args.robot, args.task)
 J = robot.num_joints
 kin = Kinematics(robot, dev)
-motion = task_motion(args.task, args.motion_dir, robot, kin, dev)
+motion = task_motion(args.task, args.motion_dir, robot, kin, dev, with_commands=WITH_COMMANDS, cmd_dim=args.cmd_dim)
+if MODEL_B_ALTERNATING and args.gate_chunk_envs < sum(stage in STAGES[3:] for stage in motion.stages):
+    parser.error("--gate_chunk_envs must fit all locomotion and stand-up clips in one fast probe")
 OBJECT_STATE = motion.object_state
 decode_state = partial(unflatten_state, object_state=OBJECT_STATE)
 if OBJECT_STATE:
     print(f"box_carry: {len(motion.names)} clips, {motion.num_frames} frames at 50 Hz", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
+reward_cfg = RewardCfg(w_foot_pos=.5, w_box_ori=1.2, w_action_rate=-.05) if CAUSAL else RewardCfg()
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing, reward_cfg)
+if ALTERNATING:
+    student_task = CarryStudentTask(mdp, robot.joint_names)
+    p_imag, p_collect, dagger_weight, reward_blend = [torch.zeros((), device=dev) for _ in range(4)]
+    alternating_window = torch.zeros(4, dtype=torch.float64, device=dev)
+    for tensor, value in zip((p_imag, p_collect, dagger_weight), gate.schedule):
+        tensor.fill_(value)
+    RESUME_ALTERNATING_WINDOW = ck.get("alternating_window") if args.resume else None
+    truncate_students = False
+if MODEL_B_ALTERNATING:
+    anchor_weight = torch.full((), args.anchor_weight, device=dev)
+    actor_lr_scale = torch.zeros((), device=dev)
+    gate_wm8 = torch.zeros(4, dtype=torch.float64, device=dev)
+    wm8_enabled = torch.zeros((), dtype=torch.bool, device=dev)
+    gate_actor_losses = torch.zeros(4, dtype=torch.float64, device=dev)
+    if args.resume and saved_gate_version >= GATE_VERSION:
+        for key, window in (("gate_wm8", gate_wm8), ("gate_actor_losses", gate_actor_losses)):
+            if key in ck:
+                window.copy_(ck[key])
+    elif args.resume and "gate_wm8" in ck:
+        print("--resume: restarting v5 gate statistics (previous checkpoint lacks dual WM windows)", flush=True)
+    best_actor = ck.get("best_actor") if args.resume else None
+    if best_actor is not None:
+        best_actor["weights"] = {key: value.cpu() for key, value in best_actor["weights"].items()}
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
+STUDENT_CRITIC_IN = CRITIC_IN + args.cmd_dim if MODEL_B_ALTERNATING else 0
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = args.no_sync
 rotations.ELEMENTWISE = args.fused_rot
+import torch._dynamo as dynamo
+
+dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, 64)
+if hasattr(dynamo.config, "recompile_limit"):
+    dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
 
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT, object_state=OBJECT_STATE,
-                **(tri_world_kwargs(args.tri_variant) if TRI else {})).to(dev)
+                **(tri_world_kwargs(args.tri_variant, kin) if TRI else {})).to(dev)
 if TRI:
     from blinkmimic.carry_camera import CarryCamera
-    from blinkmimic.tri_training import TriLatentUpdates
+    from blinkmimic.tri_training import (
+        COMMAND_METRICS, DEPTH_GEOMETRY_METRICS, TriLatentUpdates, command_parameters, frozen_command_modules,
+        load_shadow_teacher, load_with_added_modules, validate_command_optimizers,
+    )
 
-    pi = TriLatentPolicy(Hh, args.tri_variant).to(dev)
-    decoders = ReconstructionHeads(Hh, args.tri_variant).to(dev)
+    pi = TriLatentPolicy(Hh, args.tri_variant, with_commands=WITH_COMMANDS,
+                         predict_rel_root=args.predict_rel_root, cmd_dim=args.cmd_dim).to(dev)
+    decoders = ReconstructionHeads(Hh, args.tri_variant, with_commands=WITH_COMMANDS,
+                                   cmd_dim=args.cmd_dim).to(dev)
     fail_head = Critic(CRITIC_IN).to(dev)
     vector_encoders = (pi.priv_encoder,) if DIRECT else (pi.body_encoder, pi.priv_encoder)
-    wm_params = [p for module in (wm, *vector_encoders, pi.depth_encoder, decoders) for p in module.parameters()]
+    if CAUSAL:
+        vector_encoders += (pi.priv_ln,)
+    depth_encoders = (pi.depth_encoder, pi.depth_ln) if CAUSAL else (pi.depth_encoder,)
+    if MODEL_B_COMMANDS:
+        wm_modules = (wm,)
+    elif WITH_COMMANDS:
+        wm_modules = (wm, decoders.depth_box_head)
+    else:
+        wm_modules = (wm, *vector_encoders, *depth_encoders, decoders)
+    wm_params = [p for module in wm_modules for p in module.parameters()]
     actor_params = list(pi.actor.parameters())
 else:
     pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
                 **policy_kwargs(vars(args), robot)).to(dev)
     wm_params, actor_params = list(wm.parameters()), list(pi.parameters())
-critic = Critic(CRITIC_IN).to(dev)
+critic = Critic(CRITIC_IN, conditional=ALTERNATING, student_in_dim=STUDENT_CRITIC_IN).to(dev)
 if EXPANDED:
     modules = dict(policy=pi, world=wm, decoders=decoders, critic=critic, failure=fail_head)
     print("Parameters", {name: sum(p.numel() for p in m.parameters()) for name, m in modules.items()}, flush=True)
@@ -293,12 +559,16 @@ adam_kw = lambda: {"fused": True, "capturable": True, "lr": torch.tensor(args.lr
 if args.wm_opt == "muon" or args.pi_opt == "muon":
     from blinkmimic.optim import MuonAdam
 if args.wm_opt == "muon":
-    wm_modules = nn.ModuleList([wm, *vector_encoders, pi.depth_encoder, decoders]) if DIRECT else wm
+    wm_owner = nn.ModuleList(wm_modules) if DIRECT else wm
     # Include the separated output Linear so the final hidden trunk matrix is still a Muon matrix.
     wm_mlp = nn.Sequential(wm.net, wm.dynamics_head) if DIRECT else wm.net
-    opt_wm = MuonAdam(wm_modules, [wm_mlp], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH)
+    opt_wm = MuonAdam(wm_owner, [wm_mlp], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH)
 else:
     opt_wm = torch.optim.Adam(wm_params, **adam_kw())
+if GEOMETRY_SUPERVISION and not MODEL_B_COMMANDS:
+    adam_wm = opt_wm.adam if args.wm_opt == "muon" else opt_wm
+    encoder_params = (p for m in (*vector_encoders, *depth_encoders) for p in m.parameters())
+    slow_adam_group(adam_wm, encoder_params, .25)
 if args.pi_opt == "muon":
     pi_module = pi.actor if DIRECT else pi
     pi_mlps = [pi.actor] if DIRECT else [pi.enc, pi.dec]
@@ -307,15 +577,82 @@ elif TRI:
     opt_pi = torch.optim.AdamW(actor_params, betas=(.9, .95), weight_decay=0., **adam_kw())
 else:
     opt_pi = torch.optim.Adam(pi.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw())
+
+
+specialization_depth_modules = (pi.depth_encoder, pi.depth_ln) if MODEL_B_ALTERNATING else ()
+
+
+def add_specialization_params():
+    base_optimizer = opt_pi if isinstance(opt_pi, torch.optim.Optimizer) else opt_pi.adam
+    if MODEL_B_ALTERNATING:
+        if not args.stage3_unfreeze_depth:
+            return []
+        params = [p for module in specialization_depth_modules for p in module.parameters()]
+        lr_scale = .25
+    else:
+        params, lr_scale = list(pi.cmd_encoder.parameters()), .20
+    base_optimizer.add_param_group(dict(params=params, lr_scale=lr_scale, **adam_kw()))
+    return params
+
+
+specialization_params = add_specialization_params() if ALTERNATING and gate.stage == 3 else []
 NONFINITE = torch.zeros((), dtype=torch.long, device=dev)  # --no_sync: skipped non-finite policy updates
 pi_avg = torch.optim.swa_utils.AveragedModel(pi, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(args.pi_ema),
                                              use_buffers=True) if args.pi_ema > 0 else None  # fmt: skip
 opt_v = torch.optim.Adam(critic.parameters(), **adam_kw())
 optimizers = [opt_wm, opt_pi, opt_v]
+keep_stage3_teacher = MODEL_B_ALTERNATING and args.stage3_dagger_weight > 0
+if WITH_COMMANDS:
+    teacher = None if (MODEL_B_ALTERNATING and gate.stage == 3 and not keep_stage3_teacher) else (
+        TriLatentPolicy(Hh, args.tri_variant).to(dev).eval().requires_grad_(False)
+    )
+    command_scale = torch.ones(pi.latent_dims[-1], device=dev)
+    for module in frozen_command_modules(pi, decoders):
+        module.requires_grad_(False)
+    pi.actor.requires_grad_(ALTERNATING and gate.stage >= 2)
+    critic.requires_grad_(ALTERNATING and gate.stage >= (1.5 if MODEL_B_ALTERNATING else 2))
+    cmd_params = command_parameters(pi, decoders)
+    opt_cmd = torch.optim.AdamW(cmd_params, weight_decay=0.0, **adam_kw())
+    optimizers.append(opt_cmd)
+    if MODEL_B_ALTERNATING:
+        cmd_bptt_params = tuple(pi.cmd_encoder.parameters()) + tuple(pi.cmd_ln.parameters())
+        opt_cmd_rl = torch.optim.AdamW(cmd_bptt_params, weight_decay=0.0, **adam_kw())
+        optimizers.append(opt_cmd_rl)
+
+
+def retire_command_auxiliary():
+    global cmd_params
+    auxiliary = set(decoders.cmd_aux_head.parameters())
+    opt_cmd.zero_grad(set_to_none=True)
+    cmd_params = tuple(p for p in cmd_params if p not in auxiliary)
+    opt_cmd.param_groups[0]["params"] = list(cmd_params)
+    for p in auxiliary:
+        opt_cmd.state.pop(p, None)
+    decoders.cmd_aux_head = None
+
+
+if MODEL_B_ALTERNATING and gate.stage == 3:
+    if not keep_stage3_teacher:
+        retire_command_auxiliary()
+    for module in specialization_depth_modules:
+        module.requires_grad_(args.stage3_unfreeze_depth)
 if TRI:
     opt_fail = torch.optim.Adam(fail_head.parameters(), **adam_kw())
     optimizers.append(opt_fail)
-    tri = TriLatentUpdates(pi, wm, decoders, fail_head, mdp, motion, normalize_xi, args)
+    tri = TriLatentUpdates(pi, wm, decoders, fail_head, mdp, motion, normalize_xi, args,
+                           teacher=teacher if WITH_COMMANDS else None, command_scale=command_scale if WITH_COMMANDS else None)
+    tri.validate_wm_clip_params(wm_params)
+    if MODEL_B_COMMANDS and teacher is not None:
+        validate_command_optimizers(pi, teacher, decoders, opt_cmd=opt_cmd, opt_wm=opt_wm, opt_pi=opt_pi,
+                                    opt_v=opt_v, opt_fail=opt_fail)
+        if MODEL_B_SHADOW:
+            NONFINITE = tri.command_nonfinite
+    if MODEL_B_ALTERNATING:
+        fail_head.requires_grad_(False)
+        wm.requires_grad_(gate.stage >= 1.5)
+    if FROZEN_STAGE1_WM:
+        wm.requires_grad_(False)
+        fail_head.requires_grad_(False)
 
 start_it, wall_offset, sim_steps = 0, 0.0, 0
 # Raw action components outside the command boundary / components seen, for real and imagined actions.
@@ -333,12 +670,43 @@ def count_commands(commands, index, valid=None):
 
 
 
-def load_opt_states(ck: dict):
+def load_opt_states(ck: dict, *, upgrade_shadow=False, migrate_critic=False):
     """Optimizer states of a checkpoint; with --cuda_graph the device learning-rate tensors are kept (filled)."""
     lr_t = {id(o): [g["lr"] for g in o.param_groups] for o in optimizers}
-    opt_wm.load_state_dict(ck["opt_wm"]), opt_pi.load_state_dict(ck["opt_pi"]), opt_v.load_state_dict(ck["opt_v"])
+    if not upgrade_shadow:
+        opt_wm.load_state_dict(ck["opt_wm"])
+    policy_state = ck["opt_pi"]
+    if MODEL_B_ALTERNATING and gate.stage == 3 and specialization_params:
+        adam = opt_pi if isinstance(opt_pi, torch.optim.Optimizer) else opt_pi.adam
+        saved_adam = policy_state if adam is opt_pi else policy_state["adam"]
+        if len(saved_adam["param_groups"][-1]["params"]) == len(list(pi.depth_encoder.parameters())):
+            migrated = adam_state_with_added_params(adam, saved_adam, pi.depth_ln.parameters())
+            policy_state = migrated if adam is opt_pi else dict(policy_state, adam=migrated)
+    if ALTERNATING and not MODEL_B_ALTERNATING and gate.stage == 3:
+        saved_adam = policy_state if isinstance(opt_pi, torch.optim.Optimizer) else policy_state["adam"]
+        group = saved_adam["param_groups"][-1]
+        count = len(specialization_params)
+        if len(group["params"]) == count + len(list(pi.depth_encoder.parameters())):
+            # Older Stage 3 checkpoints put the depth parameters after the command encoder.
+            for param_id in group["params"][count:]:
+                saved_adam["state"].pop(param_id, None)
+            group["params"] = group["params"][:count]
+    opt_pi.load_state_dict(policy_state)
+    if not migrate_critic:
+        opt_v.load_state_dict(ck["opt_v"])
     if TRI:
         opt_fail.load_state_dict(ck["opt_fail"])
+    if WITH_COMMANDS and not upgrade_shadow:
+        opt_cmd.load_state_dict(ck["opt_cmd"])
+        cmd_rl = globals().get("opt_cmd_rl")
+        if cmd_rl is not None and "opt_cmd_rl" in ck:
+            cmd_rl.load_state_dict(ck["opt_cmd_rl"])
+        if pi.predict_rel_root:
+            for param in pi.hat_rel[-1].parameters():
+                moments = opt_cmd.state.get(param, {})
+                for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if name in moments:
+                        moments[name] = expand_rel_root_rows(moments[name], param)
     for o in optimizers:
         for g, lr0 in zip(o.param_groups, lr_t[id(o)]):
             if torch.is_tensor(lr0) and g["lr"] is not lr0:
@@ -348,6 +716,15 @@ def load_opt_states(ck: dict):
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
+upgrade_shadow = WITH_COMMANDS and not MODEL_B_COMMANDS and args.resume and ck.get("shadow_version", 1) < SHADOW_VERSION
+
+
+if WITH_COMMANDS and not args.resume:
+    source = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=True)
+    load_shadow_teacher(source, pi, teacher, decoders, wm, critic, fail_head, conditional_critic=ALTERNATING)
+    print(f"shadow teacher loaded from iteration {source['iteration']}: {args.teacher_ckpt}", flush=True)
+    del source
+
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
@@ -357,24 +734,77 @@ if args.resume:
     if ck["args"].get("policy_mode", "legacy") != args.policy_mode:
         raise ValueError("Checkpoint and training policy modes differ")
     if TRI:
-        decoders.load_state_dict(ck["decoders"])
+        if upgrade_shadow:
+            weights = {key: value for key, value in ck["decoders"].items() if not key.startswith("depth_box_head.")}
+            load_with_added_modules(decoders, weights, ("depth_box_head.",))
+        else:
+            decoders.load_state_dict(ck["decoders"])
         fail_head.load_state_dict(ck["fail_head"])
     if args.actor_updates is None:
         args.actor_updates = ck["args"].get("actor_updates", 1)
         validate_schedule(args.actor_updates)
     check_pruned(ck.get("args", {}), what=args.resume)
-    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
-    load_opt_states(ck)
+    if P2 and "wrist_head.2.weight" in ck["wm"]:
+        for key, value in wm.wrist_head[1].state_dict().items():
+            ck["wm"][f"wrist_head.1.{key}"] = value
+            ck["wm"][f"wrist_head.3.{key}"] = ck["wm"].pop(f"wrist_head.2.{key}")
+        saved_opt = ck["opt_wm"]["adam"] if args.wm_opt == "muon" else ck["opt_wm"]
+        migrated = adam_state_with_added_params(adam_wm, saved_opt, wm.wrist_head[1].parameters())
+        if args.wm_opt == "muon":
+            ck["opt_wm"]["adam"] = migrated
+        else:
+            ck["opt_wm"] = migrated
+        print("--resume: migrated the P2 wrist head and its optimizer state", flush=True)
+    wm.load_state_dict(ck["wm"])
+    pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+    legacy_dual_critic = (
+        MODEL_B_ALTERNATING and not migrate_alternating
+        and ("student_net.0.weight" not in ck["critic"]
+             or ck["critic"]["student_net.0.weight"].shape != critic.student_net[0].weight.shape)
+    )
+    if ALTERNATING and migrate_alternating:
+        critic.load_unconditional(ck["critic"])
+    elif legacy_dual_critic:
+        migrated_critic = {k: v for k, v in ck["critic"].items() if not k.startswith(("student_net.", "student_norm."))}
+        migrated_critic["net.0.weight"] = migrated_critic["net.0.weight"][:, :CRITIC_IN]
+        critic.load_unconditional(migrated_critic)
+        print("--resume: migrated legacy single-head conditional Critic to dual-head Critic", flush=True)
+    else:
+        critic.load_state_dict(ck["critic"])
+    if WITH_COMMANDS:
+        if teacher is not None:
+            teacher.load_state_dict(ck["teacher_pi"])
+        if upgrade_shadow:
+            pi.depth_encoder.load_state_dict(teacher.depth_encoder.state_dict())
+            pi.depth_norm.load_state_dict(teacher.depth_norm.state_dict())
+            pi.cmd_norm.load_state_dict(networks.RunningNorm(3).state_dict())
+            print("shadow upgrade: restored Model A depth and restarted geometry, command statistics and optimizers", flush=True)
+        else:
+            tri.restore_command_scale(ck["sigma_a_cal"] if "sigma_a_cal" in ck else ck["command_scale"])
+            # Symmetrize the two signed axes in the accumulated command statistics.
+            if not MODEL_B_COMMANDS:
+                pi.cmd_norm.var[1:].add_(pi.cmd_norm.mean[1:].square())
+                pi.cmd_norm.mean[1:].zero_()
+    load_opt_states(
+        ck,
+        upgrade_shadow=upgrade_shadow,
+        migrate_critic=(ALTERNATING and migrate_alternating) or legacy_dual_critic,
+    )
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
     if pi_avg is not None:
         if ck.get("pi_avg") is not None:
             pi_avg.load_state_dict(ck["pi_avg"])
-        else:  # checkpoint of the code before this fix: "pi" holds the average; continue the EMA from it
+        elif not ALTERNATING or gate.stage >= 2:
             pi_avg.module.load_state_dict(ck["pi"])
             pi_avg.n_averaged.fill_(1)
             print(f"--resume: no pi_avg in {args.resume}; EMA continued from the saved averaged policy 'pi'", flush=True)
-    if args.full_at_updates:
+    if ALTERNATING and not MODEL_B_ALTERNATING and gate.stage == 3:
+        for policy in (pi, pi_avg.module):
+            policy.depth_encoder.load_state_dict(teacher.depth_encoder.state_dict())
+            policy.depth_norm.load_state_dict(teacher.depth_norm.state_dict())
+    if args.full_at_updates or ALTERNATING or GEOMETRY_SUPERVISION:
         NONFINITE.fill_(ck.get("nonfinite", 0))
+    if args.full_at_updates:
         if "budget_counts" in ck:
             budget_counts.copy_(ck["budget_counts"])
     RESUME_CTRL = ck.get("ctrl")
@@ -384,6 +814,9 @@ if args.resume:
         print(f"--resume: no control state in {args.resume}; LR trigger, probe failures and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
     del ck
+
+if ALTERNATING and args.actor_updates != 1:
+    parser.error("alternating uses one Actor update per iteration")
 
 if args.full_at_updates and (args.actor_updates != 1 or args.wm_only_iters != 0
                             or min(args.full_at_updates) < 1 or args.iterations != max(args.full_at_updates)):
@@ -411,7 +844,12 @@ def _wm_rollout(s, a, a_prev, xi, scene):
 FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")] if robot.name == "g1" else []
 mdp.feet = torch.tensor(FEET, dtype=torch.long, device=dev)
 assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
-if args.ref_contact_fix:
+if CAUSAL:
+    run_clips = motion.running_clip_indices()
+    soles = sole_collision_spheres(mujoco.MjModel.from_xml_path(str(robot.mjcf_path)), kin) if run_clips else None
+    motion.set_ref_contact(FEET, calibrated=True, local_floor_clips=motion.walking_clip_indices(),
+                           run_clips=run_clips, sole_spheres=soles)
+elif args.ref_contact_fix:
     motion.set_ref_contact(FEET)
 
 
@@ -466,6 +904,52 @@ def _reward_term(S, f, a, a_prev):
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
 
 
+def _alternating_reward(S, f, a, a_prev, cmd, contacts, use_student, blend):
+    r_a, terms = MDP.reward(mdp, S, f, a, a_prev, terms=True, w_contact=args.contact_reward, kinematic_terms=True)
+    d_a = mdp.soft_termination(S, f, terms=terms)
+    scene = motion.scene(f)
+    recovery = student_task.stages[motion.clip_id[f]] == 4
+    r_b = student_task.reward(S, scene, cmd, contacts, terms, args.contact_reward, blend)
+    d_b = student_task.failure(S, scene, cmd[..., 3:7].argmax(-1), recovery, soft=True)
+    return torch.where(use_student, r_b, r_a), torch.where(use_student, d_b, d_a)
+
+
+def _causal_alternating_reward(S, f, a, a_prev, cmd, contacts, use_student, blend, specialize):
+    r_a, terms = MDP.reward(mdp, S, f, a, a_prev, terms=True, w_contact=args.contact_reward,
+                            kinematic_terms=True)
+    scene = motion.scene(f)
+    recovery = student_task.stages[motion.clip_id[f]] == 4
+    r_b = student_task.reward(S, scene, cmd, contacts, terms, args.contact_reward, blend,
+                              track_cap=student_task.track_cap(f))
+    d_b = student_task.failure(S, scene, cmd[..., 3:7].argmax(-1), recovery, soft=True)
+    track_term = getattr(args, "student_track_term", False)
+    if specialize and not track_term and getattr(args, "stage3_dagger_weight", 0.) <= 0:
+        return r_b, d_b, None
+    d_a = mdp.soft_termination(S, f, terms=terms)
+    if track_term:
+        d_b = 1. - (1. - d_a) * (1. - d_b)
+    if specialize:
+        return r_b, d_b, d_a.detach()
+    return torch.where(use_student, r_b, r_a), torch.where(use_student, d_b, d_a), d_a.detach()
+
+
+def _p2_real_score(S, f, a, a_prev, cmd, contacts, use_student, blend, specialize):
+    r_a, terms = MDP.reward(mdp, S, f, a, a_prev, terms=True, kinematic_terms=True)
+    d_a = MDP.termination(mdp, S, f, terms=terms)
+    scene = motion.scene(f)
+    recovery = student_task.stages[motion.clip_id[f]] == 4
+    r_b = student_task.reward(S, scene, cmd, contacts.float(), terms, args.contact_reward, blend,
+                              track_cap=student_task.track_cap(f))
+    d_b = student_task.failure(S, scene, cmd[..., 3:7].argmax(-1), recovery)
+    if getattr(args, "student_track_term", False):
+        d_b = d_b | d_a
+    if specialize:
+        domain_exit = cmd_domain_exit(S, f, motion, d_a, terms) if getattr(args, "stage3_dagger_weight", 0.) > 0 else d_a
+        return r_b, d_b, d_a, domain_exit
+    domain_exit = cmd_domain_exit(S, f, motion, d_a, terms)
+    return torch.where(use_student, r_b, r_a), torch.where(use_student, d_b, d_a), d_a, domain_exit
+
+
 def _gae_targets(V, rews, dones):
     """GAE(lambda) returns over the imagined transitions; V is (H+1, B), bootstrapped from V[-1]."""
     R = V[-1]
@@ -476,8 +960,8 @@ def _gae_targets(V, rews, dones):
     return torch.stack(targets[::-1])
 
 
-def _critic_loss(X, Y, valid):
-    error = (critic(X) - Y).square()
+def _critic_loss(X, Y, valid, use_student=None, student_X=None):
+    error = (critic(X, use_student, student_X) - Y).square()
     if valid is None:
         return error.mean()
     return torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1)
@@ -496,6 +980,11 @@ wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 imag_step_sensed = torch.compile(_imag_step_sensed)
 reward_term = torch.compile(_reward_term)
+if ALTERNATING:
+    alternating_reward = torch.compile(_alternating_reward)
+if MODEL_B_ALTERNATING:
+    causal_alternating_reward = torch.compile(_causal_alternating_reward)
+    p2_real_score = torch.compile(_p2_real_score) if args.compile_more else _p2_real_score
 critic_input_c = torch.compile(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
 gae_targets_c = torch.compile(_gae_targets)
@@ -503,22 +992,36 @@ critic_loss_c = torch.compile(_critic_loss)
 
 
 def update_wm_normalizers(transition):
+    if FROZEN_STAGE1_WM or (MODEL_B_ALTERNATING and gate.stage == 1):
+        return
     S0, S1 = decode_state(transition["s"]), decode_state(transition["s1"])
     scene = motion.scene(transition["f"]) if OBJECT_STATE else None
     norm_data = wm_norm_data_c if args.compile_more else _wm_norm_data
     inputs, targets, increments = norm_data(S0, S1, transition["a"], transition["a_prev"], transition["xi"], scene)
-    wm.update_normalizers(inputs, targets, increments, scene)
+    mask = ~transition["is_student"] if ALTERNATING else None
+    if MODEL_B_ALTERNATING:
+        mask = mask | transition["in_teacher_domain"]
+    wm.update_normalizers(inputs, targets, increments, scene, mask)
 
 
 def lr_at(it: int) -> float:
-    if it >= args.lr_decay_iters:
-        return args.lr * 0.03
-    return args.lr * (0.03 + 0.97 * 0.5 * (1 + math.cos(math.pi * it / args.lr_decay_iters)))
+    return cosine_lr(args.lr, .05 if GEOMETRY_SUPERVISION else .03, args.lr_decay_iters, it)
 
 
 def set_requires_grad(m: nn.Module, flag: bool):
     for p in m.parameters():
         p.requires_grad_(flag)
+
+
+def set_command_bptt_grad(enabled, *, keep_encoder_grad: bool = False):
+    encoder_grad = enabled or keep_encoder_grad
+    pi.cmd_encoder.requires_grad_(encoder_grad)
+    if MODEL_B_ALTERNATING:
+        pi.cmd_ln.requires_grad_(encoder_grad)
+        if pi.predict_rel_root:
+            pi.hat_rel.requires_grad_(enabled)
+            if not enabled:
+                pi.hat_rel.zero_grad(set_to_none=True)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -532,7 +1035,8 @@ if DIRECT:
 def _mirror_windows(w: dict, n: int) -> dict:
     """Replace the first n windows by their mirror images (states, actions, sim context)."""
     out = dict(w)
-    ms = lambda x: flatten_state(mirror.state(decode_state(x)))  # noqa: E731
+    present = w["scene"][:n, :1].bool() if OBJECT_STATE else None
+    ms = lambda x: flatten_state(mirror.state(decode_state(x), present))  # noqa: E731
     for k, fn in (("s", ms), ("s1", ms), ("a", mirror.joints), ("a_prev", mirror.joints), ("xi", mirror.xi)):
         out[k] = torch.cat((fn(w[k][:n]), w[k][n:]))
     if OBJECT_STATE:
@@ -540,9 +1044,21 @@ def _mirror_windows(w: dict, n: int) -> dict:
     return out
 
 
+def wm8_metrics(window):
+    all_sum, all_batches, inside_sum, inside_batches = window.tolist()
+    return dict(wm_err8=all_sum / all_batches if all_batches else None,
+                wm_err8_batches=int(all_batches),
+                wm_err8_in_domain=inside_sum / inside_batches if inside_batches else None,
+                wm_err8_in_domain_batches=int(inside_batches))
+
+
 def wm_update():
     if TRI:
-        return tri.fit(buffer, wm_err, opt_wm, wm_params, opt_fail)
+        loss, e8 = tri.fit(buffer, wm_err, opt_wm, wm_params, opt_fail)
+        if MODEL_B_ALTERNATING:
+            # Replays share the same graph across warmup, extension and joint training.
+            gate_wm8.add_(torch.where(wm8_enabled, tri.wm8_stats, 0.))
+        return loss, e8
     w = buffer.sample_windows(args.wm_batch, args.wm_window)
     scene = motion.scene(w["f"][:, 0]) if OBJECT_STATE else None
     w["scene"] = scene
@@ -596,13 +1112,16 @@ class Graphed:
     def __init__(self, fn, ready, warmup: int = 3, borrow_outputs=False):
         self.borrow_outputs = borrow_outputs
         self.fn, self.ready, self.warmup, self.calls, self.graph, self.out = fn, ready, warmup, 0, None, None
+        self.warmup_stream = None
 
     def __call__(self, *args):
         if self.graph is None and not self.ready():
             return self.fn(*args)
         self.calls += 1
         if self.calls <= self.warmup:
-            side = torch.cuda.Stream()
+            if self.warmup_stream is None:
+                self.warmup_stream = torch.cuda.Stream()
+            side = self.warmup_stream
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 out = self.fn(*args)
@@ -610,6 +1129,7 @@ class Graphed:
             return out
         if self.graph is None:
             torch.cuda.synchronize()
+            self.warmup_stream = None
             torch.cuda.empty_cache()  # return the eager phase's cached blocks before the graph takes its own pool
             t0 = time.time()
             self.graph = torch.cuda.CUDAGraph()
@@ -621,9 +1141,30 @@ class Graphed:
         self.graph.replay()
         return self.out if self.borrow_outputs else tuple(x.clone() for x in self.out)
 
+    def close(self):
+        self.out = self.graph = self.warmup_stream = None
+        self.calls = 0
 
-def actor_update():
-    if TRI and not DIRECT:
+
+def actor_update(*, critic_only=False):
+    specialize = ALTERNATING and gate.stage == 3
+    stage3_dagger = MODEL_B_ALTERNATING and specialize and getattr(args, "stage3_dagger_weight", 0.) > 0
+    with_oracle = (not specialize or stage3_dagger) and not critic_only
+    cmd_rl = globals().get("opt_cmd_rl")
+    keep_cmd_bptt_grad = (MODEL_B_ALTERNATING and not specialize and not critic_only
+                          and cmd_rl is not None and gate.stage == 2
+                          and getattr(args, "stage2_cmd_bptt_lr", 0.) > 0)
+    stage2_bptt = keep_cmd_bptt_grad and gate.rung >= 2
+    trainable = actor_params + specialization_params if specialize else actor_params
+    if MODEL_B_ALTERNATING:
+        age = buffer._randint(buffer.size_t, args.pi_batch)
+        world_id = torch.randint(buffer.N, (args.pi_batch,), device=dev)
+        s, h = buffer.starts_at(age, world_id, Hh)
+        row = buffer._row(age)
+        alpha_d = buffer.data["depth_gate"][row, world_id, None]
+        if with_oracle:
+            initial_in_domain = buffer.data["in_teacher_domain"][row, world_id]
+    elif TRI and not DIRECT:
         s, h = buffer.eligible_starts(args.pi_batch, Hh)
     else:
         s, h = buffer.sample_starts(args.pi_batch, Hh) if OBJECT_STATE else sample_valid_starts(args.pi_batch)
@@ -635,21 +1176,41 @@ def actor_update():
             set_requires_grad(enc, False)
         with torch.no_grad():
             frames = f[None, :] + torch.arange(HZ + 1, device=dev)[:, None]
-            if DIRECT:
+            if MODEL_B_ALTERNATING:
+                frames = torch.minimum(frames, motion.clip_end[motion.clip_id[f]])
+                o_hist = h["body"]
+                if not specialize or stage3_dagger:
+                    o_hist = torch.cat((o_hist, h["relative"]), -1)
+                    current = mdp.with_box_features(o_hist[:, -1], S, f)
+            elif DIRECT:
                 frames = torch.minimum(frames, motion.clip_end[motion.clip_id[f]])
                 clean_history = mdp.obs(decode_state(h["s"]), h["a_prev"], h["xi"], h["f"])
-                o_hist = mdp.add_noise(clean_history)[..., :BODY]
-                current = torch.cat((o_hist[:, -1], s["relative"], clean_history[:, -1, 99:]), -1)
+                o_hist = h["body"] if ALTERNATING else mdp.add_noise(clean_history)[..., :BODY]
+                if CAUSAL:
+                    o_hist = torch.cat((o_hist, h["relative"]), -1)
+                    current = torch.cat((o_hist[:, -1], clean_history[:, -1, BODY_WITH_ROOT:]), -1)
+                else:
+                    current = torch.cat((o_hist[:, -1], s["relative"], clean_history[:, -1, BODY_WITH_ROOT:]), -1)
             else:
                 o_hist = h["measured"][..., :BODY]
                 clean = mdp.obs(S, a_prev, xi, f)
                 current = torch.cat((h["measured"][:, -1], clean[:, 99:]), -1)
             all_goals = motion.goal(frames.flatten(), K).view(HZ + 1, args.pi_batch, -1)
-            if EXPANDED:
-                z = pi.encode_all(o_hist, s["depth"], privileged(current, all_goals[0]))
-                actor_input = torch.cat((pi.body_norm(o_hist).flatten(1), z), -1) if DIRECT else z
+            if MODEL_B_ALTERNATING:
                 scene = motion.scene(f)
-                references = pi.normalize_goal(all_goals[1:])
+                priv = pi.privileged(current, all_goals[0]) if (not specialize or stage3_dagger) else None
+                z = None if specialize and args.stage3_unfreeze_depth else pi.encode_depth(s["depth"])
+            elif EXPANDED:
+                priv = pi.privileged(current, all_goals[0])
+                scene = motion.scene(f)
+                if CAUSAL:
+                    z = pi.encode_depth(s["depth"])
+                    actor_input = pi.actor_features(o_hist, z, priv, depth_dropout=True)
+                    references = None
+                else:
+                    z = pi.encode_all(o_hist, s["depth"], priv)
+                    actor_input = torch.cat((pi.body_norm(o_hist).flatten(1), z), -1) if DIRECT else z
+                    references = pi.normalize_goal(all_goals[1:])
             else:
                 z = pi.encode_depth(s["depth"])
     elif pipe.stateful:  # the observations the policy actually saw, and the sensing state after the last one
@@ -658,9 +1219,18 @@ def actor_update():
         with torch.no_grad():
             o_hist = mdp.obs(decode_state(h["s"]), h["a_prev"], h["xi"], h["f"])
         o_hist = mdp.add_noise(o_hist)
+    if MODEL_B_ALTERNATING and specialize and args.stage3_unfreeze_depth:
+        z = pi.encode_depth(s["depth"])
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
+    use_student = None
+    if ALTERNATING:
+        use_student = torch.rand(B, device=dev) < p_imag
+        cmd = s["cmd"]
+        cmd_state = CommandState.from_replay(f, cmd, s["cmd_state"])
+        cmds, contacts, oracle_actions = [], [], []
+        set_command_bptt_grad(specialize, keep_encoder_grad=keep_cmd_bptt_grad)
     g0 = all_goals[0] if TRI else motion.goal(f, K)
     g = g0
     S0 = S
@@ -671,13 +1241,42 @@ def actor_update():
         if TRI:
             if EXPANDED:
                 f = frames[t + 1]
-                if DIRECT:
-                    S, a_prev, z, raw = tri.direct_step(S, z, actor_input, o_hist[:, -1], a_prev, xi_n, scene, references[t])
+                if MODEL_B_ALTERNATING:
+                    if specialize and not stage3_dagger:
+                        S, a_prev, z, contact = tri.student_step(S, z, o_hist, cmd, a_prev, xi_n, scene, alpha_d)
+                    else:
+                        S, a_prev, z, contact, oracle = tri.alternating_step(
+                            S, z, o_hist, priv, cmd, a_prev, xi_n, scene, use_student, alpha_d,
+                            with_oracle=with_oracle,
+                        )
+                        if with_oracle:
+                            oracle_actions.append(oracle)
+                    cmds.append(cmd)
+                    contacts.append(contact)
+                    if t + 1 < HZ:
+                        goal = all_goals[t + 1] if (not specialize or stage3_dagger) else None
+                        o_hist, priv = tri.alternating_observation(S, o_hist, a_prev, xi, f, goal)
+                        cmd = motion.commands.sample_cmd(f, cmd_state)
+                        alpha_d = step_depth_gate(alpha_d, cmd)
+                elif ALTERNATING:
+                    S, a_prev, z, contact, oracle = tri.alternating_step(
+                        S, z, o_hist, priv, cmd, a_prev, xi_n, scene, references[t],
+                        use_student,
+                    )
+                    cmds.append(cmd)
+                    contacts.append(contact)
+                    oracle_actions.append(oracle)
+                    if t + 1 < HZ:
+                        o_hist, priv = tri.alternating_observation(S, o_hist, a_prev, xi, f, all_goals[t + 1])
+                        cmd = motion.commands.sample_cmd(f, cmd_state)
+                elif DIRECT:
+                    reference = references[t] if references is not None else None
+                    S, a_prev, z, raw = tri.direct_step(S, z, actor_input, o_hist[:, -1], a_prev, xi_n, scene, reference)
                     if args.full_at_updates:
                         raw_actions.append(raw)
                 else:
                     S, a_prev, z = tri.imagine_step(S, z, actor_input, a_prev, xi_n, scene, references[t])
-                if t + 1 < HZ:
+                if not ALTERNATING and t + 1 < HZ:
                     if REENCODED:
                         o_hist, actor_input = tri.reencode_actor_input(S, o_hist, a_prev, xi, f, all_goals[t + 1], z)
                     else:
@@ -693,38 +1292,108 @@ def actor_update():
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(len(S)))
     f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+    if MODEL_B_ALTERNATING:
+        r, d, track_done = causal_alternating_reward(S_all, f_all, flat(As), flat(Aps), flat(cmds),
+                                                     flat(contacts), use_student.repeat(HZ), reward_blend, specialize)
+    elif ALTERNATING:
+        blend = reward_blend if specialize and args.student_reward == "command" else None
+        r, d = alternating_reward(S_all, f_all, flat(As), flat(Aps), flat(cmds), flat(contacts),
+                                  use_student.repeat(HZ), blend)
+    else:
+        r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
     r, d = r.view(HZ, B), d.view(HZ, B)
     valid = None
     if OBJECT_STATE:
         last = motion.clip_end[motion.clip_id[s["f"]]]
         remaining = last - s["f"]
+        if ALTERNATING:
+            remaining = remaining.minimum(env.max_episode_steps - s["ep_step"])
         valid = torch.arange(HZ, device=dev).unsqueeze(1) < remaining
+        if ALTERNATING and not MODEL_B_ALTERNATING:
+            with torch.no_grad():
+                complete_b = use_student & (remaining >= HZ)
+                survived = (1. - d.detach()).prod(0)
+                alternating_window[2].add_(torch.where(complete_b, survived, 0.).sum(dtype=torch.float64))
+                alternating_window[3].add_(complete_b.sum())
         r = torch.where(valid, r, 0.0)
-        d = torch.where(torch.stack(Fs) >= last, 1.0, d)
+        if ALTERNATING:
+            terminal_step = torch.arange(1, HZ + 1, device=dev)[:, None] >= remaining
+        else:
+            terminal_step = torch.stack(Fs) >= last
+        d = torch.where(terminal_step, 1.0, d)
+    rews, dones = r.detach(), d.detach()
+    goals = all_goals if TRI else torch.stack([g0, *Gs])
+    dual_critic = getattr(critic, "student_in_dim", 0) > 0
+    all_cmds = None
+    if dual_critic:
+        with torch.no_grad():
+            cmd_boot = motion.commands.sample_cmd(f, cmd_state)
+            all_cmds = torch.stack((*cmds, cmd_boot))
+        rollout = (S0, tuple(st.detach() for st in S_all), s["f"], f_all, goals, xi_n, rews, dones, valid,
+                   use_student, all_cmds)
+    else:
+        rollout = (S0, tuple(st.detach() for st in S_all), s["f"], f_all, goals, xi_n, rews, dones, valid, use_student)
+    if critic_only:
+        set_requires_grad(wm, True)
+        set_requires_grad(critic, True)
+        set_command_bptt_grad(True)
+        return (), rollout
     if args.full_at_updates:
         with torch.no_grad():
             valid_count = valid.sum() if valid is not None else HZ * B
             budget_counts[4].add_(valid_count)
             count_commands(torch.stack(raw_actions if DIRECT else As), 2, valid)
-    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
+    if dual_critic:
+        base_in = (critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g)
+        stu_in = torch.cat((base_in, cmd_boot), -1)
+        v_boot = critic(None if specialize else base_in, use_student, stu_in)
+    else:
+        v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g), use_student)
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
-    rews, dones = r.detach(), d.detach()
-    loss = -J.mean()
+    rl_loss = -J.mean()
+    loss = rl_loss
+    if MODEL_B_ALTERNATING:
+        dagger_loss = anchor_loss = loss.new_zeros(())
+        if not specialize or stage3_dagger:
+            with torch.no_grad():
+                d_initial = mdp.soft_termination(S0, s["f"])
+                d_a = torch.cat((d_initial[None], track_done.view(HZ, B)[:-1]), dim=0)
+            actions, targets = torch.stack(As), torch.stack(oracle_actions)
+            dagger_loss = imagined_dagger(actions, targets, valid, d_a, use_student, initial_in_domain=initial_in_domain)
+            if not specialize:
+                anchor_loss = action_mse(actions, targets, valid & ~use_student.unsqueeze(0))
+                loss = loss + dagger_weight * dagger_loss + (1. - p_imag) * anchor_weight * anchor_loss
+            else:
+                loss = loss + dagger_weight * dagger_loss
+    elif ALTERNATING:
+        dagger_loss = legacy_imagined_dagger(torch.stack(As), torch.stack(oracle_actions), valid, c_t, use_student)
+        loss = loss + dagger_weight * dagger_loss
+    joint_command = MODEL_B_ALTERNATING and specialize
+    if joint_command:
+        opt_cmd.zero_grad(set_to_none=True)
+        trainable = [*trainable, *cmd_params]
+    elif keep_cmd_bptt_grad:
+        cmd_rl.zero_grad(set_to_none=True)
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
-    gn = nn.utils.clip_grad_norm_(actor_params, 1.0)
+    gn = nn.utils.clip_grad_norm_(trainable, 1.0)
     if args.pi_clip_value > 0:
-        nn.utils.clip_grad_value_(actor_params, args.pi_clip_value)
+        nn.utils.clip_grad_value_(trainable, args.pi_clip_value)
+    if stage2_bptt:
+        cmd_gn = nn.utils.clip_grad_norm_(cmd_bptt_params, 1.0)
+        if args.pi_clip_value > 0:
+            nn.utils.clip_grad_value_(cmd_bptt_params, args.pi_clip_value)
     if args.no_sync:
         # skip a non-finite update without a host read: zero the gradients on the GPU and gate the optimizer step (parameters
         # and all optimizer state unchanged; the plain Adam path without --fused_adam only zeroes the gradients, so its
         # momenta still move the parameters); counted in the log column nonfinite
         finite = torch.isfinite(gn)
+        if stage2_bptt:
+            finite = finite & torch.isfinite(cmd_gn)
         NONFINITE.add_((~finite).long())
-        for p in actor_params:
+        for p in (*trainable, *(cmd_bptt_params if stage2_bptt else ())):
             if p.grad is not None:
                 p.grad.copy_(torch.where(finite, p.grad, 0.0))
         if isinstance(opt_pi, torch.optim.Optimizer) and not opt_pi.defaults.get("fused"):
@@ -737,8 +1406,27 @@ def actor_update():
                 opt_pi.found_inf = None
         else:
             opt_pi.step(ok=finite)
-    elif torch.isfinite(gn):
+    elif torch.isfinite(gn) and (not stage2_bptt or torch.isfinite(cmd_gn)):
         opt_pi.step()
+    if stage2_bptt:
+        if cmd_rl.defaults.get("fused") and args.no_sync:
+            cmd_rl.found_inf = (~finite).float()
+            try:
+                cmd_rl.step()
+            finally:
+                cmd_rl.found_inf = None
+        elif args.no_sync or bool(torch.isfinite(gn) and torch.isfinite(cmd_gn)):
+            cmd_rl.step()
+    if joint_command:
+        if opt_cmd.defaults.get("fused") and args.no_sync:
+            opt_cmd.found_inf = (~finite).float()
+            try:
+                opt_cmd.step()
+            finally:
+                opt_cmd.found_inf = None
+        elif args.no_sync or bool(torch.isfinite(gn)):
+            # The no-sync path already sanitized every trainable gradient, including cmd_params.
+            opt_cmd.step()
     if pi_avg is not None:
         if GRAPH and int(pi_avg.n_averaged) > 0:
             ema_update()
@@ -746,7 +1434,9 @@ def actor_update():
             pi_avg.update_parameters(pi)
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
-    if TRI:
+    if ALTERNATING:
+        set_command_bptt_grad(True)
+    elif TRI:
         for enc in vector_encoders:
             set_requires_grad(enc, True)
     n_steps = valid.sum(0).clamp_min(1) if valid is not None else HZ
@@ -754,37 +1444,74 @@ def actor_update():
     if OBJECT_STATE:
         reward_limit = reward_limit + 2 * args.contact_reward * CONTROL_DT
     metrics = (loss.detach(), (r_sum / n_steps / reward_limit).mean(), gn.detach(), c.mean().detach())
-    goals = all_goals if TRI else torch.stack([g0, *Gs])
-    rollout = (S0, tuple(st.detach() for st in S_all), s["f"], f_all, goals, xi_n, rews, dones, valid)
+    if ALTERNATING:
+        metrics += (rl_loss.detach(), dagger_loss.detach())
+        if MODEL_B_ALTERNATING:
+            metrics += (anchor_loss.detach(),)
+            if not specialize:
+                gate_actor_losses[:3].add_(torch.stack(metrics[-3:]))
+                gate_actor_losses[3].add_(1)
     return metrics, rollout
 
 
-def critic_update(initial, predicted, first_frame, frames, goals, xi_n, rews, dones, valid):
+@torch.no_grad()
+def critic_warmup_rollout():
+    return actor_update(critic_only=True)
+
+
+def critic_update(initial, predicted, first_frame, frames, goals, xi_n, rews, dones, valid, use_student=None,
+                  all_cmds=None):
     # Consume the caller's current actor rollout. Both graphs use the same CUDA stream.
     B = xi_n.shape[0]
     v_loss = torch.zeros((), device=dev)
+    dual_critic = getattr(critic, "student_in_dim", 0) > 0
+    specialize = ALTERNATING and gate.stage == 3
     with torch.no_grad():
         S_c = tuple(torch.cat((s0, st), 0) for s0, st in zip(initial, predicted))
         f_c = torch.cat((first_frame, frames))
         xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-        X = critic_input_c(S_c, f_c, xi_c, goals.flatten(0, 1)).view(HZ + 1, B, -1)
+        base_X = critic_input_c(S_c, f_c, xi_c, goals.flatten(0, 1)).view(HZ + 1, B, -1)
+        X = None if (dual_critic and specialize) else base_X
+        X_stu = torch.cat((base_X, all_cmds), -1) if dual_critic else None
     valid_states = torch.cat((torch.ones_like(valid[:1]), valid), 0) if valid is not None else None
-    critic.norm.update(X, valid_states)
+    branches = use_student.unsqueeze(0).expand(HZ + 1, -1) if ALTERNATING else None
+    if dual_critic:
+        if X is not None:
+            critic.norm.update(X, valid_states & ~branches)
+        critic.student_norm.update(X_stu, valid_states if specialize else (valid_states & branches))
+    else:
+        norm_mask = valid_states & ~branches if ALTERNATING else valid_states
+        critic.norm.update(X, norm_mask)
     with torch.no_grad():
-        targets = (gae_targets_c if args.fused_adam else _gae_targets)(critic(X), rews, dones)  # (H, B)
-    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+        targets = (gae_targets_c if args.fused_adam else _gae_targets)(
+            critic(X, branches, X_stu), rews, dones,
+        )  # (H, B)
+    Xf = None if X is None else X[:-1].reshape(-1, X.shape[-1])
+    X_stuf = None if X_stu is None else X_stu[:-1].reshape(-1, X_stu.shape[-1])
+    Yf = targets.reshape(-1)
     valid_flat = valid.flatten() if valid is not None else None
-    n = Xf.shape[0]
+    branches_flat = branches[:-1].reshape(-1) if ALTERNATING else None
+    n = Yf.shape[0]
     mb = n // args.critic_minibatches
     for _ in range(args.critic_epochs):
         perm = torch.randperm(n, device=dev)
         for i in range(args.critic_minibatches):
             idx = perm[i * mb : (i + 1) * mb]
             valid_batch = valid_flat[idx] if valid_flat is not None else None
-            v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(Xf[idx], Yf[idx], valid_batch)
+            mode_batch = branches_flat[idx] if ALTERNATING else None
+            x_batch = Xf[idx] if Xf is not None else None
+            x_stu_batch = X_stuf[idx] if X_stuf is not None else None
+            v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(
+                x_batch, Yf[idx], valid_batch, mode_batch, x_stu_batch,
+            )
             opt_v.zero_grad(set_to_none=True)
             v_loss.backward()
-            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+            if dual_critic:
+                if X is not None:
+                    nn.utils.clip_grad_norm_(critic.net.parameters(), 1.0)
+                nn.utils.clip_grad_norm_(critic.student_net.parameters(), 1.0)
+            else:
+                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
             opt_v.step()
     return (v_loss.detach(),)
 
@@ -793,20 +1520,56 @@ def critic_update(initial, predicted, first_frame, frames, goals, xi_n, rews, do
 sim_cfg = make_sim(robot)
 if args.carry_nconmax is not None:
     sim_cfg.nconmax = args.carry_nconmax
+
+
+def batch_single_reset(perturb):
+    """Keep compiled reset geometry on the dynamic batch >= 2 path without drawing extra noise."""
+    def call(state, scene, shift, angles, joint_delta):
+        if len(scene) != 1:
+            return perturb(state, scene, shift, angles, joint_delta)
+        def pair(x):
+            return torch.cat((x, x), dim=0)
+
+        result = perturb(tuple(map(pair, state)), pair(scene), pair(shift), pair(angles), pair(joint_delta))
+        return tuple(value[:1] for value in result)
+    return call
+
+
+def student_curriculum_active():
+    if not MODEL_B_ALTERNATING or gate.stage < 2:
+        return False
+    return not (getattr(args, "alternating_test", None) == "m3" and gate.stage == 2 and gate.rung == 0)
+
+
 if args.compile_more:
     # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
     mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
     motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  bin_fix=args.bin_fix, reset_noise=not OBJECT_STATE)
+                  bin_fix=args.bin_fix, reset_noise=not OBJECT_STATE or GEOMETRY_SUPERVISION,
+                  carry_reset=GEOMETRY_SUPERVISION, compile_reset=args.compile_more,
+                  student_curriculum=student_curriculum_active())
+if MODEL_B_ALTERNATING and args.compile_more and env.carry_reset_noise is not None:
+    env.carry_reset_noise.perturb = batch_single_reset(env.carry_reset_noise.perturb)
 if TRI:
-    camera = CarryCamera(env, compile_noise=args.compile_more)
+    camera = CarryCamera(env, compile_noise=args.compile_more, deduplicate_meshes=args.render_mesh_dedup == "on",
+                         render_reset_subset=args.render_reset_subset == "on")
     paired_images = DIRECT and mirror is not None
     if paired_images:
         camera.prepare_mirror(mirror)
     depth_current = mirror_current = None
     measured_current = None
     depth_events = None
+if WITH_COMMANDS:
+    command_state = motion.commands.new_state(args.num_envs)
+    depth_targets_current = None
+    contact_current = torch.zeros((args.num_envs, 4), dtype=torch.bool, device=dev)
+if ALTERNATING:
+    env_use_student = torch.zeros(args.num_envs, dtype=torch.bool, device=dev)
+if MODEL_B_ALTERNATING:
+    env_teacher_domain = torch.ones_like(env_use_student)
+    env_cmd_domain = torch.ones_like(env_use_student)
+    env_depth_gate = torch.zeros(args.num_envs, 1, device=dev)
 if args.carry_nconmax is not None:
     import warp as wp
     from mujoco_warp._src.types import OverflowType
@@ -820,8 +1583,18 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
-                      object_state=OBJECT_STATE, tri_latent=TRI, tri_variant=args.tri_variant, mirror_depth=DIRECT and mirror is not None)
-obs_hist = torch.zeros(args.num_envs, Hh, BODY if TRI else mdp.obs_dim, device=dev)
+                      object_state=OBJECT_STATE, tri_latent=TRI, tri_variant=args.tri_variant,
+                      mirror_depth=DIRECT and mirror is not None, with_commands=WITH_COMMANDS,
+                      with_student=ALTERNATING, cmd_dim=args.cmd_dim)
+if MODEL_B_ALTERNATING:
+    buffer.fields["depth_gate"] = ((), torch.float32)
+    buffer.data["depth_gate"] = torch.zeros_like(buffer.data["f"], dtype=torch.float32)
+    buffer.fields["in_cmd_domain"] = ((), torch.bool)
+    buffer.data["in_cmd_domain"] = torch.ones_like(buffer.data["in_teacher_domain"])
+    buffer.use_device_ptr(device_size=True)
+    mixed_rows_remaining = 0
+    cmd_teacher_only = False
+obs_hist = torch.zeros(args.num_envs, Hh, pi.body_dim if TRI else mdp.obs_dim, device=dev)
 
 
 CG = {"calls": 0}  # --collect_graph: static tensors and the graph
@@ -900,43 +1673,128 @@ def collect_graphed_step():
 
 
 @torch.no_grad()
-def collect_depth(ids=None):
-    if depth_events is None:
-        return camera.images(ids, paired=paired_images)
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    images = camera.images(ids, paired=paired_images)
-    end.record()
-    depth_events.append((start, end))
+def collect_depth(ids=None, *, with_targets=False):
+    if depth_events is not None:
+        start = timestamp()
+    if MODEL_B_COMMANDS:
+        images = camera.images(ids, paired=True, with_targets=True, mirror_targets=True)
+    else:
+        images = camera.images(ids, paired=paired_images, with_targets=with_targets)
+    if depth_events is not None:
+        depth_events.append((start, timestamp()))
     return images
 
 
 @torch.no_grad()
 def collect_tri_step():
     global depth_current, mirror_current, measured_current, obs_hist
+    global depth_targets_current, contact_current, truncate_students, mirror_visible_current
+    global mixed_rows_remaining
     o = env.observe() if measured_current is None else measured_current
     if depth_current is None:
-        initial_images = collect_depth()
+        initial_images = collect_depth(with_targets=WITH_COMMANDS)
         depth_current = initial_images[0]
         if paired_images:
             mirror_current = initial_images[2]
-    body = o[:, :BODY]
+        if WITH_COMMANDS:
+            depth_targets_current = initial_images[-1]
+        if MODEL_B_COMMANDS:
+            mirror_visible_current = initial_images[3]
+    body = o[:, :pi.body_dim]
     fresh = (env.ep_step == 0)[:, None, None]
     obs_hist = torch.where(fresh, body[:, None], torch.cat((obs_hist[:, 1:], body[:, None]), 1))
-    x = privileged(o, motion.goal(env.f, K))
-    pi.update_norms(body, depth_current, x)
-    act = pi(obs_hist, depth_current, x)
+    student_only = MODEL_B_ALTERNATING and gate.stage == 3
+    mixed = ALTERNATING and (gate.stage >= (1.5 if MODEL_B_ALTERNATING else 2) or truncate_students)
+    x = None if student_only else pi.privileged(o, motion.goal(env.f, K))
+    if WITH_COMMANDS:
+        cmd = motion.commands.sample_cmd(env.f, command_state, reset_mask=env.ep_step == 0)
+        paired_cmd = torch.cat((cmd, mirror_cmd(cmd)), dim=0)
+        cmd_pairs = torch.cat((paired_cmd[:, :3], paired_cmd[:, 7:10]), -1) if args.cmd_dim == 10 else paired_cmd[:, :3]
+        if ALTERNATING:
+            env_use_student.copy_(torch.where(env.ep_step == 0, torch.rand(args.num_envs, device=dev) < p_collect,
+                                              env_use_student))
+            pi.cmd_norm.update(cmd_pairs, (~env_use_student).repeat(2))
+        else:
+            pi.cmd_norm.update(cmd_pairs)
+        if MODEL_B_ALTERNATING:
+            env_teacher_domain.logical_or_(fresh[:, 0, 0])
+            env_cmd_domain.logical_or_(fresh[:, 0, 0])
+            env_depth_gate.copy_(torch.where(fresh[:, 0], init_depth_gate(cmd), step_depth_gate(env_depth_gate, cmd)))
+        if student_only:
+            act = pi.command_encoded(obs_hist, pi.encode_depth(depth_current), cmd, env_depth_gate)
+        elif mixed:
+            depth = pi.encode_depth(depth_current)
+            act = pi.act_dual(obs_hist, depth, x, cmd, env_use_student, env_depth_gate if MODEL_B_ALTERNATING else None,
+                              depth_dropout=True)
+        else:
+            act = teacher(obs_hist, depth_current, x)
+    else:
+        pi.update_norms(body, depth_current, x)
+        act = pi(obs_hist, depth_current, x, depth_dropout=True)
     act = act + args.action_noise * torch.randn_like(act)
     if args.full_at_updates:
         count_commands(act, 0)
-    out = env.step_core(act.clamp(-20, 20))
+    if mixed:
+        def score(state, next_frame, action, previous):
+            contacts = camera.contacts()
+            if MODEL_B_ALTERNATING:
+                reward, done, track_done, domain_exit = p2_real_score(
+                    state, next_frame, action, previous, cmd, contacts, env_use_student, reward_blend, student_only,
+                )
+                return reward, done, {"contacts": contacts, "track_term": track_done, "domain_exit": domain_exit}
+            r_a, terms = mdp.reward(state, next_frame, action, previous, terms=True, kinematic_terms=True)
+            term_a = mdp.termination(state, next_frame, terms=terms)
+            scene = motion.scene(next_frame)
+            recovery = student_task.stages[motion.clip_id[next_frame]] == 4
+            blend = reward_blend if gate.stage == 3 and args.student_reward == "command" else None
+            r_b = student_task.reward(state, scene, cmd, contacts.float(), terms, args.contact_reward, blend)
+            term_b = student_task.failure(state, scene, cmd[:, 3:7].argmax(-1), recovery)
+            terms["contacts"] = contacts
+            terms["track_term"] = term_a
+            return torch.where(env_use_student, r_b, r_a), torch.where(env_use_student, term_b, term_a), terms
+
+        truncate = env_use_student if truncate_students else None
+        out = env.step_core(act.clamp(-20, 20), score=score, force_truncate=truncate)
+        out["contact"] = out["terms"].pop("contacts")
+        out["track_term"] = out["terms"].pop("track_term")
+        domain_exit = out["terms"].pop("domain_exit", out["track_term"])
+        if not truncate_students and not MODEL_B_ALTERNATING:
+            alternating_window[0].add_((env_use_student & out["term"]).sum())
+            alternating_window[1].add_((env_use_student & out["done"]).sum())
+        truncate_students = False
+    else:
+        out = env.step_core(act.clamp(-20, 20))
+        out["contact"] = camera.contacts()
+        if ALTERNATING:
+            out["track_term"] = out["term"]
+            domain_exit = out["track_term"]
+    if ALTERNATING:
+        out.update(is_student=env_use_student, cmd_state=command_state.replay_parameters())
+    if MODEL_B_ALTERNATING:
+        out.update(
+            in_teacher_domain=~env_use_student | env_teacher_domain,
+            in_cmd_domain=~env_use_student | env_cmd_domain,
+            depth_gate=env_depth_gate[:, 0],
+        )
+        env_teacher_domain.copy_(teacher_domain_after_step(env_teacher_domain, env_use_student, out["track_term"]))
+        env_cmd_domain.copy_(teacher_domain_after_step(env_cmd_domain, env_use_student, domain_exit))
     if args.carry_nconmax is not None:
         # Warp ORs substep overflow bits until reset. Inspect them before step_tail resets ended worlds.
         torch._assert_async(((overflow_flags & collision_bits) == 0).all(), "carry collision workspace overflow")
         torch.maximum(collision_peak, torch.cat(collision_counts), out=collision_peak)
-    out["contact"] = camera.contacts()
-    next_images = collect_depth()
+    next_images = collect_depth(with_targets=WITH_COMMANDS or GEOMETRY_SUPERVISION)
     depth1, clean1 = next_images[:2]
+    if WITH_COMMANDS or GEOMETRY_SUPERVISION:
+        targets1 = next_images[-1]
+        out.update(visible1=targets1.visible, foreground1=targets1.foreground,
+                   ankle_height1=targets1.ankle_height, table_visible1=targets1.table_visible)
+    if WITH_COMMANDS:
+        out.update(cmd=cmd, body=body[:, :BODY], contact0=contact_current, visible=depth_targets_current.visible)
+        depth_targets_current = targets1
+        contact_current = out["contact"]
+    if MODEL_B_COMMANDS:
+        out["mirror_visible"] = mirror_visible_current
+        mirror_visible_current = next_images[3]
     if paired_images:
         out.update(mirror_depth=mirror_current, mirror_depth1=next_images[2])
         mirror_current = next_images[2]
@@ -945,20 +1803,33 @@ def collect_tri_step():
         clean_next = mdp.obs(decode_state(out["s1"]), out["a"], out["xi"], out["f"] + 1)
         measured_current = mdp.add_noise(clean_next)
         if DIRECT:
-            out.update(relative=o[:, BODY:99], relative1=measured_current[:, BODY:99])
+            out["relative"] = o[:, BODY:BODY_WITH_ROOT]
+            if not CAUSAL:
+                out["relative1"] = measured_current[:, BODY:BODY_WITH_ROOT]
         else:
             out["measured1"] = measured_current[:, :99]
     out.update(measured=o[:, :99], depth=depth_current, depth1=depth1, clean1=clean1,
                eligible=out["f"] + HZ <= motion.clip_end[motion.clip_id[out["f"]]])
-    buffer.add(out)
-    out = env.step_tail(out, return_reset_ids=True)
+    if MODEL_B_ALTERNATING:
+        buffer.add_device(out)
+        buffer.advance_host()
+        mixed_rows_remaining = buffer.T if mixed else max(0, mixed_rows_remaining - 1)
+    else:
+        buffer.add(out)
+    curriculum_mask = ~env_use_student if ALTERNATING else None
+    out = env.step_tail(out, return_reset_ids=True, curriculum_mask=curriculum_mask)
     depth_current = depth1
     ids = out["reset_ids"]
     if len(ids):
-        reset_images = collect_depth(ids)
+        reset_images = collect_depth(ids, with_targets=WITH_COMMANDS)
         depth_current.index_copy_(0, ids, reset_images[0])
         if paired_images:
             mirror_current.index_copy_(0, ids, reset_images[2])
+        if WITH_COMMANDS:
+            reset_targets = reset_images[-1]
+            depth_targets_current.visible.index_copy_(0, ids, reset_targets.visible)
+        if MODEL_B_COMMANDS:
+            mirror_visible_current.index_copy_(0, ids, reset_images[3])
     if EXPANDED:
         changed = out["cut"].nonzero(as_tuple=False).flatten() if env.push_enabled else ids
         if len(changed):
@@ -1013,41 +1884,303 @@ def collect(n_steps: int, stats: dict):
             stats["term"].append(out["term"].float().sum())
             stats["done"].append(out["done"].float().sum())
 
+
+def cmd_update(teacher_only=False):
+    if ALTERNATING and not MODEL_B_ALTERNATING:
+        pi.actor.requires_grad_(False)
+    result = tri.fit_cmd(buffer, opt_cmd, cmd_params, teacher_only=teacher_only, prepared=MODEL_B_ALTERNATING)
+    if ALTERNATING and not MODEL_B_ALTERNATING:
+        pi.actor.requires_grad_(gate.stage == 2)
+    return result
+
+
+def actor_graphs():
+    rollout_fn = critic_warmup_rollout if MODEL_B_ALTERNATING and gate.stage == 1.5 else actor_update
+    if not GRAPH:
+        return rollout_fn, critic_update
+    actor = Graphed(rollout_fn, lambda: full() and (gate.stage == 1.5 or pi_avg is None or int(pi_avg.n_averaged) > 0),
+                    borrow_outputs=True)
+    return actor, Graphed(critic_update, lambda: actor.graph is not None)
+
+
 if GRAPH:
     assert not args.reset_masked or args.collect_graph, "--reset_masked needs --collect_graph"
     if args.reset_masked:
         env.use_static_focus()
     assert not args.collect_graph or (args.graph_early and not env.push_enabled and not pipe.stateful), \
         "--collect_graph: needs --graph_early; no pushes, sensing state"
-    buffer.use_device_ptr(device_size=args.graph_early)
+    if not MODEL_B_ALTERNATING:
+        buffer.use_device_ptr(device_size=args.graph_early)
     # captured sampling has static bounds (buffer.size): capture once the buffer is full (--graph_early: device-side
     # bounds, capture at once)
     full = (lambda: True) if args.graph_early else (lambda: buffer.size == buffer.T)
     wm_update_g = Graphed(wm_update, full)
-    actor_update_g = Graphed(actor_update, lambda: full() and (pi_avg is None or int(pi_avg.n_averaged) > 0),
-                             borrow_outputs=True)
-    # Capture only after the actor produces stable rollout addresses. These are reused on every replay.
-    critic_update_g = Graphed(critic_update, lambda: actor_update_g.graph is not None)
+    if WITH_COMMANDS:
+        cmd_update_g = Graphed(cmd_update, full)
 else:
-    wm_update_g, actor_update_g, critic_update_g = wm_update, actor_update, critic_update
+    wm_update_g = wm_update
+    cmd_update_g = cmd_update
+actor_update_g, critic_update_g = actor_graphs()
+
+
+def training_weights():
+    if pi_avg is None or (ALTERNATING and gate.stage < 2):
+        return pi
+    if int(pi_avg.n_averaged) == 0:
+        return pi
+    return pi_avg.module
+
+
+if ALTERNATING:
+    from blinkmimic.carry_gate import CarryGateProbe, measure_gate_runs
+
+    gate_probe = CarryGateProbe(robot, motion, mdp, dev, K, Hh,
+                               chunk_envs=args.gate_chunk_envs if MODEL_B_ALTERNATING else 256)
+
+
+def p2_gate_scores(stage, *, full_student=False, fast_subset=False, stress=False):
+    baseline = None
+    a_steps = 150 if fast_subset else None
+    baseline_key = "teacher_fast_success" if fast_subset else "teacher_success"
+    teacher_success = getattr(gate, baseline_key)
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.random.default_generator.manual_seed(args.seed)
+        torch.cuda.manual_seed(args.seed)
+        align = gate_probe.run(teacher, "teacher", student=pi, command_scale=command_scale, steps=50,
+                               fast_subset=fast_subset)
+        comparison = stage == 2 or stress
+        if comparison and teacher_success is None:
+            baseline = gate_probe.run(teacher, "teacher", steps=a_steps, fast_subset=fast_subset)
+            teacher_success = baseline["success"]
+            setattr(gate, baseline_key, teacher_success)
+        live = training_weights()
+        score_a = gate_probe.run(live, "live_a", steps=a_steps, fast_subset=fast_subset) if comparison else None
+        score_b = gate_probe.run(live, "student", steps=None if full_student else 50,
+                                 fast_subset=fast_subset, world=wm if comparison else None,
+                                 horizon=HZ, normalize_xi=normalize_xi)
+    result = {k: align[k] for k in ("latent_loss", "cosine", "action_rms", "depth_cosine", "alignment_samples") if k in align}
+    result.update(fast_subset=fast_subset, survival_50=score_b["survival_50"], b_survival_50=score_b["survival_50"],
+                  b_rollouts_50=score_b["rollouts_50"], student_rollouts=score_b["rollouts"],
+                  student_tracking_success=score_b["success"], physical_success=score_b.get("physical_success"),
+                  physical_survival=score_b["physical_survival"])
+    if comparison:
+        real, imagined = score_b["real_survival_b"], score_b["imag_survival_b"]
+        result.update(a_success=score_a["success"], a_drop=teacher_success - score_a["success"],
+                      teacher_success=teacher_success, a_rollouts=score_a["rollouts"], a_eval_steps=a_steps,
+                      real_survival_b=real, imag_survival_b=imagined, paired_rollouts=score_b["paired_rollouts"],
+                      real_vs_imag_gap=abs(real - imagined) if real is not None and imagined is not None else None)
+    if stress:
+        result.update(alignment_seconds=align["seconds"], a_seconds=score_a["seconds"], b_seconds=score_b["seconds"],
+                      a_control_steps=score_a["control_steps"], b_control_steps=score_b["control_steps"],
+                      baseline_seconds=baseline["seconds"] if baseline else None)
+    elif torch.cuda.is_available() and (
+        full_student or (torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > 2 * 2**30)
+    ):
+        gc.collect()
+        torch.cuda.empty_cache()
+    return result
+
+
+def reset_p2_mode_worlds(mask):
+    global depth_current, measured_current
+    ids = mask.nonzero(as_tuple=True)[0]
+    if not len(ids):
+        return
+    if buffer.size:
+        buffer.data["cut"][(buffer.ptr - 1) % buffer.T, ids] = True
+    env.reset(ids)
+    depth_current = measured_current = None
+    contact_current[ids] = False
+
+
+def p2_stage_transition(previous_stage, previous_rung, reason):
+    global teacher, specialization_params, actor_update_g, critic_update_g, wm_update_g, cmd_update_g
+    regression = reason == "regression"
+    set_curr = getattr(env, "set_student_curriculum", None)
+    if set_curr is not None:
+        was_active = getattr(env, "student_curriculum", False)
+        now_active = student_curriculum_active()
+        set_curr(now_active)
+        if now_active and not was_active and hasattr(motion, "clip_stage"):
+            standup = motion.clip_stage[motion.clip_id[env.f]] == 4
+            keep = torch.rand_like(env.f, dtype=torch.float32) < 0.30
+            reset_p2_mode_worlds(standup & ~keep)
+    cmd_rl = globals().get("opt_cmd_rl")
+    bptt_crossed = (cmd_rl is not None and getattr(args, "stage2_cmd_bptt_lr", 0.) > 0
+                    and previous_stage == 2 and gate.stage == 2
+                    and (previous_rung >= 2) != (gate.rung >= 2))
+    if gate.stage == previous_stage and not (regression and gate.rung < previous_rung) and not bptt_crossed:
+        return
+    torch.cuda.synchronize()
+    for update in (actor_update_g, critic_update_g):
+        if isinstance(update, Graphed):
+            update.close()
+    gc.collect()
+    torch.cuda.empty_cache()
+    if gate.stage == 1:
+        reset_p2_mode_worlds(env_use_student)
+        env_use_student.zero_()
+    if regression:
+        weights = teacher.actor.state_dict() if best_actor is None else best_actor["weights"]
+        pi.actor.load_state_dict(weights)
+        opt_pi.zero_grad(set_to_none=True)
+        for opt in ([opt_pi] if isinstance(opt_pi, torch.optim.Optimizer) else [opt_pi.muon, opt_pi.adam]):
+            opt.state.clear()
+        if cmd_rl is not None:
+            cmd_rl.zero_grad(set_to_none=True)
+            cmd_rl.state.clear()
+        if pi_avg is not None:
+            pi_avg.module.load_state_dict(pi.state_dict())
+            pi_avg.n_averaged.zero_()
+        if gate.stage == 2:
+            gate.pi_warmup_step = 0
+            gate.pi_warmup_total = min(50, gate.pi_warmup_iters)
+    if gate.stage == 3:
+        keep_stage3 = getattr(args, "stage3_dagger_weight", 0.) > 0
+        for update in (wm_update_g, cmd_update_g):
+            if isinstance(update, Graphed):
+                update.close()
+        gate_probe.close()
+        reset_p2_mode_worlds(~env_use_student)
+        if not keep_stage3:
+            retire_command_auxiliary()
+            opt_cmd.state.clear()
+            tri.teacher = teacher = None
+        else:
+            opt_cmd.zero_grad(set_to_none=True)
+        if cmd_rl is not None:
+            cmd_rl.zero_grad(set_to_none=True)
+            cmd_rl.state.clear()
+        specialization_params = add_specialization_params()
+        for module in specialization_depth_modules:
+            module.requires_grad_(args.stage3_unfreeze_depth)
+        opt_wm.zero_grad(set_to_none=True)
+        opt_v.zero_grad(set_to_none=True)
+        opt_pi.zero_grad(set_to_none=True)
+        for name in ("step_graph", "forward_graph", "reset_graph", "sense_graph"):
+            setattr(env.sim, name, None)
+        gc.collect()
+        torch.cuda.empty_cache()
+        env.sim.create_graph()
+        wm_update_g = Graphed(wm_update, full) if GRAPH else wm_update
+        cmd_update_g = (Graphed(cmd_update, full) if GRAPH else cmd_update) if keep_stage3 else cmd_update
+    pi.actor.requires_grad_(gate.stage >= 2)
+    critic.requires_grad_(gate.stage >= 1.5)
+    wm.requires_grad_(gate.stage >= 1.5)
+    actor_update_g, critic_update_g = actor_graphs()
+
+
+def check_alternating_gate(iteration, *, shadow_migration=False, update_metrics=None):
+    global truncate_students, actor_update_g, critic_update_g, specialization_params, cmd_update_g, best_actor
+
+    previous = gate.state_dict()
+    stats = dict(update_metrics or {})
+    if MODEL_B_ALTERNATING:
+        stats.update(a_success=None, a_drop=None, b_survival_50=None, real_vs_imag_gap=None)
+        elapsed = iteration - gate.entered
+        rung_boundary = gate.stage == 2 and elapsed > 0 and elapsed % RUNG_STEPS == 0
+        fast_subset = gate.stage == 2 and not rung_boundary
+        if gate.stage != 1.5:
+            full_student = rung_boundary and gate.rung == len(RUNGS) - 1
+            stats.update(p2_gate_scores(gate.stage, full_student=full_student, fast_subset=fast_subset))
+        if (rung_boundary and stats["a_rollouts"] == len(motion.names)
+                and stats["a_drop"] is not None and math.isfinite(stats["a_drop"]) and stats["a_drop"] <= .015
+                and stats["real_vs_imag_gap"] is not None and abs(stats["real_vs_imag_gap"]) <= .15):
+            b_score = None
+            if stats.get("student_tracking_success") is not None and stats.get("physical_success") is not None:
+                b_score = float(stats["student_tracking_success"]) + float(stats["physical_success"])
+            prev_rung = -1 if best_actor is None else best_actor.get("rung", -1)
+            prev_b = None if best_actor is None else best_actor.get("b_score")
+            if b_score is None or gate.rung > prev_rung or prev_b is None or b_score >= prev_b:
+                best_actor = dict(success=stats["a_success"], b_score=b_score, iteration=iteration, rung=gate.rung,
+                                  weights={k: v.detach().to("cpu", copy=True) for k, v in training_weights().actor.state_dict().items()})
+    else:
+        stats.update(legacy_gate_scores())
+    reason = gate.observe(iteration, stats, shadow_migration=shadow_migration)
+    if MODEL_B_ALTERNATING:
+        p2_stage_transition(previous["stage"], previous["rung"], reason)
+    elif gate.stage != previous["stage"]:
+        pi.actor.requires_grad_(gate.stage >= 2)
+        critic.requires_grad_(gate.stage >= 2)
+        if gate.stage == 1:
+            truncate_students = True
+            pi.actor.load_state_dict(teacher.actor.state_dict())
+            for optimizer in ([opt_pi] if isinstance(opt_pi, torch.optim.Optimizer) else [opt_pi.muon, opt_pi.adam]):
+                optimizer.zero_grad(set_to_none=True)
+                optimizer.state.clear()
+            pi_avg.n_averaged.zero_()
+        if gate.stage == 3:
+            specialization_params = add_specialization_params()
+            cmd_update_g = cmd_update
+        actor_update_g, critic_update_g = actor_graphs()
+    for tensor, value in zip((p_imag, p_collect, dagger_weight), gate.schedule):
+        tensor.fill_(value)
+    alternating_window.zero_()
+    entry = dict(iteration=iteration, before=previous, after=gate.state_dict(), reason=reason, shadow_migration=shadow_migration,
+                 metrics=stats, p_b_imag=gate.schedule[0], p_b_collect=gate.schedule[1], dagger_weight=gate.schedule[2])
+    with open(os.path.join(args.log_dir, "alternating_gate.jsonl"), "a") as stream:
+        stream.write(json.dumps(entry) + "\n")
+    print(f"alternating it {iteration} | stage {gate.stage} rung {gate.rung} | {reason} | {stats}", flush=True)
+    return reason, stats
+
+
+def legacy_gate_scores():
+    stats = {}
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.random.default_generator.manual_seed(args.seed)
+        torch.cuda.manual_seed(args.seed)
+        if gate.stage == 1:
+            stats.update(gate_probe.run(teacher, "teacher", student=pi, command_scale=command_scale, steps=50))
+            student_score = gate_probe.run(pi, "student", steps=50)
+            stats.update(survival_50=student_score["survival_50"], student_rollouts=student_score["rollouts_50"])
+            stats["physical_survival_50"] = student_score.get("physical_survival")
+        else:
+            if gate.teacher_success is None:
+                gate.teacher_success = gate_probe.run(teacher, "teacher")["success"]
+            current = gate_probe.run(training_weights(), "live_a")
+            term, ended, survived, imagined = alternating_window.tolist()
+            stats.update(term_b=term / ended if ended else None, term_b_count=int(term), real_b_ends=int(ended),
+                         imag_survival_b=survived / imagined if imagined else None, imag_b_starts=int(imagined),
+                         a_drop=gate.teacher_success - current["success"], a_success=current["success"],
+                         teacher_success=gate.teacher_success, a_rollouts=current["rollouts"])
+            if gate.rung == 3:
+                student_score = gate_probe.run(training_weights(), "student")
+                stats.update(physical_success=student_score.get("physical_success"),
+                             physical_survival=student_score.get("physical_survival"),
+                             student_tracking_success=student_score["success"], student_rollouts=student_score["rollouts"])
+    return stats
 
 
 EPROBE = args.eprobe_share > 0  # --eprobe_share; off: code path and random stream unchanged
+EPROBE_VERSION = 2
 if EPROBE:
     EP_TILE = torch.cat([torch.arange(int(motion.clip_start[c]), int(motion.clip_end[c]) - 1, args.eprobe_tile)
                          for c in range(len(motion.names))]).to(dev)  # fmt: skip
     P_EP = len(EP_TILE)
+    if GEOMETRY_SUPERVISION:
+        tile_stages = motion.clip_stage[motion.clip_id[EP_TILE]]
+        rare = [EP_TILE[tile_stages == stage] for stage in (3, 4)]
+        common = EP_TILE[tile_stages < 3]
+        reserved = [min(16, len(tiles)) for tiles in rare]
+        groups = [(common, min(len(common), 128 - sum(reserved))), *zip(rare, reserved)]
+        probe_rng = torch.Generator(device=dev).manual_seed(args.seed)
+        EP_GROUPS = [(group[torch.randperm(len(group), device=dev, generator=probe_rng)], count)
+                     for group, count in groups if count]
+        P_EP = sum(count for _, count in EP_GROUPS)
+        EP_SLOT_WEIGHT = inverse_sweep_weights(EP_GROUPS)
     assert pi_avg is not None, "--eprobe_share sweeps the EMA policy: needs --pi_ema"
     assert not args.eprobe_async or args.eprobe_graph, "--eprobe_async needs --eprobe_graph"
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
     EP_SIDE, EP_ASYNC, ITER_NOW = (torch.cuda.Stream() if args.eprobe_async else None), {}, [0]
     penv = TrackingSim(make_sim(robot), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False)
+    if GEOMETRY_SUPERVISION:
+        probe_camera = CarryCamera(penv, deduplicate_meshes=args.render_mesh_dedup == "on")
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it
     _nxt = torch.arange(motion.num_bins, device=dev) + 1
     EP_NEXT = torch.where((_nxt < motion.num_bins) & (motion.bin_clip[_nxt.clamp(max=motion.num_bins - 1)] == motion.bin_clip), _nxt, _nxt - 1)
-    print(f"--eprobe: {len(EP_TILE)} probe worlds (tiles of {args.eprobe_tile} frames)", flush=True)
+    print(f"--eprobe: {P_EP} probe worlds (tiles of {args.eprobe_tile} frames)", flush=True)
 
 
 @torch.no_grad()
@@ -1056,13 +2189,21 @@ def eprobe_sweep_eager(n_steps, stop, fcap):
     fail_f = torch.full((P_EP,), -1, dtype=torch.long, device=dev)
     for _ in range(n_steps):
         o = penv.observe()
-        hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi_avg.module(hist, motion.goal(penv.f, K))
+        body = o[:, :EP_PI.body_dim] if GEOMETRY_SUPERVISION else o
+        hist = body.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], body.unsqueeze(1)), 1)
+        goal = motion.goal(penv.f, K)
+        if GEOMETRY_SUPERVISION:
+            a = EP_PI(hist, probe_camera.images()[0], EP_PI.privileged(o, goal))
+        else:
+            a = EP_PI(hist, goal)
         alive = ~penv.done_eval.clone()
         f_now = penv.f.clone()
-        out = penv.step(a)
-        fail_f = torch.where(alive & (out["term"] | ~torch.isfinite(a).all(-1)), f_now, fail_f)  # a non-finite world counts as failed
+        finite = torch.isfinite(a).all(-1)
+        out = penv.step(torch.where(finite[:, None], a.clamp(-20, 20), 0.) if GEOMETRY_SUPERVISION else a)
+        fail_f = torch.where(alive & (out["term"] | ~finite), f_now, fail_f)
         penv.done_eval |= penv.f >= stop
+        if GEOMETRY_SUPERVISION:
+            penv.done_eval |= ~finite
         penv.f = torch.minimum(penv.f, fcap)
         if bool(penv.done_eval.all()):
             break
@@ -1144,17 +2285,23 @@ def eprobe_graph_setup(n_steps, stop, fcap):
 
 @torch.no_grad()
 def eprobe_burst(it):
-    """--eprobe_share: one sweep of deployed-policy rollouts (evaluation conditions, EMA policy) over all clips; first
-    failures update EP_FAIL; the focus reset distribution of the training simulator becomes the failure weights spread over
-    the --eprobe_win bins before each failure."""
+    """Evaluate EMA rollouts on the selected tiles and spread first failures over the preceding bins."""
+    if int(pi_avg.n_averaged) == 0:
+        print(f"--eprobe it {it}: skipped (policy EMA has no updates)", flush=True)
+        return
     m, P = motion, P_EP
     t0 = time.time()
-    cid = m.clip_id[EP_TILE]
+    tiles = EP_TILE
+    if GEOMETRY_SUPERVISION:
+        sweep = (it - args.eprobe_start) // args.eprobe_every
+        tiles = torch.cat([group[(torch.arange(count, device=dev) + sweep * count) % len(group)]
+                           for group, count in EP_GROUPS])
+    cid = m.clip_id[tiles]
     lead = int(torch.randint(args.eprobe_lead_min, args.eprobe_lead_max + 1, (1,)))
-    f0 = torch.maximum(EP_TILE - lead, m.clip_start[cid])
+    f0 = torch.maximum(tiles - lead, m.clip_start[cid])
     # a probe is done at its tile end or at the clip's last frame (the full evaluation also checks the last transition);
     # finished probes keep stepping with the frame capped so that f + 1 stays in the clip
-    stop = torch.minimum(EP_TILE + args.eprobe_tile, m.clip_end[cid])
+    stop = torch.minimum(tiles + args.eprobe_tile, m.clip_end[cid])
     fcap = torch.minimum(stop, m.clip_end[cid] - 1)
     ids = torch.arange(P, device=dev)
     penv.done_eval[:] = False
@@ -1201,14 +2348,19 @@ def eprobe_async_tick(launch):
 def eprobe_finish(it, lead, t0, fail_f):
     m, P = motion, P_EP
     EP_FAIL.mul_(args.eprobe_decay)
-    fb = m.frame_bin[fail_f[fail_f >= 0]]
-    EP_FAIL.index_add_(0, fb, torch.ones_like(fb, dtype=EP_FAIL.dtype))
+    hit = fail_f >= 0
+    fb = m.frame_bin[fail_f[hit]]
+    weights = EP_SLOT_WEIGHT[hit] if GEOMETRY_SUPERVISION else torch.ones_like(fb, dtype=EP_FAIL.dtype)
+    EP_FAIL.index_add_(0, fb, weights)
     if EP_FAIL.sum() > 0:
         w, q = EP_FAIL.clone(), EP_FAIL.clone()
         for _ in range(args.eprobe_win):  # q[b] = sum of w over b .. b + win (same clip): the window before each failure
             w = w[EP_NEXT] * (EP_NEXT != torch.arange(m.num_bins, device=dev)).float()
             q += w
-        env.set_focus(q / q.sum(), args.eprobe_share)
+        focus = q / q.sum()
+        if GEOMETRY_SUPERVISION:
+            focus = cap_stage_focus(focus, env.bin_stage, env.stage_counts)
+        env.set_focus(focus, args.eprobe_share)
     nf = int((fail_f >= 0).sum())
     fl = sorted({(m.names[int(m.clip_id[f])].replace("_subject", "_s"), int(f - m.clip_start[m.clip_id[f]])) for f in fail_f[fail_f >= 0].tolist()})
     lag = f" | applied at it {ITER_NOW[0]}" if args.eprobe_async else ""
@@ -1216,22 +2368,71 @@ def eprobe_finish(it, lead, t0, fail_f):
 
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+if ALTERNATING and args.resume and migrate_alternating and not upgrade_shadow and start_it < args.iterations:
+    check_alternating_gate(start_it, shadow_migration=True)
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+if ALTERNATING and gate.stage >= 2:
+    # Rebuilding replay is outside the resumed controller's measurement window.
+    if RESUME_ALTERNATING_WINDOW is not None:
+        alternating_window.copy_(RESUME_ALTERNATING_WINDOW)
+    else:
+        alternating_window.zero_()
+if WITH_COMMANDS and (not args.resume or upgrade_shadow):
+    count = tri.calibrate_command_scale(buffer)
+    print(f"shadow command scale calibrated on {count} natural transitions, min {command_scale.min().item():.4f}, "
+          f"mean {command_scale.mean().item():.4f}", flush=True)
 log_path = os.path.join(args.log_dir, "train_log.csv")
+if MODEL_B_ALTERNATING and os.path.exists(log_path) and os.path.getsize(log_path):
+    # Older rows have no domain measurement. Preserve their values and column order.
+    with open(log_path) as previous:
+        if "wm_err8_in_domain" not in previous.readline().strip().split(","):
+            previous.seek(0)
+            with open(log_path + ".tmp", "w") as upgraded:
+                upgraded.write(previous.readline().rstrip("\n") + ",wm_err8_in_domain\n")
+                for line in previous:
+                    upgraded.write(line.rstrip("\n") + ",\n")
+            os.replace(log_path + ".tmp", log_path)
 log_f = open(log_path, "a")
 if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite\n")  # fmt: skip
+                ",pi_lr,pi_mult,nonfinite" + (",wm_err8_in_domain" if MODEL_B_ALTERNATING else "") + "\n")
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 if TRI:
     tri_log = open(os.path.join(args.log_dir, "tri_metrics.csv"), "a", buffering=1)
     if tri_log.tell() == 0:
         latent_columns = "body_latent_mse_scaled,depth_latent_mse_scaled,priv_latent_mse_scaled," if EXPANDED else ""
-        if DIRECT:
+        if CAUSAL:
+            latent_columns = "depth_latent_mse_scaled,"
+        elif DIRECT:
             latent_columns = "depth_latent_mse_scaled,priv_latent_mse_scaled,"
         tri_log.write("iteration," + ("" if DIRECT else "body_l1,") + "priv_loss,depth_l1,latent_mse_scaled,contact_bce,fail_bce," + latent_columns +
                       "collect_ms,render_and_noise_ms,wm_updates_ms,actor_ms,critic_ms,peak_allocated_gib,peak_reserved_gib\n")
+if GEOMETRY_SUPERVISION:
+    depth_log = open(os.path.join(args.log_dir, "depth_geometry.csv"), "a", buffering=1)
+    if depth_log.tell() == 0:
+        fields = (*DEPTH_GEOMETRY_METRICS, *(f"{field}_count" for field in DEPTH_GEOMETRY_METRICS),
+                  "weighted_depth_l1", "encoder_lr")
+        depth_log.write(",".join(("iteration", *fields)) + "\n")
+if WITH_COMMANDS:
+    fields = (*COMMAND_METRICS, "depth_cosine", *DEPTH_GEOMETRY_METRICS,
+              *(f"{field}_count" for field in DEPTH_GEOMETRY_METRICS), "weighted_depth_l1", "cmd_updates_ms")
+    header = ",".join(("iteration", *fields)) + "\n"
+    path = os.path.join(args.log_dir, "shadow_metrics.csv")
+    if os.path.exists(path):
+        with open(path) as previous:
+            if previous.readline() not in ("", header):
+                path = os.path.join(args.log_dir, f"shadow_metrics_v{SHADOW_VERSION}.csv")
+    shadow_log = open(path, "a", buffering=1)
+    if shadow_log.tell() == 0:
+        shadow_log.write(header)
+if ALTERNATING:
+    alternating_log = open(os.path.join(args.log_dir, "alternating_metrics.csv"), "a", buffering=1)
+    if alternating_log.tell() == 0:
+        header = "iteration,stage,rung,actor_rl_loss,dagger_loss,dagger_weight,cmd_lr"
+        if MODEL_B_ALTERNATING:
+            header += ",anchor_loss,anchor_weight,stage1_5_step,pi_warmup_step,wm_lr,critic_lr"
+        alternating_log.write(header + "\n")
 # --ckpt_light: one background writer; a failed write is re-raised in the training loop (or at the end), at most 2 queued
 CKPT_POOL, CKPT_PENDING = (ThreadPoolExecutor(max_workers=1) if args.ckpt_light else None), []
 
@@ -1246,21 +2447,39 @@ def _save_atomic(obj, path):
     os.replace(path + ".tmp", path)
 
 
+def iteration_rate(end, start, elapsed):
+    return (end - start) / max(elapsed, 1e-9)
+
+
+def shadow_depth_values(tri, teacher, wm_updates, model_b_alternating):
+    cosine = tri.depth_cosine.item() if teacher is not None else ""
+    geometry = (tri.depth_metrics.tolist() if wm_updates and not model_b_alternating
+                else [""] * tri.depth_metrics.numel())
+    return cosine, geometry
+
+
 t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
+last_log_it = start_it
 step_acc = RESUME_CTRL.get("step_acc", 0.) if RESUME_CTRL else 0.
-agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+actor_metrics = ("pi", "ir", "gn", "surv", "actor_rl_loss", "dagger_loss") if ALTERNATING else ("pi", "ir", "gn", "surv")
+if MODEL_B_ALTERNATING:
+    actor_metrics += ("anchor_loss",)
+agg = {key: [] for key in ("wm", "wm8", "v", *actor_metrics)}
 # first iteration with a policy update (after --wm_only_iters); a resumed run is past it
 POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
 DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
 if RESUME_CTRL is not None:
     DECAY_AT[0] = RESUME_CTRL["decay_at"]
-    if EPROBE and RESUME_CTRL.get("ep_fail") is not None:
+    matching_probe = not GEOMETRY_SUPERVISION or RESUME_CTRL.get("eprobe_version") == EPROBE_VERSION
+    if EPROBE and matching_probe and RESUME_CTRL.get("ep_fail") is not None:
         EP_FAIL.copy_(RESUME_CTRL["ep_fail"].to(dev))
-    if RESUME_CTRL.get("focus_q") is not None:
-        env.set_focus(RESUME_CTRL["focus_q"].to(dev), RESUME_CTRL["focus_share"])
-    print(f"--resume: LR trigger at {DECAY_AT[0]}, focus {'set' if RESUME_CTRL.get('focus_q') is not None else 'none'}", flush=True)
+    restore_focus = matching_probe and RESUME_CTRL.get("focus_q") is not None and (EPROBE or not GEOMETRY_SUPERVISION)
+    if restore_focus:
+        focus_share = args.eprobe_share if GEOMETRY_SUPERVISION else RESUME_CTRL["focus_share"]
+        env.set_focus(RESUME_CTRL["focus_q"].to(dev), focus_share)
+    print(f"--resume: LR trigger at {DECAY_AT[0]}, focus {'set' if restore_focus else 'none'}", flush=True)
 
 
 def timestamp():
@@ -1277,58 +2496,127 @@ iterations = itertools.count(start_it) if pending_updates else range(start_it, a
 if args.throughput_every > 0:
     rate_log = open(os.path.join(args.log_dir, "throughput.csv"), "w", buffering=1)
     rate_log.write("iteration,sim_steps,monotonic_s,nonfinite\n")
+experiment = None
+m3_train_start = None
+m3_train_iter = None
+m3_ckpt_pause_s = 0.
 for it in iterations:
     lr = lr_at(it)
+    fit_commands = WITH_COMMANDS and (not ALTERNATING or gate.stage < 3 or keep_stage3_teacher)
+    if ALTERNATING:
+        reward_blend.fill_(gate.reward_blend(it + 1, args.student_reward == "command"))
+    if MODEL_B_ALTERNATING:
+        pi_lr, wm_lr = gate.learning_rates(it, joint_decay_end, args.pi_lr)
+        wm8_enabled.fill_(gate.collect_wm8 or gate.stage == 3)
+        actor_lr_scale.fill_(pi_lr / args.pi_lr)
+        cmd_lr = 2e-5 if gate.stage == 3 else 1e-4
+        cmd_bptt_warmup = min(1., gate.pi_warmup_step / max(1, gate.pi_warmup_total - 1)) if gate.stage == 2 else 0.
+        cmd_rl_lr = args.stage2_cmd_bptt_lr * cmd_bptt_warmup if gate.stage == 2 and gate.rung >= 2 else 0.
+        if gate.stage == 1:
+            cmd_lr = cosine_lr(args.cmd_lr, args.cmd_lr_min / args.cmd_lr,
+                               max(1, command_decay_end - 1), gate.stage1_step)
+    elif MODEL_B_SHADOW:
+        cmd_lr = cosine_lr(args.cmd_lr, args.cmd_lr_min / args.cmd_lr, max(1, command_decay_end - 1), it)
+    elif fit_commands:
+        cmd_lr = command_lr(args.lr, it + 1, command_decay_end if ALTERNATING else args.iterations,
+                            joint=ALTERNATING and gate.stage == 2)
     pi_mult = args.pi_lr_mult  # --lr_decay_ret: ramps to 1 after the trigger
     if DECAY_AT[0] is not None:
         pi_mult = args.pi_lr_mult + (1.0 - args.pi_lr_mult) * min(1.0, (it - DECAY_AT[0]) / max(args.lr_decay_len, 1))
     for o in optimizers:
+        update_lr = lr * (pi_mult if o is opt_pi else 1.0)
+        if MODEL_B_ALTERNATING:
+            if o is opt_pi:
+                update_lr = pi_lr
+            elif o is opt_wm:
+                update_lr = wm_lr
+            elif o is opt_v:
+                update_lr = 3e-4
+            elif o is opt_cmd:
+                update_lr = cmd_lr
+            elif o is opt_cmd_rl:
+                update_lr = cmd_rl_lr
+        elif fit_commands and o is opt_cmd:
+            update_lr = cmd_lr
         for gparam in o.param_groups:
+            group_lr = update_lr * gparam.get("lr_scale", 1.)
             if torch.is_tensor(gparam["lr"]):
-                gparam["lr"].fill_(lr * (pi_mult if o is opt_pi else 1.0))
+                if MODEL_B_ALTERNATING and o is opt_pi:
+                    gparam["lr"].copy_(actor_lr_scale * (args.pi_lr * gparam.get("lr_scale", 1.)))
+                else:
+                    gparam["lr"].fill_(group_lr)
             else:
-                gparam["lr"] = lr * (pi_mult if o is opt_pi else 1.0)
+                gparam["lr"] = group_lr
     step_acc += 1.0 / args.utd
     n = int(step_acc)
     step_acc -= n
+    probe_due = EPROBE and it >= args.eprobe_start and (
+        (it - args.eprobe_start if GEOMETRY_SUPERVISION else it) % args.eprobe_every == 0)
     if args.eprobe_async:
         ITER_NOW[0] = it
         eprobe_async_tick(launch=False)
-        assert not (EP_ASYNC and it >= args.eprobe_start and it % args.eprobe_every == 0), "--eprobe_async too small"
-    if EPROBE and it >= args.eprobe_start and it % args.eprobe_every == 0:
+        assert not (EP_ASYNC and probe_due), "--eprobe_async too small"
+    if probe_due:
         eprobe_burst(it)
     if args.eprobe_async:
         eprobe_async_tick(launch=True)
-    if POLICY_START is None and it + 1 >= args.wm_only_iters:
+    if not WITH_COMMANDS and POLICY_START is None and it + 1 >= args.wm_only_iters:
         POLICY_START = args.wm_only_iters
         print(f"policy updates start at iteration {POLICY_START}", flush=True)
         open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{POLICY_START}\n")
-    joint = POLICY_START is not None and it >= POLICY_START
+    joint = gate.stage >= 2 if ALTERNATING else not WITH_COMMANDS and POLICY_START is not None and it >= POLICY_START
+    warm_critic = MODEL_B_ALTERNATING and gate.stage == 1.5
     groups = args.actor_updates if joint else 1
-    timed_tri = TRI and (it + 1) % args.log_every == 0
+    wm_updates = args.stage1_wm_updates if MODEL_B_SHADOW else args.wm_batches // groups
+    if MODEL_B_ALTERNATING and gate.stage == 1:
+        wm_updates = 0
+    log_due = (it + 1) % args.log_every == 0
+    if MODEL_B_ALTERNATING and gate.stage in (1.5, 2):
+        # A 50-step extension can move gate boundaries off the usual log cadence.
+        log_due |= (gate.stage1_5_step + 1 >= gate.stage1_5_iters + gate.stage1_5_extra_iters
+                    if warm_critic else gate.due(it + 1, args.log_every))
+    timed_tri = TRI and log_due
     if timed_tri:
         depth_events, wm_times, actor_times, critic_times = [], [], [], []
         collect_start = timestamp()
     collect(n, stats)
+    if MODEL_B_ALTERNATING and fit_commands:
+        teacher_only = gate.stage == 1 and mixed_rows_remaining == 0
+        if teacher_only != cmd_teacher_only and isinstance(cmd_update_g, Graphed):
+            if cmd_update_g.graph is not None:
+                torch.cuda.synchronize()
+            cmd_update_g.close()
+        cmd_teacher_only = teacher_only
     if timed_tri:
         collect_end = cursor = timestamp()
     for _group in range(groups):
-        for _ in range(args.wm_batches // groups):
+        for _ in range(wm_updates):
             l, e8 = wm_update_g()
         if timed_tri:
-            wm_end = timestamp()
-            wm_times.append((cursor, wm_end))
-        if joint:
+            wm_end = timestamp() if wm_updates else cursor
+            if wm_updates:
+                wm_times.append((cursor, wm_end))
+                cursor = wm_end
+        if fit_commands:
+            if MODEL_B_ALTERNATING and not cmd_teacher_only:
+                buffer.prepare_command_sampling(Hh)
+            cmd_steps = 1 if (MODEL_B_ALTERNATING and gate.stage == 3) else 5
+            for _ in range(cmd_steps):
+                cmd_update_g(MODEL_B_ALTERNATING and cmd_teacher_only)
+            if timed_tri:
+                cmd_end = cursor = timestamp()
+        actor_begin = cursor if timed_tri else None
+        if joint or warm_critic:
             n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
             metrics, rollout = actor_update_g()
-            if GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
+            if joint and GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
                 pi_avg.n_averaged += 1
-            # The next actor replay overwrites its outputs. Keep just four scalar metrics for the log.
-            for key, metric in zip(("pi", "ir", "gn", "surv"), metrics):
+            # The next actor replay overwrites its outputs. Keep the scalar metrics for the log.
+            for key, metric in zip(actor_metrics, metrics):
                 agg[key].append(metric.clone())
             if timed_tri:
                 cursor = timestamp()
-                actor_times.append((wm_end, cursor))
+                actor_times.append((actor_begin, cursor))
             if args.critic_cadence == "actor":
                 (vl,) = critic_update_g(*rollout)
                 agg["v"].append(vl.clone())
@@ -1336,20 +2624,40 @@ for it in iterations:
                     critic_end = timestamp()
                     critic_times.append((cursor, critic_end))
                     cursor = critic_end
-    agg["wm"].append(l), agg["wm8"].append(e8)
-    if joint and args.critic_cadence == "collection":
+    if wm_updates:
+        agg["wm"].append(l), agg["wm8"].append(e8)
+    if (joint or warm_critic) and args.critic_cadence == "collection":
         (vl,) = critic_update_g(*rollout)
         agg["v"].append(vl)
-    if (it + 1) % args.log_every == 0:
         if timed_tri:
-            end = timestamp() if joint else wm_end
-            end.synchronize()
+            end = timestamp()
+            critic_times.append((cursor, end))
+            cursor = end
+    if joint or warm_critic:
+        del rollout
+    if log_due:
+        if timed_tri:
+            if MODEL_B_COMMANDS and teacher is not None:
+                tri.measure_depth_cosine(depth_current[:64])
+            cursor.synchronize()
             total_ms = lambda events: sum(a.elapsed_time(b) for a, b in events)
             phase_ms = [collect_start.elapsed_time(collect_end), total_ms(depth_events), total_ms(wm_times),
-                        total_ms(actor_times), total_ms(critic_times) if critic_times else (cursor.elapsed_time(end) if joint else 0.)]
+                        total_ms(actor_times), total_ms(critic_times)]
             memory = [torch.cuda.max_memory_allocated() / 2**30, torch.cuda.max_memory_reserved() / 2**30]
             tri_log.write(",".join(str(v) for v in [it + 1, *tri.metrics.tolist(), *phase_ms, *memory]) + "\n")
-            if DIRECT and tri.wrist is not None:
+            if GEOMETRY_SUPERVISION and wm_updates and not MODEL_B_ALTERNATING:
+                depth_log.write(",".join(map(str, (it + 1, *tri.depth_metrics.tolist(), lr * .25))) + "\n")
+            if WITH_COMMANDS:
+                command_metrics = tri.command_metrics.tolist() if fit_commands else [""] * len(COMMAND_METRICS)
+                depth_cosine, depth_metrics = shadow_depth_values(tri, teacher, wm_updates, MODEL_B_ALTERNATING)
+                cmd_ms = wm_end.elapsed_time(cmd_end) if fit_commands else 0.
+                shadow_log.write(",".join(str(value) for value in
+                                 (it + 1, *command_metrics, depth_cosine, *depth_metrics, cmd_ms)) + "\n")
+                if fit_commands:
+                    print(f"shadow it {it + 1} | latent {command_metrics[1]:.4f} | cosine {command_metrics[2]:.4f} | "
+                          f"action RMS {command_metrics[3]:.4f} | depth cosine {depth_cosine:.4f} | "
+                          f"cmd lr {cmd_lr:.3g}", flush=True)
+            if DIRECT and tri.wrist is not None and wm_updates:
                 tri.wrist.record_last(buffer)
                 aux_start, aux_end = tri.wrist.timers
                 with open(os.path.join(args.log_dir, "wrist.jsonl"), "a") as summary:
@@ -1364,29 +2672,122 @@ for it in iterations:
             depth_events = None
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (--reset_masked: NaN = no end)
-        ips = args.log_every / (time.time() - t_log)
-        t_log = time.time()
+        if ALTERNATING:
+            losses = [mean(agg[key]) if joint else "" for key in ("actor_rl_loss", "dagger_loss")]
+            metrics = [it + 1, gate.stage, gate.rung, *losses, gate.schedule[2], cmd_lr if fit_commands else ""]
+            if MODEL_B_ALTERNATING:
+                metrics += [mean(agg["anchor_loss"]) if joint else "", args.anchor_weight if gate.stage == 2 else 0.,
+                            gate.stage1_5_step + int(warm_critic), min(gate.pi_warmup_step + int(gate.stage == 2),
+                                                                     gate.pi_warmup_total), wm_lr, 3e-4 if joint or warm_critic else 0.]
+            alternating_log.write(",".join(map(str, metrics)) + "\n")
+        now = time.time()
+        ips = iteration_rate(it + 1, last_log_it, now - t_log)
+        t_log, last_log_it = now, it + 1
         wall_h = (time.time() - t_start) / 3600
         term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
-        extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
-        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
+        extra = [pi_lr if MODEL_B_ALTERNATING else lr * pi_mult,
+                 pi_lr / args.pi_lr if MODEL_B_ALTERNATING else float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
+        if MODEL_B_ALTERNATING:
+            wm_log = wm8_metrics(gate_wm8)
+            row[4] = wm_log["wm_err8"]
+            extra.append(wm_log["wm_err8_in_domain"])
+            if gate.stage == 3:
+                gate_wm8.zero_()
+        log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else "" if x is None else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
             DECAY_AT[0] = it + 1
             why = f"training return {row[12]:.3f} >= {args.lr_decay_ret}" if row[12] >= args.lr_decay_ret else f"deadline --lr_decay_by {args.lr_decay_by}"
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x1 over {args.lr_decay_len} its", flush=True)
         log_f.flush()
-        print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
+        e8_text = f"{row[4]:.4f}" if row[4] is not None else "-"
+        print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {e8_text} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
         stats = {k: [] for k in stats}
         agg = {k: [] for k in agg}
+    gate_changed = False
+    if ALTERNATING:
+        gate.advance()
+        if M3_TEST and gate.stage == 2 and gate.rung == 0:
+            if m3_train_start is None and (not GRAPH or actor_update_g.graph is not None):
+                torch.cuda.synchronize()
+                m3_train_start, m3_train_iter = time.perf_counter(), it + 1
+        if gate.due(it + 1, args.log_every):
+            previous_stage, previous_rung, entered = gate.stage, gate.rung, gate.entered
+            rate = None
+            if m3_train_start is not None:
+                torch.cuda.synchronize()
+                elapsed = time.perf_counter() - m3_train_start - m3_ckpt_pause_s
+                rate = iteration_rate(it + 1, m3_train_iter, elapsed)
+            update_metrics = None
+            if MODEL_B_ALTERNATING:
+                update_metrics = dict(**wm8_metrics(gate_wm8),
+                                      v_loss=float(vl) if joint or warm_critic else None)
+                if joint:
+                    rl_sum, dagger_sum, anchor_sum, updates = gate_actor_losses.tolist()
+                    if updates:
+                        weighted_dagger = gate.schedule[2] * dagger_sum / updates
+                        weighted_anchor = (1. - gate.schedule[0]) * args.anchor_weight * anchor_sum / updates
+                        update_metrics.update(actor_rl_loss=rl_sum / updates, dagger_loss=dagger_sum / updates,
+                                              anchor_loss=anchor_sum / updates, actor_updates=int(updates),
+                                              weighted_dagger_loss=weighted_dagger, weighted_anchor_loss=weighted_anchor)
+                if rate is not None:
+                    update_metrics.update(steady_it_per_s=rate, ckpt_pause_s=m3_ckpt_pause_s,
+                                          steady_iters=it + 1 - m3_train_iter, steady_seconds=elapsed)
+            gate_reason, gate_metrics = check_alternating_gate(it + 1, update_metrics=update_metrics)
+            if MODEL_B_ALTERNATING:
+                gate_wm8.zero_()
+                gate_actor_losses.zero_()
+            gate_changed = gate_reason != "hold"
+            if m3_train_start is not None:
+                m3_train_start, m3_train_iter = time.perf_counter(), it + 1
+                m3_ckpt_pause_s = 0.
+            if M3_TEST:
+                if previous_stage == 1 and gate.stage == 1.5:
+                    m3_windows.append(dict(iteration=it + 1, stage=1, reason=gate_reason, **gate_metrics))
+                elif previous_stage == 1.5:
+                    m3_windows.append(dict(iteration=it + 1, stage=1.5, reason=gate_reason, **gate_metrics))
+                    if gate.stage == 1 or (args.alternating_test == "m3_smoke" and gate.stage == 2):
+                        experiment = dict(experiment=args.alternating_test, passed=gate.stage == 2,
+                                          windows=m3_windows)
+                elif previous_stage == 2 and previous_rung == 0:
+                    m3_windows.append(dict(iteration=it + 1, stage=2, reason=gate_reason, **gate_metrics))
+                    if gate.stage == 1 or it + 1 - entered >= RUNG_STEPS:
+                        experiment = m3_result(m3_windows)
+    if args.alternating_test == "m6" and it == start_it:
+        def measure_probe():
+            return p2_gate_scores(gate.stage, fast_subset=True, stress=True)
+
+        rows = []
+        with open(os.path.join(args.log_dir, "m6.jsonl"), "w", buffering=1) as report:
+            for row in measure_gate_runs(measure_probe, dev, 10):
+                rows.append(row)
+                report.write(json.dumps(row) + "\n")
+                print(f"M6 fast probe {row['attempt']}/10 | {row['seconds']:.2f} s | +{row['peak_extra_gib']:.3f} GiB", flush=True)
+        drift = max(r["end_bytes"] for r in rows[1:]) - min(r["end_bytes"] for r in rows[1:])
+        full, = measure_gate_runs(lambda: p2_gate_scores(gate.stage, full_student=True, stress=True), dev, 1)
+        print(f"M6 full probe | {full['metrics']['a_rollouts']} clips | {full['seconds']:.2f} s | "
+              f"+{full['peak_extra_gib']:.3f} GiB", flush=True)
+        expected_fast = min(len(motion.names), args.gate_chunk_envs)
+        full["extra_from_training_gib"] = (full["peak_bytes"] - rows[0]["baseline_bytes"]) / 2**30
+        max_extra = max(full["extra_from_training_gib"], max(r["peak_extra_gib"] for r in rows))
+        experiment = dict(experiment="m6", calls=len(rows), passed=(len(rows) == 10 and drift == 0
+            and max_extra <= 2. and full["seconds"] < 250.
+            and full["metrics"]["a_rollouts"] == full["metrics"]["student_rollouts"] == len(motion.names) and all(
+                r["seconds"] <= 25 and r["peak_extra_gib"] <= 2
+                and r["metrics"]["a_rollouts"] == r["metrics"]["student_rollouts"] == expected_fast for r in rows)),
+            warm_end_drift_bytes=drift, max_seconds=max(r["seconds"] for r in rows),
+            max_extra_gib=max_extra, full=full)
     if args.throughput_every > 0 and (it + 1) % args.throughput_every == 0:
         torch.cuda.synchronize()
         rate_log.write(f"{it+1},{sim_steps},{time.perf_counter():.9f},{int(NONFINITE)}\n")
     wall = time.time() - t_start
     out_of_time = args.max_hours is not None and wall >= args.max_hours * 3600
+    if M3_TEST and experiment is None and (it + 1 == args.iterations or out_of_time):
+        experiment = dict(experiment=args.alternating_test, passed=False, stage=gate.stage, iteration=it + 1,
+                          reason="iteration_budget" if not out_of_time else "time_budget", windows=m3_windows)
     timed = args.ckpt_minutes > 0 and wall >= next_ckpt_s
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
@@ -1397,20 +2798,30 @@ for it in iterations:
         if successful == pending_updates[0]:
             milestone = pending_updates.pop(0)
         next_attempt = pending_updates[0] + skipped if pending_updates else None
-    final_ck = (not pending_updates if milestones else it + 1 == args.iterations) or out_of_time
+    final_ck = (not pending_updates if milestones else it + 1 == args.iterations) or out_of_time or experiment is not None
     rolling = args.rolling_full and timed
-    if args.ckpt_light and not rolling and not final_ck and milestone is None and ((it + 1) % args.ckpt_every == 0 or timed):
-        sd = pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict()
+    if args.ckpt_light and not gate_changed and not rolling and not final_ck and milestone is None and ((it + 1) % args.ckpt_every == 0 or timed):
+        sd = training_weights().state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
                  "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
+        if WITH_COMMANDS and teacher is not None:
+            small.update(teacher_pi={k: v.detach().cpu() for k, v in teacher.state_dict().items()},
+                         decoders={k: v.detach().cpu() for k, v in decoders.state_dict().items()},
+                         command_scale=command_scale.cpu(), shadow_version=SHADOW_VERSION)
+        if ALTERNATING:
+            small["gate"] = gate.state_dict()
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         if milestones:
             small["actor_updates_done"] = it + 1 - int(NONFINITE)
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or milestone is not None or timed or final_ck:
-        ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
+    elif gate_changed or (it + 1) % args.ckpt_every == 0 or milestone is not None or timed or final_ck:
+        if m3_train_start is not None:
+            # Do not charge queued training kernels to checkpoint I/O.
+            torch.cuda.synchronize()
+            checkpoint_start = time.perf_counter()
+        ck = {"wm": wm.state_dict(), "pi": training_weights().state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
               "pi_avg": pi_avg.state_dict() if pi_avg is not None else None,
@@ -1421,6 +2832,23 @@ for it in iterations:
                       "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
         if TRI:
             ck.update(decoders=decoders.state_dict(), fail_head=fail_head.state_dict(), opt_fail=opt_fail.state_dict())
+        if WITH_COMMANDS:
+            ck.update(command_scale=command_scale, opt_cmd=opt_cmd.state_dict(), shadow_version=SHADOW_VERSION)
+            if teacher is not None:
+                ck["teacher_pi"] = teacher.state_dict()
+        if MODEL_B_COMMANDS:
+            ck["command_decay_end"] = command_decay_end
+        if ALTERNATING:
+            ck.update(gate=gate.state_dict(), alternating_gate_version=GATE_VERSION, command_decay_end=command_decay_end,
+                      alternating_window=alternating_window.clone(), nonfinite=int(NONFINITE))
+        if MODEL_B_ALTERNATING:
+            ck.update(sigma_a_cal=command_scale, joint_decay_end=joint_decay_end, best_actor=best_actor,
+                      gate_wm8=gate_wm8, gate_actor_losses=gate_actor_losses, opt_cmd_rl=opt_cmd_rl.state_dict())
+            if M3_TEST:
+                ck["m3_windows"] = m3_windows
+        if GEOMETRY_SUPERVISION:
+            ck["nonfinite"] = int(NONFINITE)
+            ck["ctrl"]["eprobe_version"] = EPROBE_VERSION
         if milestones:
             ck.update(actor_updates_done=it + 1 - int(NONFINITE), nonfinite=int(NONFINITE),
                       budget_counts=budget_counts.clone())
@@ -1438,12 +2866,22 @@ for it in iterations:
                     os.unlink(link_tmp)
         policy_only = TRI or (args.ckpt_light and rolling and not final_ck and milestone is None)
         inference_keys = ("pi",) if policy_only else ("pi", "pi_live", "wm")
+        if WITH_COMMANDS and teacher is not None:
+            inference_keys += ("teacher_pi", "command_scale", "decoders", "shadow_version")
+        if ALTERNATING:
+            inference_keys += ("gate",)
         small = {k: ck[k] for k in (*inference_keys, "iteration", "wall_time", "sim_steps", "args", "saved_at")}
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         if milestones:
             small["actor_updates_done"] = ck["actor_updates_done"]
         _save_atomic(small, path)
+        if m3_train_start is not None:
+            m3_ckpt_pause_s += time.perf_counter() - checkpoint_start
     if milestones and not pending_updates:
+        break
+    if experiment is not None:
+        with open(os.path.join(args.log_dir, "alternating_experiment.json"), "w") as result:
+            json.dump(experiment, result, indent=2)
         break
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
@@ -1451,3 +2889,5 @@ for it in iterations:
 if CKPT_POOL is not None:  # every background checkpoint written (a failed write raises here: non-zero exit)
     ckpt_wait(drain=True)
     CKPT_POOL.shutdown()
+if ALTERNATING:
+    gate_probe.close()

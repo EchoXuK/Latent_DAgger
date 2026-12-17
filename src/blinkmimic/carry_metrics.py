@@ -41,14 +41,19 @@ class CarryStageStats:
         self.depth_swap[worlds, 0] += torch.where(valid, squared_error, 0.)
         self.depth_swap[worlds, 1] += valid.float()
 
-    def summary(self, worlds=slice(None)):
+    def summary(self, worlds=slice(None), *, clip_ids=None, steps=None):
         motion = self.motion
-        totals = self.totals[worlds].view(-1, len(motion.names), self.totals.shape[-1])
-        failed = self.failed[worlds].view(-1, len(motion.names))
-        body_return = totals[..., 0] / ((motion.clip_len - 1) * MAX_STEP_REWARD)
+        stages = motion.stages if clip_ids is None else [motion.stages[i] for i in clip_ids.tolist()]
+        clip_steps = motion.clip_len - 1 if clip_ids is None else motion.clip_len[clip_ids] - 1
+        if steps is not None:
+            clip_steps = clip_steps.clamp_max(steps)
+        clip_count = len(stages)
+        totals = self.totals[worlds].view(-1, clip_count, self.totals.shape[-1])
+        failed = self.failed[worlds].view(-1, clip_count)
+        body_return = totals[..., 0] / (clip_steps * MAX_STEP_REWARD)
         results = {}
         for stage in STAGES:
-            clips = [i for i, label in enumerate(motion.stages) if label == stage]
+            clips = [i for i, label in enumerate(stages) if label == stage]
             if not clips:
                 continue
             n_rollouts = failed.shape[0] * len(clips)
@@ -58,15 +63,15 @@ class CarryStageStats:
                 "success_rate": (n_rollouts - n_failed) / n_rollouts,
                 "body_norm_return": body_return[:, clips].mean().item(),
             }
-            steps, joint_error, *squared_errors = totals[:, clips, 1:].sum((0, 1)).tolist()
-            row["joint_rmse_rad"] = (joint_error / max(1, steps)) ** .5
+            observed_steps, joint_error, *squared_errors = totals[:, clips, 1:].sum((0, 1)).tolist()
+            row["joint_rmse_rad"] = (joint_error / max(1, observed_steps)) ** .5
             if self.depth_swap is not None:
-                swap = self.depth_swap[worlds].view(-1, len(motion.names), 2)
+                swap = self.depth_swap[worlds].view(-1, clip_count, 2)
                 error, count = swap[:, clips].sum((0, 1)).tolist()
                 row["depth_swap_samples"] = int(count)
                 row["depth_swap_action_rms"] = (error / count) ** .5 if count else None
             if stage in STAGES[:3]:
-                row["box_steps"] = int(steps)
-                row["box_rmse"] = {name: (error / steps) ** 0.5 for name, error in zip(self.errors, squared_errors)}
+                row["box_steps"] = int(observed_steps)
+                row["box_rmse"] = {name: (error / observed_steps) ** 0.5 for name, error in zip(self.errors, squared_errors)}
             results[stage] = row
         return results

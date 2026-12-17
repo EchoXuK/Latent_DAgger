@@ -18,7 +18,11 @@ from mjlab.scene import Scene, SceneCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
-from .box_carry import BOX_MASS, PARK_POSITION, mask_box_state, scene_entities
+from .box_carry import BOX_MASS, PARK_POSITION, STAGES, mask_box_state, scene_entities
+from .carry_reset import (
+    CarryResetNoise, apply_stage_reset_floor, clamp_stage_reset_probs, manipulation_bin_prior,
+    stage_floor_targets, student_stage_bounds,
+)
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
@@ -110,7 +114,8 @@ class TrackingSim:
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
-                 reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False):  # fmt: skip
+                 reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
+                 carry_reset: bool = False, compile_reset: bool = False, student_curriculum: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -147,6 +152,24 @@ class TrackingSim:
             self.sim.expand_model_fields(("geom_size", "geom_rbound", "geom_aabb", "body_inertia"))
             self.box_park = torch.tensor(PARK_POSITION, device=dev)
             self.table_park = torch.tensor((PARK_POSITION[0], PARK_POSITION[1], -5.0), device=dev)
+        self.carry_reset_noise = None
+        self.student_curriculum = False
+        self.base_stage_floor = None
+        self.student_stage_floor = None
+        self.student_stage_cap = None
+        self.student_bin_prior = None
+        self.stage_reset_floor = None
+        self.stage_reset_cap = None
+        self.bin_prior = None
+        if carry_reset and self.object_state and not eval_mode:
+            self.bin_stage = motion.clip_stage[motion.bin_clip]
+            self.stage_counts = torch.bincount(self.bin_stage, minlength=len(STAGES))
+            self.base_stage_floor = stage_floor_targets(self.stage_counts)
+            self.student_stage_floor, self.student_stage_cap = student_stage_bounds(self.stage_counts)
+            self.student_bin_prior = manipulation_bin_prior(motion)
+            self.set_student_curriculum(student_curriculum)
+            if self.reset_noise:
+                self.carry_reset_noise = CarryResetNoise(self.sim.mj_model, mdp.kin, compile_check=compile_reset)
 
         # ---- sensing (stateful signal chain only if the robot defines one) ----
         self.pipe = ObsPipeline(robot, mdp, self.layout, dev, PHYSICS_DT)
@@ -211,10 +234,10 @@ class TrackingSim:
             S += mask_box_state(self._free_body_state(self.box, ids), self.motion.scene(self.f[ids])[..., 0].bool())
         return S
 
-    def _reset_box(self, env_ids, frames):
+    def _reset_box(self, env_ids, frames, box_state):
         scene = self.motion.scene(frames)
         present = scene[:, :1].bool()
-        pos, rot, vel, omega = self.motion.box_state(frames)
+        pos, rot, vel, omega = box_state
         origin = self.scene.env_origins[env_ids]
         pos = torch.where(present, pos, self.box_park) + origin
         self.box.write_root_link_pose_to_sim(torch.cat((pos, mat_to_quat(rot)), -1), env_ids=env_ids)
@@ -233,7 +256,20 @@ class TrackingSim:
         self.sim.recompute_constants(RecomputeLevel.set_const_0)
 
     # ------------------------------------------------------------------ reset
-    def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def set_student_curriculum(self, enabled: bool):
+        self.student_curriculum = bool(enabled)
+        if self.base_stage_floor is None:
+            return
+        if self.student_curriculum:
+            self.stage_reset_floor = self.student_stage_floor
+            self.stage_reset_cap = self.student_stage_cap
+            self.bin_prior = self.student_bin_prior
+        else:
+            self.stage_reset_floor = self.base_stage_floor
+            self.stage_reset_cap = None
+            self.bin_prior = None
+
+    def reset_probabilities(self, gate: torch.Tensor | None = None) -> torch.Tensor:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
@@ -251,7 +287,19 @@ class TrackingSim:
             probs = (1 - self.focus_share_t) * probs + self.focus_share_t * self.focus_q
         elif self.focus_q is not None and self.focus_share > 0:
             probs = (1 - self.focus_share) * probs + self.focus_share * self.focus_q
-        bins = torch.multinomial(probs, n, replacement=True)
+        if self.bin_prior is not None:
+            weighted = probs * self.bin_prior
+            probs = weighted / weighted.sum().clamp_min(1e-12)
+        if self.stage_reset_cap is not None and self.stage_reset_floor is not None:
+            probs = clamp_stage_reset_probs(probs, self.bin_stage, self.stage_counts,
+                                            self.stage_reset_floor, self.stage_reset_cap)
+        elif self.stage_reset_floor is not None:
+            probs = apply_stage_reset_floor(probs, self.bin_stage, self.stage_counts, self.stage_reset_floor)
+        return probs
+
+    def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.motion
+        bins = torch.multinomial(self.reset_probabilities(gate), n, replacement=True)
         start = m.bin_start[bins]
         end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
@@ -267,7 +315,9 @@ class TrackingSim:
         else:
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
-        p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames)[:6])
+        ref = m.ref_state(frames)
+        p, R, v, w, q, qd = ref[:6]
+        box_state = ref[6:]
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
@@ -277,6 +327,13 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+        if self.carry_reset_noise is not None:
+            scene = m.scene(frames)
+            present = scene[:, :1].bool()
+            carry = self.carry_reset_noise(ref, scene)
+            p, R, v, w, q, qd = (torch.where(present.unsqueeze(-1) if x.ndim == 3 else present, x, no_box)
+                                  for x, no_box in zip(carry[:6], (p, R, v, w, q, qd)))
+            box_state = carry[6:]
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
@@ -288,7 +345,7 @@ class TrackingSim:
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
         if self.object_state:
-            self._reset_box(env_ids, frames)
+            self._reset_box(env_ids, frames, box_state)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
@@ -446,7 +503,7 @@ class TrackingSim:
             return out
         return self.step_tail(out)
 
-    def step_core(self, a: torch.Tensor) -> dict:
+    def step_core(self, a: torch.Tensor, *, score=None, force_truncate=None) -> dict:
         """The step up to the episode ends: no host synchronization (pushes aside), so it can be captured in a CUDA
         graph (train.py --collect_graph). The simulator wrapper rebinds f, ep_step and a_prev."""
         if self.pipe.stateful and self._obs is None:
@@ -470,10 +527,16 @@ class TrackingSim:
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
         S1 = self.state()
         f1 = f + 1
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
-        term = self.mdp.termination(S1, f1, terms=terms)
+        if score is None:
+            r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+            term = self.mdp.termination(S1, f1, terms=terms)
+        else:
+            r, term, terms = score(S1, f1, a, a_prev)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        if force_truncate is not None:
+            timeout = timeout | force_truncate
+            term = term & ~force_truncate
         done = term | timeout
         out = {
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
@@ -491,30 +554,34 @@ class TrackingSim:
         self.a_prev = a.clone()
         return out
 
-    def step_tail(self, out: dict, return_reset_ids: bool = False) -> dict:
+    def step_tail(self, out: dict, return_reset_ids: bool = False, curriculum_mask=None) -> dict:
         """Episode ends of a training step: bin statistics and resets of the ended episodes (host-side ids)."""
         done, term, f = out["done"], out["term"], out["f"]
         ids = done.nonzero(as_tuple=False).squeeze(-1)
         if return_reset_ids:
             out["reset_ids"] = ids
         if len(ids) > 0:
-            # bin return estimate; truncated episodes bootstrap with their mean reward
             T = self.ep_step[ids].float()
-            boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
-            G = self.ep_disc_ret[ids] + boot
-            b = self.start_bin[ids]
-            if self.bin_fix:
-                self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))
-            else:
-                self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
-            if self.fail_reset > 0:
-                # termination rate of the bin where each episode ended (decays toward 0 as bins are mastered)
-                fb = self.motion.frame_bin[f[ids].clamp(max=self.motion.num_frames - 1)]
-                self.bin_fail.mul_(0.999)  # bins no episode ends in any more fade out
+            curriculum_ids = ids if curriculum_mask is None else ids[curriculum_mask[ids]]
+            if len(curriculum_ids):
+                # Truncated episodes bootstrap with their mean reward.
+                t = T if curriculum_mask is None else self.ep_step[curriculum_ids].float()
+                ret = self.ep_ret[curriculum_ids]
+                failed = term[curriculum_ids]
+                boot = torch.where(failed, 0.0, (self.gamma**t) * (ret / t) / (1 - self.gamma))
+                G = self.ep_disc_ret[curriculum_ids] + boot
+                b = self.start_bin[curriculum_ids]
                 if self.bin_fix:
-                    self.bin_fail.copy_(_bin_ema(self.bin_fail, fb, term[ids].float(), 0.9))
+                    self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))
                 else:
-                    self.bin_fail.index_put_((fb,), 0.9 * self.bin_fail[fb] + 0.1 * term[ids].float())
+                    self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
+                if self.fail_reset > 0:
+                    fb = self.motion.frame_bin[f[curriculum_ids].clamp(max=self.motion.num_frames - 1)]
+                    self.bin_fail.mul_(0.999)
+                    if self.bin_fix:
+                        self.bin_fail.copy_(_bin_ema(self.bin_fail, fb, failed.float(), 0.9))
+                    else:
+                        self.bin_fail.index_put_((fb,), 0.9 * self.bin_fail[fb] + 0.1 * failed.float())
             out["ep_len"] = T
             out["ep_ret_norm"] = self.ep_ret[ids] / (T * self.mdp.step_reward_limit(f[ids]))
             self.reset(ids)

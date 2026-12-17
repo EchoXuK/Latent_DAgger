@@ -1,4 +1,67 @@
-# Latent_DAgger · BlinkMimic 搬箱实验
+# Latent_DAgger · G1 搬箱与全身控制
+
+## 12 月 16 日 · Model B 学生策略
+
+学生策略以 10 帧本体历史、深度图和 10 维指令为输入。默认评估第 **7,704** 轮的 EMA 权重，对应[原始全库评估](logs/model_b_alternating_10d_2h_s0_20261216_1352/eval_student_full.json)中 **965/1,036** 条物理完成（93.15%）和 **846/1,036** 条严格跟踪成功（81.66%）。这是对训练参考库的闭环仿真结果。不同 GPU 和重复运行的通过条数可能有差异。
+
+### 在新机器上运行
+
+使用 Linux x86_64、支持 CUDA 12.8 和 BF16 的 NVIDIA 环境，预装 Git、Git LFS 和 uv。新机器需要对仓库有读取权限。以下命令只下载本次学生和教师所需的 5 个 LFS 文件，合计约 772 MB。G1 资产与参考动作已由 Git 跟踪。
+
+```bash
+GIT_LFS_SKIP_SMUDGE=1 git clone git@github.com:EchoXuK/Latent_DAgger.git
+cd Latent_DAgger
+git lfs install --local
+run=logs/model_b_alternating_10d_2h_s0_20261216_1352
+git lfs pull --include="$run/*.pt,logs/direct_body_p2_2h_s0/last.pt"
+uv sync --locked --python 3.12
+bash scripts/model_b.sh verify
+CUDA_VISIBLE_DEVICES=0 bash scripts/model_b.sh smoke
+CUDA_VISIBLE_DEVICES=0 bash scripts/model_b.sh eval
+```
+
+- `verify` 在 CPU 上校验源码和权重的 SHA-256、动作清单、教师与学生参数，并让三份学生权重各执行一次前向推理。
+- `smoke` 使用学生分支运行前 8 步，用于检查 GPU 仿真、深度渲染和控制链路。首次运行需要编译 Warp 内核。
+- `eval` 从每条参考的起点进行全长评测。默认使用种子 0、一次重复、实时指令。结果写入 `results/model_b_7704_eval.json`。可以指定轮次和新的输出文件，例如 `bash scripts/model_b.sh eval 7276 results/recheck_7276.json`。
+- 仅评估单份学生权重时，可用 `git lfs pull --include="$run/ckpt_007704.pt"` 替换上面的下载命令，跳过需要全套文件的 `verify`。直接使用 `blinkmimic.evaluate` 时请传入 `--eval_branch student`，默认分支是教师。
+
+[依赖锁](uv.lock)以 Python 3.12、PyTorch 2.10.0+cu128、torchvision 0.25.0+cu128、mjlab 1.6.0、MuJoCo 和 mujoco-warp 3.11.0、warp-lang 1.14.0 为复现环境。训练与评测从仓库根目录执行，无需在旁边另建 mjlab 工程。开发机器的虚拟环境、SSH 密钥和代理配置不随项目分发。
+
+### 选用哪份权重
+
+| 权重 | 用途 | 选取依据 |
+| --- | --- | --- |
+| [ckpt_007704.pt](logs/model_b_alternating_10d_2h_s0_20261216_1352/ckpt_007704.pt) | 默认学生策略 | 与正式全库评估和 `last.pt` 的 EMA 一致 |
+| [ckpt_007276.pt](logs/model_b_alternating_10d_2h_s0_20261216_1352/ckpt_007276.pt) | 比较严格跟踪 | 已重复测量的候选中，门控评测的严格通过均值最高，两次为 841 和 836 条 |
+| [ckpt_005202.pt](logs/model_b_alternating_10d_2h_s0_20261216_1352/ckpt_005202.pt) | 比较物理完成 | 所测门控记录中单次物理完成最多，975 条，仅测一次 |
+| [last.pt](logs/model_b_alternating_10d_2h_s0_20261216_1352/last.pt) | 续训 | 第 7,704 轮，保留在线策略、EMA、教师、世界模型、优化器和交替控制状态 |
+| [P2 教师](logs/direct_body_p2_2h_s0/last.pt) | 重新蒸馏 | 第 11,861 轮，来自本次实际使用的教师运行 |
+
+[跨轮次门控记录](logs/model_b_alternating_10d_2h_s0_20261216_1352/student_trend/checkpoint_results.csv)使用分批仿真。A、B 表示同一种子下的两次运行。正式评估使用 `blinkmimic.evaluate`，两套数据分开比较。历史扫描中其余轮次仅保留评测结果。审计里的同步反馈实验沿用原权重，未启用在默认评估中。
+
+### 重新训练与续训
+
+下面两个命令按需要任选其一。目标日志目录必须尚未创建。原始实验使用 4,096 个并行环境，种子为 0，训练上限 12,000 轮，两小时到时停在第 7,704 轮。不同设备的两小时预算可能对应不同轮数。
+
+```bash
+# 从归档的 P2 教师开始训练 Model B，限时两小时
+CUDA_VISIBLE_DEVICES=0 bash scripts/model_b.sh train logs/new_model_b
+# 从 Model B 的 last.pt 继续至原定 12,000 轮，沿用学习率进度
+CUDA_VISIBLE_DEVICES=0 bash scripts/model_b.sh resume logs/resume_model_b
+```
+
+续训时检查点已累计约两小时，脚本移除了原来的两小时截止条件。仿真和采样会重新初始化，不保证逐步重现同一批轨迹。原始二进制检查点内的教师路径是训练机元数据。评估和续训读取内嵌参数，重新蒸馏使用仓库内的相对路径。[训练参数](logs/model_b_alternating_10d_2h_s0_20261216_1352/args.json)与文本日志中的本机路径已做相对化处理，二进制权重保持原样。
+
+发布时修复了 [train.sh](scripts/train.sh) 读取续训指令维数时的 Python 引号错误。训练和评估算法保持原样。[训练启动时的脚本](logs/model_b_alternating_10d_2h_s0_20261216_1352/train.sh.original)与[原始哈希清单](logs/model_b_alternating_10d_2h_s0_20261216_1352/start.original.sha256)可用于核对这处修复。下方校验表针对发布版本。
+
+### 数据、日志和复核材料
+
+- [动作清单](box_carry_three_stage_v2/augmented/manifest.csv)包含 351,958 帧，50 Hz。抬箱 156 条、持箱移动 501 条、放箱 343 条、行走 30 条、起身 6 条。[G1 仿真资产](data/g1_carry/)
+- [训练源码清单](logs/model_b_alternating_10d_2h_s0_20261216_1352/start.sha256) · [权重校验表](logs/model_b_alternating_10d_2h_s0_20261216_1352/SHA256SUMS) · [训练曲线数据](logs/model_b_alternating_10d_2h_s0_20261216_1352/train_log.csv) · [阶段切换记录](logs/model_b_alternating_10d_2h_s0_20261216_1352/alternating_gate.jsonl) · [交替控制指标](logs/model_b_alternating_10d_2h_s0_20261216_1352/alternating_metrics.csv) · [训练输出](logs/model_b_alternating_10d_2h_s0_20261216_1352/stdout.log)
+- [学生跟踪审计](docs/model_b_audit/README.md) · [复现实验与统计](docs/model_b_audit/METHODS.md) · [逐条结果](docs/model_b_audit/clips.csv) · [原始测量](docs/model_b_audit/measurements.zip)
+- 下方保留早期 Model A 的实验记录。若需对应的原版代码，可分别检出 `88ff302`（12 月 9 日）或 `7de0d29`（12 月 7 日）。
+
+---
 
 ## 12 月 9 日 · 本体直连 A
 
@@ -57,7 +120,7 @@ run=logs/box_carry_tri_expanded_reencoded_s0_2h
 
 ## 运行
 
-在 Linux / NVIDIA CUDA 环境中从仓库根目录运行。训练服务器使用 Python 3.12、PyTorch 2.10.0+cu128、MuJoCo 与 MuJoCo Warp 3.11.0、Warp 1.14.0。项目原有的 `uv.lock` 固定了另一组 Torch 和 Warp 版本，复现实验可使用本次记录的依赖。[实验依赖](logs/box_carry_tri_expanded_reencoded_s0_2h/requirements-runtime.txt)
+在 Linux / NVIDIA CUDA 环境中从仓库根目录运行。训练服务器使用 Python 3.12、PyTorch 2.10.0+cu128、MuJoCo 与 MuJoCo Warp 3.11.0、Warp 1.14.0。若使用历史提交，可按下列命令安装当时记录的依赖。[实验依赖](logs/box_carry_tri_expanded_reencoded_s0_2h/requirements-runtime.txt)
 
 ```bash
 run=logs/box_carry_tri_expanded_reencoded_s0_2h

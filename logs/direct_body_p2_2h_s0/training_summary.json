@@ -1,0 +1,10 @@
+{
+  "iteration": 11861,
+  "sim_steps": 121716736,
+  "wall_time": 7200.3793296813965,
+  "nonfinite": 0,
+  "ema_updates": 11661,
+  "finite_logged_losses": true,
+  "time_budget_reached": true,
+  "eprobe_sweeps": 44
+}

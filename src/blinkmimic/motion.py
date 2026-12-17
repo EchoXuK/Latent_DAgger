@@ -97,19 +97,57 @@ class MotionLib:
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
         return MotionLib(files, kin, device, robot.load_motion)
 
-    def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
-        """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
-        q-quantile of that foot's height in the clip) + margin, and horizontal speed below vmax. A fixed 4.5 cm
-        threshold misses most stance frames of clips whose retargeted feet sit ~1 cm higher (LAFAN1 subject1:
-        floor ~4.5 cm against ~3.5 cm for the others)."""
+    def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float | None = None, q: float = 0.05,
+                        *, calibrated: bool = False, local_floor_clips: tuple[int, ...] = (),
+                        run_clips: tuple[int, ...] = (), sole_spheres: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+        """Compute reference contacts and, for calibrated clips, the offsets used by foot tracking."""
+        if calibrated and run_clips and sole_spheres is None:
+            raise ValueError("Running contact calibration requires the sole collision spheres")
         z, vh = self.body_p[:, feet, 2], self.body_v[:, feet, :2].norm(dim=-1)
-        floor = torch.zeros_like(z)
+        vmax = (0.85 if calibrated else 0.5) if vmax is None else vmax
+        contact = torch.empty_like(z, dtype=torch.bool)
+        self.ref_foot_offset = torch.zeros_like(z) if calibrated else None
+        nominal = 0.035
+        window = torch.arange(-15, 16, device=z.device) if local_floor_clips else None
         start = 0
-        for n in self.clip_len.tolist():
+        for clip, n in enumerate(self.clip_len.tolist()):
             end = start + n
-            floor[start:end] = z[start:end].quantile(q, dim=0)
+            height = z[start:end]
+            floor = height.quantile(q, dim=0)
+            slow = vh[start:end] < vmax
+            if calibrated:
+                clip_floor = floor.amin()
+                offset = clip_floor - clip_floor.clamp(0.028, 0.042)
+                if clip in local_floor_clips:
+                    # A shared, local reference floor removes height drift during walking without tilting the feet.
+                    lower = (height - offset).amin(-1)
+                    rows = (torch.arange(n, device=z.device)[:, None] + window).clamp(0, n - 1)
+                    offset = offset + (lower[rows].quantile(.20, dim=-1) - nominal).clamp_min(0.)[:, None]
+                self.ref_foot_offset[start:end] = offset
+                low = (height - offset) < nominal + margin
+                if clip in run_clips:
+                    # Use the lowest collider's contact point when the stance foot rolls.
+                    center, radius = sole_spheres
+                    rotation = self.body_R[start:end, feet]
+                    sphere = mv3(rotation.unsqueeze(-3), center)
+                    gap, lowest = (height.unsqueeze(-1) + sphere[..., 2] - radius).min(-1)
+                    point = sphere.gather(-2, lowest[..., None, None].expand(*lowest.shape, 1, 3)).squeeze(-2)
+                    point[..., 2] -= radius.expand_as(sphere[..., 2]).gather(-1, lowest.unsqueeze(-1)).squeeze(-1)
+                    velocity = self.body_v[start:end, feet] + torch.cross(self.body_w[start:end, feet], point, dim=-1)
+                    low = gap - offset < .02
+                    slow = velocity[..., :2].norm(dim=-1) < 1.15
+                raw = low & slow
+                # Fill only short speed-induced gaps between two stance frames of this foot.
+                filled = raw.clone()
+                filled[1:-1] |= raw[:-2] & low[1:-1] & raw[2:]
+                pair = (raw[:-3] & ~raw[1:-2] & ~raw[2:-1] & low[1:-2] & low[2:-1] & raw[3:])
+                filled[1:-2] |= pair
+                filled[2:-1] |= pair
+                contact[start:end] = filled
+            else:
+                contact[start:end] = (height < floor + margin) & slow
             start = end
-        self.ref_contact = ((z < floor + margin) & (vh < vmax)).float()
+        self.ref_contact = contact.float()
 
     def goal_dim(self, K: int) -> int:
         return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1])

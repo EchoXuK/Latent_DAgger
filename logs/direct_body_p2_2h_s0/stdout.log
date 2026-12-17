@@ -1,0 +1,255 @@
+Training schedule: iterations=16000, lr_decay_iters=12420, wm_only_iters=200, pi_lr_mult=2.0, pi_ema=0.995
+box_carry: 1036 clips, 351958 frames at 50 Hz
+Parameters {'policy': 10004109, 'world': 3169548, 'decoders': 1691348, 'critic': 312321, 'failure': 312321}
+Warp 1.14.0 initialized:
+   CUDA Toolkit 12.9, Driver 13.0
+   Devices:
+     "cpu"      : "x86_64"
+     "cuda:0"   : "NVIDIA GeForce RTX 4090" (47 GiB, sm_89, mempool enabled)
+   Kernel cache:
+     ~/.cache/warp/1.14.0
+.venv/lib/python3.12/site-packages/mujoco_warp/_src/io.py:713: UserWarning: MULTICCD is enabled, but the scene contains CCD pairs without multicontact support: [('CYLINDER', 'BOX')]. At most 1 contact will be generated for these pairs.
+  warnings.warn(
+Module mujoco_warp._src.smooth e597d07 load on device 'cuda:0' took 4.09 ms  (cached)
+Module _nxn_broadphase__locals__kernel_df6640ed df6640e load on device 'cuda:0' took 0.62 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_2d2e9d53 2d2e9d5 load on device 'cuda:0' took 1.76 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_2d2e9d53 26a1903 load on device 'cuda:0' took 1.74 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_a884642c a884642 load on device 'cuda:0' took 2.53 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_a884642c 999fb13 load on device 'cuda:0' took 2.51 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_d5f1b7b6 d5f1b7b load on device 'cuda:0' took 2.73 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_d5f1b7b6 b68c516 load on device 'cuda:0' took 2.68 ms  (cached)
+Module _primitive_narrowphase__locals__primitive_narrowphase_78dac1e7 78dac1e load on device 'cuda:0' took 1.36 ms  (cached)
+Module mujoco_warp._src.constraint 880bd7f load on device 'cuda:0' took 0.46 ms  (cached)
+Module _friction_dof__locals__kernel_196c77d2 196c77d load on device 'cuda:0' took 0.66 ms  (cached)
+Module _limit_slide_hinge__locals__kernel_6e38514e 6e38514 load on device 'cuda:0' took 0.66 ms  (cached)
+Module _efc_contact_init__locals__kernel_6eab31b8 6eab31b load on device 'cuda:0' took 0.59 ms  (cached)
+Module _efc_contact_jac_sparse__locals__kernel_f9099d1d f9099d1 load on device 'cuda:0' took 0.53 ms  (cached)
+Module _efc_contact_update__locals__kernel_8aad7bfd 8aad7bf load on device 'cuda:0' took 0.55 ms  (cached)
+Module mujoco_warp._src.sensor 42e0a24 load on device 'cuda:0' took 2.97 ms  (cached)
+Module mujoco_warp._src.forward 687ddb7 load on device 'cuda:0' took 1.44 ms  (cached)
+Module mujoco_warp._src.passive 8ff6993 load on device 'cuda:0' took 1.79 ms  (cached)
+Module mujoco_warp._src.forward 2190340 load on device 'cuda:0' took 1.41 ms  (cached)
+Module _qfrc_smooth__locals__kernel_6eb3d958 6eb3d95 load on device 'cuda:0' took 0.47 ms  (cached)
+Module mujoco_warp._src.support d1e71d9 load on device 'cuda:0' took 0.50 ms  (cached)
+Module _small_cholesky_factorize_solve_block__locals__kernel_7d0ac3f1 38fc26c load on device 'cuda:0' took 0.54 ms  (cached)
+Module _tile_cholesky_factorize_solve_block__locals__kernel_beb64870 837cd89 load on device 'cuda:0' took 35.79 ms  (cached)
+Module _solve_init_dof__locals__kernel_c6f567bf c6f567b load on device 'cuda:0' took 0.50 ms  (cached)
+Module mujoco_warp._src.solver 245b5b3 load on device 'cuda:0' took 2.18 ms  (cached)
+Module _solve_init_jaref_kernel__locals__kernel_53ac0aab 53ac0aa load on device 'cuda:0' took 0.49 ms  (cached)
+Module mul_m_kernel__locals___mul_m_fd2186c4 fd2186c load on device 'cuda:0' took 0.47 ms  (cached)
+Module _update_constraint_efc__locals__kernel_4af8f110 4af8f11 load on device 'cuda:0' took 0.47 ms  (cached)
+Module _update_constraint_init_qfrc_constraint_sparse__locals__kernel_16efb537 16efb53 load on device 'cuda:0' took 0.43 ms  (cached)
+Module _update_gradient_zero_grad_dot__locals__kernel_cb780630 cb78063 load on device 'cuda:0' took 0.40 ms  (cached)
+Module _update_gradient_grad__locals__kernel_0cbf4927 0cbf492 load on device 'cuda:0' took 0.42 ms  (cached)
+Module _update_gradient_init_h_sparse__locals__kernel_8d599502 8d59950 load on device 'cuda:0' took 0.43 ms  (cached)
+Module _JTDAJ_sparse__locals__kernel_6fe61e97 6fe61e9 load on device 'cuda:0' took 0.47 ms  (cached)
+Module _JTDAJ_sparse__locals__kernel_6fe61e97 4406f08 load on device 'cuda:0' took 0.47 ms  (cached)
+Module _update_gradient_cholesky_blocked__locals__kernel_e534c0de d75ad0a load on device 'cuda:0' took 78.26 ms  (cached)
+Module _linesearch_jv_fused_kernel__locals__kernel_058f017e 058f017 load on device 'cuda:0' took 0.62 ms  (cached)
+Module _linesearch_iterative_kernel__locals__kernel_ed37dd76 64d7317 load on device 'cuda:0' took 0.91 ms  (cached)
+Module _update_constraint_efc__locals__kernel_e30beb1f e30beb1 load on device 'cuda:0' took 0.60 ms  (cached)
+Module _update_gradient_zero_grad_dot__locals__kernel_f708ee5f f708ee5 load on device 'cuda:0' took 0.47 ms  (cached)
+Module _update_gradient_grad__locals__kernel_cb93df65 cb93df6 load on device 'cuda:0' took 0.44 ms  (cached)
+Module _update_gradient_h_incremental_sparse__locals__kernel_abf1f59a abf1f59 load on device 'cuda:0' took 0.46 ms  (cached)
+Module _update_gradient_cholesky_blocked_skip_unchanged__locals__kernel_8ca425db 620e65c load on device 'cuda:0' took 96.86 ms  (cached)
+Module mujoco_warp._src.derivative e770e28 load on device 'cuda:0' took 1.29 ms  (cached)
+Module _next_time_builder__locals___next_time_95ad6d7a 95ad6d7 load on device 'cuda:0' took 0.58 ms  (cached)
+Module reset_data__locals__reset_xfrc_applied_03030511 0303051 load on device 'cuda:0' took 0.56 ms  (cached)
+Module reset_data__locals__reset_M_631075dd 631075d load on device 'cuda:0' took 0.42 ms  (cached)
+Module reset_data__locals__reset_mocap_6513201c 6513201 load on device 'cuda:0' took 0.41 ms  (cached)
+Module reset_data__locals__reset_contact_5c08f689 5c08f68 load on device 'cuda:0' took 0.68 ms  (cached)
+Module reset_data__locals__reset_sleep_50b990da 50b990d load on device 'cuda:0' took 0.44 ms  (cached)
+Module reset_data__locals__reset_nworld_69a10925 69a1092 load on device 'cuda:0' took 0.51 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 711f54c load on device 'cuda:0' took 0.53 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 7224d07 load on device 'cuda:0' took 0.53 ms  (cached)
+Module _nxn_broadphase__locals__kernel_1804b74c 1804b74 load on device 'cuda:0' took 0.62 ms  (cached)
+Module mujoco_warp._src.io 19274fb load on device 'cuda:0' took 2.04 ms  (cached)
+Module _small_cholesky_factorize_block__locals__kernel_0e62bbce c05d137 load on device 'cuda:0' took 0.56 ms  (cached)
+Module _tile_cholesky_factorize_block__locals__kernel_1a8ac315 67a96c9 load on device 'cuda:0' took 31.51 ms  (cached)
+Module _small_cholesky_solve_block__locals__kernel_e9f8217b d60be33 load on device 'cuda:0' took 0.58 ms  (cached)
+Module _tile_cholesky_solve_block__locals__kernel_be7133b6 6b45561 load on device 'cuda:0' took 30.21 ms  (cached)
+Module mujoco_warp._src.render_util ff4fe80 load on device 'cuda:0' took 0.69 ms  (cached)
+Module mujoco_warp._src.bvh d9cfd91 load on device 'cuda:0' took 1.10 ms  (cached)
+.venv/lib/python3.12/site-packages/mujoco_warp/_src/io.py:713: UserWarning: MULTICCD is enabled, but the scene contains CCD pairs without multicontact support: [('CYLINDER', 'BOX')]. At most 1 contact will be generated for these pairs.
+  warnings.warn(
+Module _nxn_broadphase__locals__kernel_1fb6da64 1fb6da6 load on device 'cuda:0' took 0.63 ms  (cached)
+--eprobe: 128 probe worlds (tiles of 150 frames)
+Module blinkmimic.carry_camera 26fc6f1 load on device 'cuda:0' took 0.84 ms  (cached)
+W1211 11:17:28.727000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [4/8] torch._dynamo hit config.recompile_limit (8)
+W1211 11:17:28.727000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [4/8]    function: 'mm3' (src/blinkmimic/rotations.py:14)
+W1211 11:17:28.727000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [4/8]    last reason: 4/7: tensor 'B' rank mismatch. expected 3, actual 2
+W1211 11:17:28.727000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [4/8] To log all recompilation reasons, use TORCH_LOGS="recompiles".
+W1211 11:17:28.727000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [4/8] To diagnose recompilation issues, see https://pytorch.org/docs/main/compile/programming_model.recompilation.html
+cuda_graph: captured wm_update in 0.2 s, 10.8 GB reserved
+it 100 | 0.018 h | wm 2.2887 e8 4.3255 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.512 ep_len 12.4 ep_ret -0.234 term 0.67 | 1.56 it/s
+policy updates start at iteration 200
+it 200 | 0.031 h | wm 1.2171 e8 1.9028 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.508 ep_len 13.3 ep_ret -0.284 term 0.66 | 2.04 it/s
+cuda_graph: captured actor_update in 0.4 s, 15.1 GB reserved
+cuda_graph: captured critic_update in 0.1 s, 15.8 GB reserved
+it 300 | 0.052 h | wm 1.5593 e8 2.6195 | pi -1.428 v 0.0599 imag_r 0.229 surv 0.126 | sim_r 0.496 ep_len 15.0 ep_ret -0.181 term 0.65 | 1.35 it/s
+it 400 | 0.068 h | wm 2.7536 e8 4.6069 | pi -1.900 v 0.0728 imag_r 0.298 surv 0.230 | sim_r 0.518 ep_len 20.7 ep_ret 0.165 term 0.63 | 1.72 it/s
+it 500 | 0.084 h | wm 2.8611 e8 4.4353 | pi -3.037 v 0.1914 imag_r 0.384 surv 0.430 | sim_r 0.546 ep_len 44.1 ep_ret 0.479 term 0.78 | 1.70 it/s
+it 600 | 0.100 h | wm 2.2362 e8 3.1577 | pi -4.616 v 0.3335 imag_r 0.456 surv 0.558 | sim_r 0.601 ep_len 62.1 ep_ret 0.418 term 0.62 | 1.72 it/s
+it 700 | 0.117 h | wm 1.4202 e8 1.8500 | pi -6.583 v 0.4065 imag_r 0.554 surv 0.649 | sim_r 0.684 ep_len 113.1 ep_ret 0.527 term 0.54 | 1.70 it/s
+it 800 | 0.133 h | wm 0.9695 e8 1.1875 | pi -8.092 v 0.3437 imag_r 0.635 surv 0.711 | sim_r 0.729 ep_len 155.6 ep_ret 0.535 term 0.39 | 1.72 it/s
+it 900 | 0.149 h | wm 0.8389 e8 1.0360 | pi -9.128 v 0.2828 imag_r 0.683 surv 0.753 | sim_r 0.748 ep_len 151.3 ep_ret 0.560 term 0.41 | 1.71 it/s
+it 1000 | 0.165 h | wm 0.7738 e8 0.9604 | pi -9.446 v 0.2350 imag_r 0.708 surv 0.771 | sim_r 0.762 ep_len 156.9 ep_ret 0.577 term 0.36 | 1.71 it/s
+--eprobe it 1000: lead 32 | 25/128 failures [('01_approach_lift/carry_box_20-20-30_292_5811381_000_01_000', 222), ('01_approach_lift/carry_box_20-30-29_296_5812428_000_01_000', 328), ('01_approach_lift/carry_box_20-35-30_304_5812906_000_01_000', 152), ('02_carry_move/carry_box_20-20-30_340_5817461_000_02_000', 89), ('02_carry_move/carry_box_25-17-15_198_5791566_001_02_000', 54), ('03_lower_place/carry_box_20-20-20_397_5870162_001_03_000', 190), ('03_lower_place/carry_box_20-20-20_398_5870245_001_03_000', 187), ('04_locomotion/B15_-__Walk_turn_around_stageii', 250)] | 9.2 s
+it 1100 | 0.188 h | wm 0.7632 e8 0.9699 | pi -9.386 v 0.2084 imag_r 0.709 surv 0.770 | sim_r 0.751 ep_len 145.0 ep_ret 0.554 term 0.40 | 1.21 it/s
+it 1200 | 0.205 h | wm 0.8308 e8 1.0632 | pi -9.021 v 0.1874 imag_r 0.702 surv 0.769 | sim_r 0.741 ep_len 155.2 ep_ret 0.607 term 0.44 | 1.70 it/s
+--eprobe it 1250: lead 34 | 16/128 failures [('01_approach_lift/carry_box_18-30-30_405_5870987_002_01_000', 243), ('01_approach_lift/carry_box_20-20-20_277_5808363_000_01_000', 116), ('03_lower_place/carry_box_22-28-30_226_5797342_000_03_000', 83), ('04_locomotion/C11_-_run_turn_left_90_stageii', 3), ('04_locomotion/C12_-_run_turn_left_45_stageii', 79), ('04_locomotion/C1_-_stand_to_run_stageii', 173), ('04_locomotion/C6_-_stand_to_run_backwards_stageii', 198), ('05_stand_up/fallAndGetUp1_s1', 1377)] | 2.8 s
+it 1300 | 0.222 h | wm 0.8472 e8 1.0751 | pi -8.881 v 0.1737 imag_r 0.695 surv 0.769 | sim_r 0.731 ep_len 154.3 ep_ret 0.611 term 0.46 | 1.63 it/s
+--lr_decay_ret: deadline --lr_decay_by 1400 at it 1400: policy LR x2.0 -> x1 over 300 its
+it 1400 | 0.238 h | wm 0.8513 e8 1.0744 | pi -8.615 v 0.1734 imag_r 0.687 surv 0.776 | sim_r 0.720 ep_len 159.3 ep_ret 0.581 term 0.39 | 1.70 it/s
+it 1500 | 0.258 h | wm 0.9007 e8 1.1468 | pi -8.415 v 0.1725 imag_r 0.675 surv 0.784 | sim_r 0.691 ep_len 169.0 ep_ret 0.605 term 0.45 | 1.42 it/s
+--eprobe it 1500: lead 61 | 6/128 failures [('04_locomotion/C14_-_run_turn_right_90_stageii', 94), ('04_locomotion/C16_-_run_turn_right_135_stageii', 106), ('04_locomotion/C16_-_run_turn_right_135_stageii', 140), ('05_stand_up/fallAndGetUp1_s5', 444), ('05_stand_up/fallAndGetUp1_s5', 677), ('05_stand_up/fallAndGetUp1_s5', 2559)] | 3.0 s
+it 1600 | 0.275 h | wm 0.9145 e8 1.1523 | pi -8.236 v 0.1761 imag_r 0.657 surv 0.801 | sim_r 0.671 ep_len 181.7 ep_ret 0.601 term 0.43 | 1.61 it/s
+it 1700 | 0.291 h | wm 0.9059 e8 1.1039 | pi -8.046 v 0.1733 imag_r 0.639 surv 0.816 | sim_r 0.647 ep_len 198.4 ep_ret 0.616 term 0.40 | 1.70 it/s
+--eprobe it 1750: lead 65 | 5/128 failures [('01_approach_lift/carry_box_20-20-20_399_5870393_001_01_000', 195), ('01_approach_lift/carry_box_20-25-30_404_5870903_000_01_000', 249), ('04_locomotion/C17_-_run_change_direction_stageii', 75), ('05_stand_up/fallAndGetUp1_s4', 5692), ('05_stand_up/fallAndGetUp2_s3', 2010)] | 3.3 s
+it 1800 | 0.308 h | wm 0.8777 e8 1.0212 | pi -7.821 v 0.1593 imag_r 0.627 surv 0.834 | sim_r 0.638 ep_len 219.6 ep_ret 0.613 term 0.36 | 1.62 it/s
+it 1900 | 0.325 h | wm 0.8412 e8 0.9463 | pi -7.925 v 0.1581 imag_r 0.622 surv 0.846 | sim_r 0.635 ep_len 227.0 ep_ret 0.613 term 0.34 | 1.71 it/s
+it 2000 | 0.342 h | wm 0.8247 e8 0.8945 | pi -7.866 v 0.1345 imag_r 0.624 surv 0.851 | sim_r 0.640 ep_len 235.2 ep_ret 0.625 term 0.30 | 1.58 it/s
+--eprobe it 2000: lead 45 | 2/128 failures [('01_approach_lift/carry_box_18-35-22_244_5803492_000_01_000', 240), ('04_locomotion/C9_-_run_backwards_turn_run_forward_stageii', 40)] | 2.9 s
+it 2100 | 0.359 h | wm 0.7929 e8 0.8353 | pi -7.845 v 0.1315 imag_r 0.626 surv 0.858 | sim_r 0.641 ep_len 238.9 ep_ret 0.616 term 0.30 | 1.63 it/s
+it 2200 | 0.376 h | wm 0.8056 e8 0.8447 | pi -7.913 v 0.1193 imag_r 0.629 surv 0.866 | sim_r 0.641 ep_len 260.9 ep_ret 0.631 term 0.27 | 1.71 it/s
+--eprobe it 2250: lead 58 | 3/128 failures [('03_lower_place/carry_box_20-30-29_400_5870534_003_03_000', 157), ('04_locomotion/C11_-_run_turn_left_90_stageii', 3), ('04_locomotion/C3_-_run_stageii', 125)] | 3.1 s
+it 2300 | 0.393 h | wm 0.7933 e8 0.8149 | pi -7.953 v 0.1210 imag_r 0.632 surv 0.875 | sim_r 0.643 ep_len 264.1 ep_ret 0.639 term 0.24 | 1.63 it/s
+it 2400 | 0.409 h | wm 0.7650 e8 0.7619 | pi -8.059 v 0.1209 imag_r 0.638 surv 0.875 | sim_r 0.651 ep_len 243.5 ep_ret 0.606 term 0.22 | 1.72 it/s
+it 2500 | 0.427 h | wm 0.7787 e8 0.7617 | pi -8.142 v 0.1179 imag_r 0.639 surv 0.877 | sim_r 0.649 ep_len 253.6 ep_ret 0.622 term 0.23 | 1.48 it/s
+--eprobe it 2500: lead 44 | 1/128 failures [('01_approach_lift/carry_box_24-25-30_227_5797485_004_01_000', 9)] | 2.8 s
+it 2600 | 0.444 h | wm 0.7672 e8 0.7278 | pi -8.119 v 0.1084 imag_r 0.643 surv 0.878 | sim_r 0.652 ep_len 259.0 ep_ret 0.627 term 0.23 | 1.63 it/s
+it 2700 | 0.461 h | wm 0.7075 e8 0.6664 | pi -8.324 v 0.0962 imag_r 0.650 surv 0.889 | sim_r 0.671 ep_len 251.1 ep_ret 0.609 term 0.18 | 1.70 it/s
+--eprobe it 2750: lead 62 | 1/128 failures [('03_lower_place/carry_box_20-20-20_319_5813788_003_03_000', 205)] | 3.3 s
+it 2800 | 0.478 h | wm 0.6977 e8 0.6521 | pi -8.559 v 0.0927 imag_r 0.667 surv 0.891 | sim_r 0.692 ep_len 242.9 ep_ret 0.622 term 0.14 | 1.63 it/s
+it 2900 | 0.494 h | wm 0.6806 e8 0.6321 | pi -8.748 v 0.0848 imag_r 0.682 surv 0.891 | sim_r 0.699 ep_len 234.5 ep_ret 0.619 term 0.13 | 1.72 it/s
+it 3000 | 0.511 h | wm 0.7070 e8 0.6681 | pi -8.751 v 0.0876 imag_r 0.680 surv 0.887 | sim_r 0.690 ep_len 261.7 ep_ret 0.673 term 0.16 | 1.67 it/s
+--eprobe it 3000: lead 31 | 2/128 failures [('01_approach_lift/carry_box_20-25-30_268_5807362_000_01_000', 248), ('02_carry_move/carry_box_22-15-30_311_5813312_000_02_000', 603)] | 2.6 s
+it 3100 | 0.528 h | wm 0.7139 e8 0.6519 | pi -8.782 v 0.0874 imag_r 0.681 surv 0.892 | sim_r 0.706 ep_len 274.7 ep_ret 0.694 term 0.15 | 1.64 it/s
+it 3200 | 0.544 h | wm 0.7544 e8 0.6641 | pi -8.866 v 0.0839 imag_r 0.690 surv 0.892 | sim_r 0.710 ep_len 279.8 ep_ret 0.696 term 0.15 | 1.70 it/s
+--eprobe it 3250: lead 51 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 22)] | 3.1 s
+it 3300 | 0.561 h | wm 0.7581 e8 0.6762 | pi -9.069 v 0.0775 imag_r 0.699 surv 0.891 | sim_r 0.725 ep_len 240.3 ep_ret 0.658 term 0.13 | 1.63 it/s
+it 3400 | 0.577 h | wm 0.7038 e8 0.6487 | pi -9.135 v 0.0785 imag_r 0.708 surv 0.883 | sim_r 0.736 ep_len 253.1 ep_ret 0.682 term 0.12 | 1.71 it/s
+it 3500 | 0.594 h | wm 0.7133 e8 0.6834 | pi -9.493 v 0.0769 imag_r 0.720 surv 0.877 | sim_r 0.753 ep_len 263.7 ep_ret 0.729 term 0.13 | 1.62 it/s
+--eprobe it 3500: lead 61 | 1/128 failures [('01_approach_lift/carry_box_20-30-35_319_5813788_002_01_000', 6)] | 3.1 s
+it 3600 | 0.611 h | wm 0.7114 e8 0.7086 | pi -9.812 v 0.0759 imag_r 0.724 surv 0.885 | sim_r 0.747 ep_len 254.5 ep_ret 0.684 term 0.14 | 1.63 it/s
+it 3700 | 0.628 h | wm 0.7761 e8 0.7801 | pi -9.479 v 0.0794 imag_r 0.719 surv 0.877 | sim_r 0.738 ep_len 238.3 ep_ret 0.684 term 0.14 | 1.71 it/s
+--eprobe it 3750: lead 38 | 1/128 failures [('03_lower_place/carry_box_25-30-18_168_5007262_004_03_000', 79)] | 2.9 s
+it 3800 | 0.645 h | wm 0.7439 e8 0.7352 | pi -9.360 v 0.0765 imag_r 0.718 surv 0.875 | sim_r 0.742 ep_len 260.4 ep_ret 0.729 term 0.14 | 1.64 it/s
+it 3900 | 0.661 h | wm 0.7165 e8 0.6606 | pi -9.491 v 0.0691 imag_r 0.728 surv 0.891 | sim_r 0.749 ep_len 269.8 ep_ret 0.708 term 0.10 | 1.71 it/s
+it 4000 | 0.677 h | wm 0.7467 e8 0.6633 | pi -9.371 v 0.0642 imag_r 0.729 surv 0.892 | sim_r 0.747 ep_len 231.4 ep_ret 0.686 term 0.12 | 1.66 it/s
+--eprobe it 4000: lead 69 | 0/128 failures [] | 3.2 s
+it 4100 | 0.695 h | wm 0.7204 e8 0.6745 | pi -9.322 v 0.0723 imag_r 0.730 surv 0.875 | sim_r 0.747 ep_len 235.7 ep_ret 0.716 term 0.17 | 1.62 it/s
+it 4200 | 0.711 h | wm 0.6857 e8 0.6208 | pi -9.383 v 0.0671 imag_r 0.727 surv 0.883 | sim_r 0.747 ep_len 253.6 ep_ret 0.724 term 0.14 | 1.70 it/s
+--eprobe it 4250: lead 73 | 3/128 failures [('01_approach_lift/carry_box_20-20-20_231_5797858_004_01_000', 103), ('02_carry_move/carry_box_20-20-20_170_5733821_003_02_000', 22), ('04_locomotion/C11_-_run_turn_left_90_stageii', 3)] | 3.4 s
+it 4300 | 0.728 h | wm 0.6506 e8 0.5532 | pi -9.489 v 0.0620 imag_r 0.737 surv 0.894 | sim_r 0.765 ep_len 248.0 ep_ret 0.690 term 0.09 | 1.62 it/s
+it 4400 | 0.744 h | wm 0.7143 e8 0.6188 | pi -9.414 v 0.0608 imag_r 0.738 surv 0.888 | sim_r 0.749 ep_len 237.4 ep_ret 0.729 term 0.11 | 1.71 it/s
+it 4500 | 0.761 h | wm 0.7429 e8 0.6564 | pi -9.208 v 0.0646 imag_r 0.723 surv 0.884 | sim_r 0.736 ep_len 222.1 ep_ret 0.694 term 0.10 | 1.64 it/s
+--eprobe it 4500: lead 66 | 3/128 failures [('01_approach_lift/carry_box_20-20-20_323_5814142_000_01_000', 333), ('01_approach_lift/carry_box_22-32-29_226_5797342_002_01_000', 5), ('03_lower_place/carry_box_20-20-20_313_5813473_003_03_000', 236)] | 3.1 s
+it 4600 | 0.779 h | wm 0.7545 e8 0.6827 | pi -9.185 v 0.0677 imag_r 0.712 surv 0.886 | sim_r 0.718 ep_len 256.7 ep_ret 0.713 term 0.14 | 1.61 it/s
+it 4700 | 0.795 h | wm 0.7912 e8 0.7044 | pi -9.247 v 0.0798 imag_r 0.710 surv 0.888 | sim_r 0.740 ep_len 238.9 ep_ret 0.681 term 0.12 | 1.70 it/s
+--eprobe it 4750: lead 42 | 3/128 failures [('01_approach_lift/carry_box_20-20-20_313_5813473_004_01_000', 249), ('01_approach_lift/carry_box_20-20-20_315_5813645_000_01_000', 227), ('01_approach_lift/carry_box_20-20-20_396_5870021_000_01_000', 278)] | 3.1 s
+it 4800 | 0.812 h | wm 0.7334 e8 0.6561 | pi -9.287 v 0.0737 imag_r 0.728 surv 0.881 | sim_r 0.756 ep_len 222.3 ep_ret 0.691 term 0.09 | 1.62 it/s
+it 4900 | 0.828 h | wm 0.7245 e8 0.6638 | pi -9.466 v 0.0627 imag_r 0.739 surv 0.877 | sim_r 0.755 ep_len 243.6 ep_ret 0.735 term 0.11 | 1.70 it/s
+it 5000 | 0.845 h | wm 0.7472 e8 0.6625 | pi -9.602 v 0.0600 imag_r 0.740 surv 0.890 | sim_r 0.759 ep_len 258.4 ep_ret 0.753 term 0.12 | 1.68 it/s
+--eprobe it 5000: lead 63 | 2/128 failures [('01_approach_lift/carry_box_20-20-20_298_5812543_000_01_000', 374), ('02_carry_move/carry_box_20-20-20_306_5812998_000_02_000', 354)] | 3.0 s
+it 5100 | 0.862 h | wm 0.7221 e8 0.5995 | pi -9.578 v 0.0580 imag_r 0.742 surv 0.901 | sim_r 0.756 ep_len 255.3 ep_ret 0.707 term 0.10 | 1.62 it/s
+it 5200 | 0.878 h | wm 0.7273 e8 0.6222 | pi -9.488 v 0.0639 imag_r 0.738 surv 0.894 | sim_r 0.754 ep_len 279.7 ep_ret 0.748 term 0.12 | 1.71 it/s
+--eprobe it 5250: lead 39 | 2/128 failures [('01_approach_lift/carry_box_20-20-20_403_5870797_000_01_000', 187), ('04_locomotion/C11_-_run_turn_left_90_stageii', 23)] | 2.9 s
+it 5300 | 0.895 h | wm 0.6663 e8 0.5663 | pi -9.572 v 0.0656 imag_r 0.744 surv 0.897 | sim_r 0.764 ep_len 269.4 ep_ret 0.747 term 0.14 | 1.65 it/s
+it 5400 | 0.911 h | wm 0.6704 e8 0.5505 | pi -9.725 v 0.0557 imag_r 0.749 surv 0.902 | sim_r 0.772 ep_len 291.6 ep_ret 0.757 term 0.11 | 1.73 it/s
+it 5500 | 0.928 h | wm 0.6414 e8 0.5199 | pi -9.827 v 0.0474 imag_r 0.760 surv 0.905 | sim_r 0.784 ep_len 237.7 ep_ret 0.709 term 0.10 | 1.65 it/s
+--eprobe it 5500: lead 60 | 0/128 failures [] | 3.0 s
+it 5600 | 0.945 h | wm 0.6957 e8 0.5809 | pi -9.832 v 0.0523 imag_r 0.762 surv 0.898 | sim_r 0.776 ep_len 263.7 ep_ret 0.747 term 0.09 | 1.64 it/s
+it 5700 | 0.961 h | wm 0.6685 e8 0.5899 | pi -9.835 v 0.0510 imag_r 0.761 surv 0.893 | sim_r 0.779 ep_len 248.0 ep_ret 0.757 term 0.10 | 1.71 it/s
+--eprobe it 5750: lead 48 | 0/128 failures [] | 3.2 s
+it 5800 | 0.978 h | wm 0.6594 e8 0.5767 | pi -9.847 v 0.0499 imag_r 0.761 surv 0.901 | sim_r 0.773 ep_len 262.6 ep_ret 0.726 term 0.08 | 1.63 it/s
+it 5900 | 0.995 h | wm 0.6708 e8 0.6000 | pi -9.738 v 0.0531 imag_r 0.760 surv 0.894 | sim_r 0.783 ep_len 212.8 ep_ret 0.698 term 0.07 | 1.72 it/s
+it 6000 | 1.011 h | wm 0.6430 e8 0.5808 | pi -9.657 v 0.0555 imag_r 0.761 surv 0.879 | sim_r 0.784 ep_len 227.2 ep_ret 0.726 term 0.08 | 1.69 it/s
+--eprobe it 6000: lead 50 | 1/128 failures [('03_lower_place/carry_box_20-20-20_356_5818899_003_03_000', 335)] | 2.8 s
+it 6100 | 1.028 h | wm 0.6257 e8 0.5646 | pi -9.658 v 0.0577 imag_r 0.758 surv 0.880 | sim_r 0.773 ep_len 266.3 ep_ret 0.782 term 0.09 | 1.64 it/s
+it 6200 | 1.044 h | wm 0.6362 e8 0.5251 | pi -9.647 v 0.0531 imag_r 0.752 surv 0.897 | sim_r 0.767 ep_len 266.2 ep_ret 0.743 term 0.11 | 1.71 it/s
+--eprobe it 6250: lead 39 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 22)] | 3.0 s
+it 6300 | 1.061 h | wm 0.6688 e8 0.5390 | pi -9.639 v 0.0556 imag_r 0.746 surv 0.902 | sim_r 0.772 ep_len 287.6 ep_ret 0.764 term 0.09 | 1.63 it/s
+it 6400 | 1.078 h | wm 0.6625 e8 0.5337 | pi -9.854 v 0.0506 imag_r 0.761 surv 0.906 | sim_r 0.785 ep_len 264.0 ep_ret 0.745 term 0.11 | 1.71 it/s
+it 6500 | 1.095 h | wm 0.6811 e8 0.5508 | pi -9.809 v 0.0480 imag_r 0.761 surv 0.900 | sim_r 0.776 ep_len 240.6 ep_ret 0.718 term 0.10 | 1.63 it/s
+--eprobe it 6500: lead 67 | 0/128 failures [] | 3.2 s
+it 6600 | 1.112 h | wm 0.6936 e8 0.6063 | pi -9.732 v 0.0539 imag_r 0.752 surv 0.890 | sim_r 0.768 ep_len 266.9 ep_ret 0.786 term 0.11 | 1.62 it/s
+it 6700 | 1.128 h | wm 0.6383 e8 0.5358 | pi -9.762 v 0.0487 imag_r 0.751 surv 0.905 | sim_r 0.768 ep_len 285.0 ep_ret 0.752 term 0.07 | 1.71 it/s
+--eprobe it 6750: lead 37 | 2/128 failures [('01_approach_lift/carry_box_20-30-30_328_5816577_000_01_000', 366), ('03_lower_place/carry_box_18-35-22_209_5792812_002_03_000', 246)] | 3.0 s
+it 6800 | 1.145 h | wm 0.5980 e8 0.4860 | pi -9.824 v 0.0477 imag_r 0.755 surv 0.907 | sim_r 0.772 ep_len 266.9 ep_ret 0.734 term 0.11 | 1.64 it/s
+it 6900 | 1.161 h | wm 0.6082 e8 0.5413 | pi -9.841 v 0.0472 imag_r 0.755 surv 0.902 | sim_r 0.777 ep_len 266.7 ep_ret 0.771 term 0.08 | 1.72 it/s
+it 7000 | 1.178 h | wm 0.5604 e8 0.4606 | pi -10.028 v 0.0390 imag_r 0.773 surv 0.905 | sim_r 0.799 ep_len 245.6 ep_ret 0.725 term 0.06 | 1.65 it/s
+--eprobe it 7000: lead 49 | 0/128 failures [] | 2.9 s
+W1211 12:29:11.911000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [3/8] torch._dynamo hit config.recompile_limit (8)
+W1211 12:29:11.911000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [3/8]    function: 'mv3' (src/blinkmimic/rotations.py:21)
+W1211 12:29:11.911000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [3/8]    last reason: 3/7: tensor 'A' rank mismatch. expected 4, actual 3
+W1211 12:29:11.911000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [3/8] To log all recompilation reasons, use TORCH_LOGS="recompiles".
+W1211 12:29:11.911000 2635805 .venv/lib/python3.12/site-packages/torch/_dynamo/convert_frame.py:1676] [3/8] To diagnose recompilation issues, see https://pytorch.org/docs/main/compile/programming_model.recompilation.html
+it 7100 | 1.197 h | wm 0.5570 e8 0.4517 | pi -10.090 v 0.0378 imag_r 0.779 surv 0.905 | sim_r 0.788 ep_len 288.4 ep_ret 0.799 term 0.06 | 1.49 it/s
+it 7200 | 1.213 h | wm 0.5540 e8 0.4571 | pi -9.938 v 0.0369 imag_r 0.770 surv 0.909 | sim_r 0.778 ep_len 266.3 ep_ret 0.764 term 0.06 | 1.70 it/s
+--eprobe it 7250: lead 75 | 0/128 failures [] | 3.5 s
+it 7300 | 1.230 h | wm 0.5769 e8 0.4581 | pi -9.872 v 0.0391 imag_r 0.767 surv 0.908 | sim_r 0.795 ep_len 245.1 ep_ret 0.723 term 0.05 | 1.63 it/s
+it 7400 | 1.246 h | wm 0.5755 e8 0.4770 | pi -9.873 v 0.0456 imag_r 0.777 surv 0.893 | sim_r 0.800 ep_len 245.4 ep_ret 0.775 term 0.06 | 1.71 it/s
+it 7500 | 1.263 h | wm 0.5492 e8 0.4561 | pi -9.919 v 0.0454 imag_r 0.775 surv 0.895 | sim_r 0.795 ep_len 274.6 ep_ret 0.790 term 0.06 | 1.66 it/s
+--eprobe it 7500: lead 50 | 0/128 failures [] | 2.9 s
+it 7600 | 1.280 h | wm 0.5575 e8 0.4389 | pi -9.990 v 0.0408 imag_r 0.778 surv 0.902 | sim_r 0.804 ep_len 239.9 ep_ret 0.732 term 0.05 | 1.63 it/s
+it 7700 | 1.296 h | wm 0.5730 e8 0.4877 | pi -10.028 v 0.0408 imag_r 0.780 surv 0.899 | sim_r 0.794 ep_len 282.9 ep_ret 0.809 term 0.06 | 1.71 it/s
+--eprobe it 7750: lead 65 | 0/128 failures [] | 3.4 s
+it 7800 | 1.313 h | wm 0.5293 e8 0.4195 | pi -10.174 v 0.0355 imag_r 0.782 surv 0.910 | sim_r 0.806 ep_len 277.8 ep_ret 0.775 term 0.05 | 1.63 it/s
+it 7900 | 1.330 h | wm 0.5557 e8 0.4166 | pi -10.152 v 0.0355 imag_r 0.786 surv 0.912 | sim_r 0.797 ep_len 273.0 ep_ret 0.763 term 0.07 | 1.70 it/s
+it 8000 | 1.346 h | wm 0.5681 e8 0.4704 | pi -10.006 v 0.0381 imag_r 0.777 surv 0.902 | sim_r 0.797 ep_len 277.7 ep_ret 0.810 term 0.06 | 1.68 it/s
+--eprobe it 8000: lead 70 | 0/128 failures [] | 3.2 s
+it 8100 | 1.363 h | wm 0.5152 e8 0.4015 | pi -10.121 v 0.0342 imag_r 0.779 surv 0.914 | sim_r 0.804 ep_len 272.5 ep_ret 0.760 term 0.05 | 1.63 it/s
+it 8200 | 1.379 h | wm 0.5381 e8 0.4209 | pi -10.101 v 0.0372 imag_r 0.783 surv 0.906 | sim_r 0.807 ep_len 245.1 ep_ret 0.777 term 0.07 | 1.71 it/s
+--eprobe it 8250: lead 54 | 0/128 failures [] | 3.3 s
+it 8300 | 1.397 h | wm 0.5580 e8 0.4587 | pi -9.980 v 0.0392 imag_r 0.783 surv 0.894 | sim_r 0.800 ep_len 268.8 ep_ret 0.816 term 0.06 | 1.63 it/s
+it 8400 | 1.413 h | wm 0.5310 e8 0.4282 | pi -9.859 v 0.0384 imag_r 0.778 surv 0.901 | sim_r 0.794 ep_len 241.2 ep_ret 0.751 term 0.04 | 1.72 it/s
+it 8500 | 1.430 h | wm 0.5243 e8 0.4210 | pi -9.711 v 0.0371 imag_r 0.777 surv 0.900 | sim_r 0.800 ep_len 276.0 ep_ret 0.792 term 0.05 | 1.58 it/s
+--eprobe it 8500: lead 41 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 24)] | 2.8 s
+it 8600 | 1.447 h | wm 0.4927 e8 0.3885 | pi -9.886 v 0.0330 imag_r 0.782 surv 0.904 | sim_r 0.795 ep_len 248.0 ep_ret 0.782 term 0.04 | 1.63 it/s
+it 8700 | 1.464 h | wm 0.5102 e8 0.4004 | pi -9.887 v 0.0338 imag_r 0.778 surv 0.903 | sim_r 0.794 ep_len 243.5 ep_ret 0.743 term 0.04 | 1.70 it/s
+--eprobe it 8750: lead 65 | 1/128 failures [('01_approach_lift/carry_box_20-20-20_235_5798305_002_01_000', 152)] | 3.3 s
+it 8800 | 1.481 h | wm 0.5510 e8 0.4546 | pi -9.931 v 0.0355 imag_r 0.779 surv 0.896 | sim_r 0.790 ep_len 263.5 ep_ret 0.807 term 0.06 | 1.62 it/s
+it 8900 | 1.497 h | wm 0.5266 e8 0.4103 | pi -10.105 v 0.0316 imag_r 0.785 surv 0.909 | sim_r 0.805 ep_len 259.4 ep_ret 0.774 term 0.04 | 1.70 it/s
+it 9000 | 1.514 h | wm 0.5175 e8 0.3784 | pi -10.127 v 0.0309 imag_r 0.795 surv 0.911 | sim_r 0.811 ep_len 252.4 ep_ret 0.780 term 0.05 | 1.65 it/s
+--eprobe it 9000: lead 73 | 1/128 failures [('01_approach_lift/carry_box_24-25-30_227_5797485_004_01_000', 8)] | 3.4 s
+it 9100 | 1.531 h | wm 0.5194 e8 0.3962 | pi -10.118 v 0.0331 imag_r 0.793 surv 0.906 | sim_r 0.808 ep_len 280.4 ep_ret 0.815 term 0.04 | 1.62 it/s
+it 9200 | 1.548 h | wm 0.4894 e8 0.3544 | pi -10.071 v 0.0339 imag_r 0.789 surv 0.914 | sim_r 0.806 ep_len 254.4 ep_ret 0.753 term 0.04 | 1.67 it/s
+--eprobe it 9250: lead 75 | 0/128 failures [] | 3.5 s
+it 9300 | 1.565 h | wm 0.5060 e8 0.3726 | pi -9.914 v 0.0380 imag_r 0.789 surv 0.900 | sim_r 0.811 ep_len 244.6 ep_ret 0.786 term 0.04 | 1.60 it/s
+it 9400 | 1.582 h | wm 0.4722 e8 0.3679 | pi -9.957 v 0.0360 imag_r 0.791 surv 0.897 | sim_r 0.814 ep_len 233.8 ep_ret 0.784 term 0.04 | 1.64 it/s
+it 9500 | 1.601 h | wm 0.4851 e8 0.3750 | pi -9.937 v 0.0368 imag_r 0.782 surv 0.904 | sim_r 0.795 ep_len 286.5 ep_ret 0.812 term 0.05 | 1.51 it/s
+--eprobe it 9500: lead 72 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 26)] | 3.1 s
+it 9600 | 1.618 h | wm 0.4938 e8 0.3512 | pi -10.003 v 0.0367 imag_r 0.780 surv 0.911 | sim_r 0.808 ep_len 253.4 ep_ret 0.786 term 0.04 | 1.59 it/s
+it 9700 | 1.635 h | wm 0.4664 e8 0.3358 | pi -10.114 v 0.0328 imag_r 0.794 surv 0.910 | sim_r 0.818 ep_len 263.9 ep_ret 0.792 term 0.04 | 1.68 it/s
+--eprobe it 9750: lead 49 | 0/128 failures [] | 3.2 s
+it 9800 | 1.652 h | wm 0.4689 e8 0.3706 | pi -10.119 v 0.0332 imag_r 0.794 surv 0.906 | sim_r 0.810 ep_len 228.8 ep_ret 0.769 term 0.03 | 1.60 it/s
+it 9900 | 1.669 h | wm 0.4712 e8 0.3735 | pi -10.034 v 0.0343 imag_r 0.789 surv 0.904 | sim_r 0.802 ep_len 256.8 ep_ret 0.778 term 0.04 | 1.65 it/s
+it 10000 | 1.685 h | wm 0.4841 e8 0.3775 | pi -10.060 v 0.0331 imag_r 0.787 surv 0.908 | sim_r 0.810 ep_len 274.3 ep_ret 0.825 term 0.04 | 1.66 it/s
+--eprobe it 10000: lead 33 | 1/128 failures [('01_approach_lift/carry_box_20-30-35_319_5813788_002_01_000', 7)] | 2.8 s
+it 10100 | 1.702 h | wm 0.4524 e8 0.3285 | pi -10.200 v 0.0292 imag_r 0.792 surv 0.920 | sim_r 0.815 ep_len 268.7 ep_ret 0.761 term 0.04 | 1.62 it/s
+it 10200 | 1.719 h | wm 0.4774 e8 0.3615 | pi -10.266 v 0.0285 imag_r 0.795 surv 0.918 | sim_r 0.815 ep_len 268.1 ep_ret 0.789 term 0.04 | 1.69 it/s
+--eprobe it 10250: lead 72 | 1/128 failures [('03_lower_place/carry_box_18-35-22_169_5733742_002_03_000', 121)] | 3.4 s
+it 10300 | 1.736 h | wm 0.4504 e8 0.3552 | pi -10.096 v 0.0311 imag_r 0.795 surv 0.900 | sim_r 0.824 ep_len 210.9 ep_ret 0.736 term 0.03 | 1.61 it/s
+it 10400 | 1.753 h | wm 0.4999 e8 0.4229 | pi -10.271 v 0.0359 imag_r 0.806 surv 0.887 | sim_r 0.839 ep_len 247.8 ep_ret 0.815 term 0.04 | 1.65 it/s
+it 10500 | 1.769 h | wm 0.4867 e8 0.4478 | pi -11.136 v 0.0344 imag_r 0.818 surv 0.891 | sim_r 0.857 ep_len 255.7 ep_ret 0.795 term 0.04 | 1.71 it/s
+--eprobe it 10500: lead 39 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 22)] | 2.7 s
+it 10600 | 1.786 h | wm 0.4379 e8 0.4320 | pi -11.628 v 0.0340 imag_r 0.827 surv 0.891 | sim_r 0.859 ep_len 241.1 ep_ret 0.794 term 0.05 | 1.62 it/s
+it 10700 | 1.803 h | wm 0.4684 e8 0.4568 | pi -10.891 v 0.0425 imag_r 0.827 surv 0.866 | sim_r 0.850 ep_len 195.9 ep_ret 0.793 term 0.04 | 1.68 it/s
+--eprobe it 10750: lead 62 | 1/128 failures [('01_approach_lift/carry_box_22-32-29_226_5797342_002_01_000', 4)] | 3.3 s
+it 10800 | 1.820 h | wm 0.4844 e8 0.4646 | pi -10.219 v 0.0416 imag_r 0.819 surv 0.855 | sim_r 0.837 ep_len 192.5 ep_ret 0.769 term 0.04 | 1.62 it/s
+it 10900 | 1.837 h | wm 0.4651 e8 0.4247 | pi -10.238 v 0.0392 imag_r 0.818 surv 0.862 | sim_r 0.848 ep_len 198.8 ep_ret 0.768 term 0.03 | 1.65 it/s
+it 11000 | 1.853 h | wm 0.4726 e8 0.4398 | pi -10.258 v 0.0410 imag_r 0.820 surv 0.861 | sim_r 0.834 ep_len 206.4 ep_ret 0.796 term 0.03 | 1.70 it/s
+--eprobe it 11000: lead 30 | 0/128 failures [] | 2.6 s
+it 11100 | 1.870 h | wm 0.4905 e8 0.4515 | pi -10.209 v 0.0393 imag_r 0.804 surv 0.877 | sim_r 0.810 ep_len 244.6 ep_ret 0.836 term 0.03 | 1.63 it/s
+it 11200 | 1.887 h | wm 0.4777 e8 0.3978 | pi -10.194 v 0.0356 imag_r 0.790 surv 0.903 | sim_r 0.808 ep_len 256.9 ep_ret 0.780 term 0.02 | 1.66 it/s
+--eprobe it 11250: lead 38 | 0/128 failures [] | 2.9 s
+it 11300 | 1.904 h | wm 0.4820 e8 0.3946 | pi -10.134 v 0.0330 imag_r 0.796 surv 0.899 | sim_r 0.826 ep_len 210.3 ep_ret 0.743 term 0.02 | 1.61 it/s
+it 11400 | 1.923 h | wm 0.5007 e8 0.4356 | pi -10.147 v 0.0360 imag_r 0.812 surv 0.874 | sim_r 0.839 ep_len 207.1 ep_ret 0.797 term 0.03 | 1.51 it/s
+it 11500 | 1.939 h | wm 0.4693 e8 0.3954 | pi -10.479 v 0.0333 imag_r 0.826 surv 0.882 | sim_r 0.850 ep_len 253.9 ep_ret 0.833 term 0.02 | 1.71 it/s
+--eprobe it 11500: lead 40 | 0/128 failures [] | 2.9 s
+it 11600 | 1.956 h | wm 0.4646 e8 0.3470 | pi -10.654 v 0.0284 imag_r 0.837 surv 0.904 | sim_r 0.851 ep_len 247.9 ep_ret 0.795 term 0.03 | 1.61 it/s
+it 11700 | 1.973 h | wm 0.5263 e8 0.4050 | pi -10.341 v 0.0390 imag_r 0.826 surv 0.888 | sim_r 0.848 ep_len 227.4 ep_ret 0.811 term 0.05 | 1.68 it/s
+--eprobe it 11750: lead 46 | 0/128 failures [] | 3.1 s
+it 11800 | 1.990 h | wm 0.4960 e8 0.4541 | pi -10.136 v 0.0574 imag_r 0.817 surv 0.860 | sim_r 0.834 ep_len 198.8 ep_ret 0.796 term 0.05 | 1.60 it/s
+time budget of 2.0 h reached at it 11861

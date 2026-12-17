@@ -33,7 +33,7 @@ from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
 from blinkmimic.networks import Policy, check_pruned, evaluation_weights, policy_kwargs
-from blinkmimic.tri_latent import BODY, TriLatentPolicy, privileged
+from blinkmimic.tri_latent import TriLatentPolicy
 
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
@@ -84,12 +84,12 @@ def evaluate_group(env: TrackingSim, cks: list[dict], camera=None) -> list[dict]
     step = 0
     while not bool(env.done_eval.all()):
         o = env.observe()
-        body = o[:, :BODY] if camera is not None else o
+        body = o[:, :pis[0].body_dim] if camera is not None else o
         hist = body[:, None].expand(-1, Hh, -1) if hist is None else torch.cat((hist[:, 1:], body[:, None]), 1)
         g = motion.goal(env.f, K)
         alive = ~env.done_eval.clone()
         if camera is not None:
-            depth, x = camera.images()[0], privileged(o, g)
+            depth, x = camera.images()[0], pis[0].privileged(o, g)
         for m, pi in enumerate(pis):
             sl = slice(m * C, (m + 1) * C)
             if camera is not None:
@@ -165,7 +165,7 @@ for s in range(0, len(todo), args.group):
         env = TrackingSim(make_sim(robot), C * len(paths) * args.reps, robot, motion, mdp, dev, eval_mode=True, randomize=False)
         if tri_latent:
             from blinkmimic.carry_camera import CarryCamera
-            camera = CarryCamera(env)
+            camera = CarryCamera(env, deduplicate_meshes=_run_args.get("render_mesh_dedup") == "on")
     t0 = time.time()
     for p, ck, res in zip(paths, cks, evaluate_group(env, [c for c in cks for _ in range(args.reps)], camera)):
         it = int(os.path.basename(p)[5:11])

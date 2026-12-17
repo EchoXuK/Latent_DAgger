@@ -15,7 +15,7 @@ from blinkmimic.mdp import MDP, flatten_state, state_dim, unflatten_state
 from blinkmimic.motion import CONTROL_DT
 from blinkmimic.networks import Policy, WorldModel, policy_kwargs
 from blinkmimic.rotations import mat_to_quat
-from blinkmimic.tri_latent import BODY, TriLatentPolicy, privileged, tri_world_kwargs
+from blinkmimic.tri_latent import CAUSAL_VARIANTS, TriLatentPolicy, tri_world_kwargs
 
 
 def widths(args, key):
@@ -75,14 +75,16 @@ def record(a):
     mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
     n, j, hist, goals = len(motion.names), robot.num_joints, cfg["hist"], cfg["goal_frames"]
     env = TrackingSim(make_sim(robot), n, robot, motion, mdp, dev, eval_mode=True)
-    camera = CarryCamera(env) if tri else None
+    camera = CarryCamera(env, deduplicate_meshes=cfg.get("render_mesh_dedup") == "on") if tri else None
     world_variant = wc.get("tri_variant", "original")
-    expanded = tri and world_variant in ("expanded", "direct_body")
+    latent_world = tri and world_variant not in CAUSAL_VARIANTS
+    expanded = latent_world and world_variant in ("expanded", "direct_body")
     if tri:
         pi = TriLatentPolicy(hist, cfg.get("tri_variant", "original"))
-        # A separately saved WM uses its own encoders and running statistics.
-        encoder = TriLatentPolicy(wc["hist"], world_variant).to(dev).eval()
-        encoder.load_state_dict(world_ck["pi_live"] if "pi_live" in world_ck else world_ck["pi"])
+        if latent_world:
+            # A separately saved WM uses its own encoders and running statistics.
+            encoder = TriLatentPolicy(wc["hist"], world_variant).to(dev).eval()
+            encoder.load_state_dict(world_ck["pi_live"] if "pi_live" in world_ck else world_ck["pi"])
     else:
         pi = Policy(mdp.obs_dim, motion.goal_dim(goals), j, hist=hist,
                     enc_hidden=widths(cfg, "enc_hidden"), dec_hidden=widths(cfg, "dec_hidden"),
@@ -91,7 +93,7 @@ def record(a):
     pi = pi.to(dev).eval()
     wm = WorldModel(j, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(wc, "wm_hidden"),
                     structured=wc["wm_structured"], dt=CONTROL_DT, object_state=True,
-                    **(tri_world_kwargs(world_variant) if tri else {})).to(dev).eval()
+                    **(tri_world_kwargs(world_variant, kin, wm_weights=world_ck["wm"]) if tri else {})).to(dev).eval()
     wm.load_state_dict(world_ck["wm"])
     ids = torch.arange(n, device=dev)
     env.reset(ids, motion.clip_start.clone())
@@ -101,24 +103,28 @@ def record(a):
     raw[motion.clip_start] = flatten_state(env.state())
     commands = torch.empty((frames, j), device=dev)
     previous = torch.empty_like(commands)
-    latent = torch.zeros((frames, wm.z_mean.numel()), device=dev) if tri else None
+    latent = torch.zeros((frames, wm.z_mean.numel()), device=dev) if latent_world else None
     steps = torch.zeros(n, dtype=torch.long, device=dev)
     history = None
     history_len = max(hist, wc["hist"]) if expanded else hist
+    history_width = pi.body_dim if tri else mdp.obs_dim
+    if expanded:
+        history_width = max(history_width, encoder.body_dim)
     print(f"Recording actor {actor_ck['iteration']} / WM {world_ck['iteration']} on {n} motions", flush=True)
     while not env.done_eval.all():
         alive = ~env.done_eval.clone()
         obs, goal = env.observe(), motion.goal(env.f, goals)
-        body = obs[:, :BODY] if tri else obs
+        body = obs[:, :history_width]
         history = body[:, None].expand(-1, history_len, -1) if history is None else torch.cat((history[:, 1:], body[:, None]), 1)
         idx = env.f[alive]
         if tri:
             depth = camera.images()[0]
-            x = privileged(obs, goal)
-            action = pi(history[:, -hist:], depth, x).clamp(-20, 20)
+            x = pi.privileged(obs, goal)
+            action = pi(history[:, -hist:, :pi.body_dim], depth, x).clamp(-20, 20)
             if expanded:
-                latent[idx] = encoder.encode_all(history[alive, -wc["hist"]:], depth[alive], x[alive])
-            else:
+                wx = encoder.privileged(obs[alive], goal[alive])
+                latent[idx] = encoder.encode_all(history[alive, -wc["hist"]:, :encoder.body_dim], depth[alive], wx)
+            elif latent_world:
                 latent[idx] = encoder.encode_depth(depth[alive])
         else:
             action = pi(history, goal)

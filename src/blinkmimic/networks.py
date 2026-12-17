@@ -90,7 +90,8 @@ class WorldModel(nn.Module):
 
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
-                 object_state: bool = False, visual_dim: int = 0, vector_dims: tuple = (), reference_dim: int = 0):
+                 object_state: bool = False, visual_dim: int = 0, vector_dims: tuple = (), reference_dim: int = 0,
+                 causal_visual_dim: int = 0, wrist_kin=None, legacy_wrist_geometry: bool = False):
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -100,6 +101,13 @@ class WorldModel(nn.Module):
         self.use_prev_action = use_prev_action
         self.contact_modes = contact_modes
         self.object_state = object_state
+        self.causal_carry = causal_visual_dim > 0
+        if self.causal_carry and (not object_state or not contact_modes or visual_dim or vector_dims or reference_dim):
+            raise ValueError("Causal carry requires box state and foot-contact modes")
+        if wrist_kin is not None and not self.causal_carry:
+            raise ValueError("Wrist geometry requires causal carry dynamics")
+        self.wrist_kin = wrist_kin
+        self.legacy_wrist_geometry = legacy_wrist_geometry
         # ``structured`` = semi-implicit integration (positions follow the predicted velocities,
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
@@ -108,14 +116,16 @@ class WorldModel(nn.Module):
         self.robot_out_dim = 12 + 2 * num_j
         self.out_dim = self.robot_out_dim + 12 * object_state
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
-        self.visual_dim = visual_dim
+        self.visual_dim = causal_visual_dim or visual_dim
         latent_dim = visual_dim + sum(vector_dims)
         if visual_dim:
             assert object_state and not contact_modes
             n_out += 4 + visual_dim
-            self.register_buffer("z_mean", torch.zeros(latent_dim))
-            self.register_buffer("z_std", torch.ones(latent_dim))
-            self.register_buffer("dz_std", torch.ones(latent_dim))
+        if self.visual_dim:
+            z_dim = causal_visual_dim or latent_dim
+            self.register_buffer("z_mean", torch.zeros(z_dim))
+            self.register_buffer("z_std", torch.ones(z_dim))
+            self.register_buffer("dz_std", torch.ones(z_dim))
         if vector_dims:
             body_dim, priv_dim = vector_dims
             n_out += body_dim
@@ -124,13 +134,28 @@ class WorldModel(nn.Module):
         nn.init.zeros_(net[-1].bias)
         if visual_dim:
             nn.init.constant_(net[-1].bias[self.out_dim:self.out_dim + 4], -3.)
-        if vector_dims:
+        if vector_dims or self.causal_carry:
             self.net, self.dynamics_head = net[:-1], net[-1]
+        else:
+            self.net = net
+        if vector_dims:
             self.priv_delta = mlp(hidden[-1] + reference_dim, [512], priv_dim, act=nn.SiLU)
             nn.init.zeros_(self.priv_delta[-1].weight)
             nn.init.zeros_(self.priv_delta[-1].bias)
-        else:
-            self.net = net
+        if self.causal_carry:
+            if wrist_kin is None:
+                self.wrist_head = wrist_output = nn.Linear(hidden[-1], 2)
+            else:
+                self.palm_chain = wrist_kin.body_chain(("left_palm_link", "right_palm_link"))
+                self.wrist_head = mlp(hidden[-1] + 18, [128], 2, act=nn.SiLU, layer_norm=not legacy_wrist_geometry)
+                wrist_output = self.wrist_head[-1]
+            nn.init.zeros_(wrist_output.weight)
+            nn.init.constant_(wrist_output.bias, -3.)
+            state_dim = inv_dim(num_j) + BOX_FEATURE_DIM
+            self.depth_dynamics = mlp(2 * state_dim + self.visual_dim, [512, 512], self.visual_dim,
+                                      act=nn.SiLU, layer_norm=True)
+            nn.init.zeros_(self.depth_dynamics[-1].weight)
+            nn.init.zeros_(self.depth_dynamics[-1].bias)
         self.in_norm = RunningNorm(self.robot_in_dim)
         self.out_norm = RunningNorm(self.robot_out_dim, eps=1e-4)
         # scale of the plain frame-local increments, used to normalize the training loss (equal to out_norm
@@ -150,12 +175,14 @@ class WorldModel(nn.Module):
             features += (box_features(S, scene),)
         return torch.cat(features, -1)
 
-    def update_normalizers(self, inputs, targets, increments, scene=None):
-        self.in_norm.update(inputs[..., :self.robot_in_dim])
-        self.out_norm.update(targets[..., :self.robot_out_dim])
-        self.inc_norm.update(increments[..., :self.robot_out_dim])
+    def update_normalizers(self, inputs, targets, increments, scene=None, mask=None):
+        self.in_norm.update(inputs[..., :self.robot_in_dim], mask)
+        self.out_norm.update(targets[..., :self.robot_out_dim], mask)
+        self.inc_norm.update(increments[..., :self.robot_out_dim], mask)
         if self.object_state:
             present = scene[..., 0].bool()
+            if mask is not None:
+                present = present & mask
             self.box_in_norm.update(inputs[..., self.robot_in_dim + 1:], present)
             self.box_out_norm.update(targets[..., self.robot_out_dim:], present)
             self.box_inc_norm.update(increments[..., self.robot_out_dim:], present)
@@ -218,6 +245,38 @@ class WorldModel(nn.Module):
     def step_c(self, S, a, a_prev, xi_n, scene=None):
         """Next state and next-step foot-contact logits (B, 2), or None without ``contact_modes``."""
         y = run_mlp(self.net, self._features(S, a, a_prev, xi_n, scene))
+        if self.causal_carry:
+            y = run_mlp(self.dynamics_head, y)
+        return self._step_physics(S, y, scene)
+
+    def step_carry(self, S, a, a_prev, xi_n, scene, *, detach_wrist_state: bool = True):
+        """Causal carry state and four contact logits (left/right foot, left/right wrist)."""
+        hidden = run_mlp(self.net, self._features(S, a, a_prev, xi_n, scene))
+        S1, feet = self._step_physics(S, run_mlp(self.dynamics_head, hidden), scene)
+        if self.wrist_kin is not None:
+            hidden = torch.cat((hidden, self.wrist_geometry(S1, scene, detach_state=detach_wrist_state)), -1)
+        return S1, torch.cat((feet, run_mlp(self.wrist_head, hidden)), -1)
+
+    def wrist_geometry(self, state, scene, *, detach_state: bool = True):
+        """For each palm, six signed face offsets (outside positive) and three box-local velocity components."""
+        if detach_state:
+            state = tuple(s.detach() for s in state)
+        palm, _, palm_v, _ = self.wrist_kin.forward(*state[:6], body_chain=self.palm_chain)
+        box_p, box_R, box_v, box_w = state[6:]
+        delta = palm - box_p.unsqueeze(-2)
+        box_Rt = box_R.transpose(-1, -2).unsqueeze(-3)
+        local = mv3(box_Rt, delta)
+        half = scene[..., None, 1:4]
+        relative = palm_v - box_v.unsqueeze(-2) - torch.cross(box_w.unsqueeze(-2).expand_as(delta), delta, dim=-1)
+        local_v = mv3(box_Rt, relative)
+        positive, negative = local - half, -local - half
+        if not self.legacy_wrist_geometry:
+            positive, negative = (positive / .15).tanh(), (negative / .15).tanh()
+            local_v = (local_v / .5).tanh()
+        features = torch.cat((positive, negative, local_v), -1).flatten(-2)
+        return torch.where(scene[..., :1].bool(), features, 0.)
+
+    def _step_physics(self, S, y, scene):
         logits = None
         if self.contact_modes:
             logits = y[..., -2:]
@@ -230,10 +289,13 @@ class WorldModel(nn.Module):
         x = self.inputs(S, a, a_prev, xi_n, scene)
         features = self.in_norm(x[..., :self.robot_in_dim])
         if self.object_state:
-            presence = x[..., self.robot_in_dim:self.robot_in_dim + 1]
-            box = self.box_in_norm(x[..., self.robot_in_dim + 1:])
-            features = torch.cat((features, presence, torch.where(presence.bool(), box, 0.0)), -1)
+            features = torch.cat((features, self._normalized_box_features(x[..., self.robot_in_dim:])), -1)
         return features
+
+    def _normalized_box_features(self, x):
+        presence = x[..., :1]
+        box = self.box_in_norm(x[..., 1:])
+        return torch.cat((presence, torch.where(presence.bool(), box, 0.0)), -1)
 
     def _next_state(self, S, y, scene):
         d = y[..., :self.robot_out_dim] * self.out_norm.std() + self.out_norm.mean
@@ -243,6 +305,11 @@ class WorldModel(nn.Module):
         return self.integrate(S, d, scene)
 
     def step_latent(self, S, a, a_prev, xi_n, scene, z, next_reference=None):
+        if self.causal_carry:
+            if next_reference is not None:
+                raise ValueError("Causal carry predicts only the depth latent")
+            S1, contact = self.step_carry(S, a, a_prev, xi_n, scene)
+            return S1, contact, self.step_depth(S, S1, scene, z)
         x = self._features(S, a, a_prev, xi_n, scene)
         y = run_mlp(self.net, torch.cat((x, (z - self.z_mean) / self.z_std), -1))
         if next_reference is not None:
@@ -253,17 +320,39 @@ class WorldModel(nn.Module):
         return self._next_state(S, physics, scene), contact, z + dz * self.dz_std
 
     @torch.no_grad()
-    def update_latent_stats(self, targets, initial, valid):
+    def _depth_state_features(self, S, scene):
+        robot = invariant_features(S)
+        end = robot.shape[-1]
+        robot = (robot - self.in_norm.mean[:end]) / self.in_norm.std()[:end]
+        return torch.cat((robot, self._normalized_box_features(box_features(S, scene))), -1)
+
+    def step_depth(self, S, S1, scene, z):
+        """Predict a bounded visual residual from detached physical features."""
+        features = torch.cat((self._depth_state_features(S, scene), self._depth_state_features(S1, scene),
+                              (z - self.z_mean) / self.z_std), -1)
+        dz = run_mlp(self.depth_dynamics, features) * self.dz_std
+        return (z + dz).clamp(-1., 1.)
+
+    @torch.no_grad()
+    def update_latent_stats(self, targets, initial, valid, norm_mask=None):
         """EMA input and residual scales from continuous transitions, plus target variance for the loss."""
         mask = valid[..., None].bool()
         count = valid.sum().clamp_min(1)
         mean = torch.where(mask, targets, 0.).sum((0, 1)) / count
         variance = torch.where(mask, (targets - mean).square(), 0.).sum((0, 1)) / count
         previous = torch.cat((initial[:, None], targets[:, :-1]), 1)
+        stats_mean, stats_variance, rate = mean, variance, .01
+        if norm_mask is not None:
+            mask = mask & norm_mask[..., None]
+            count = mask.sum()
+            rate = (count > 0).float() * .01
+            count = count.clamp_min(1)
+            stats_mean = torch.where(mask, targets, 0.).sum((0, 1)) / count
+            stats_variance = torch.where(mask, (targets - stats_mean).square(), 0.).sum((0, 1)) / count
         mean_square_delta = torch.where(mask, (targets - previous).square(), 0.).sum((0, 1)) / count
-        self.z_mean.lerp_(mean, .01)
-        self.z_std.lerp_(variance.sqrt().clamp_min(.001), .01)
-        self.dz_std.lerp_(mean_square_delta.sqrt().clamp_min(.001), .01)
+        self.z_mean.lerp_(stats_mean, rate)
+        self.z_std.lerp_(stats_variance.sqrt().clamp_min(.001), rate)
+        self.dz_std.lerp_(mean_square_delta.sqrt().clamp_min(.001), rate)
         return variance
 
     @torch.no_grad()
@@ -395,10 +484,55 @@ def policy_ref_skip(a_: dict, robot):
 
 
 class Critic(nn.Module):
-    def __init__(self, in_dim: int):
+    def __init__(self, in_dim: int, *, conditional: bool = False, student_in_dim: int = 0):
         super().__init__()
-        self.net = mlp(in_dim, [256, 128], 1)
-        self.norm = RunningNorm(in_dim)
+        if student_in_dim < 0 or (student_in_dim > 0 and not conditional):
+            raise ValueError("student_in_dim requires a conditional Critic")
+        self.conditional = conditional
+        self.student_in_dim = student_in_dim
+        if student_in_dim > 0:
+            self.net = mlp(in_dim, [256, 128], 1)
+            self.norm = RunningNorm(in_dim)
+            self.student_net = mlp(student_in_dim, [256, 128], 1)
+            self.student_norm = RunningNorm(student_in_dim)
+        else:
+            self.net = mlp(in_dim + int(conditional), [256, 128], 1)
+            self.norm = RunningNorm(in_dim)
 
-    def forward(self, x):
-        return run_mlp(self.net, self.norm(x)).squeeze(-1)
+    def forward(self, x, is_student=None, student_x=None):
+        if self.student_in_dim > 0:
+            if student_x is None:
+                raise ValueError("Dual-head conditional Critic requires student_x")
+            v_b = run_mlp(self.student_net, self.student_norm(student_x)).squeeze(-1)
+            if x is None:
+                return v_b
+            v_a = run_mlp(self.net, self.norm(x)).squeeze(-1)
+            return torch.where(is_student, v_b, v_a)
+        features = self.norm(x)
+        if self.conditional:
+            features = torch.cat((features, is_student[..., None].to(features.dtype)), -1)
+        return run_mlp(self.net, features).squeeze(-1)
+
+    def load_unconditional(self, weights):
+        weights = dict(weights)
+        if self.student_in_dim > 0:
+            in_dim = self.norm.mean.numel()
+            if self.student_in_dim >= in_dim and "student_net.0.weight" not in weights:
+                extra = self.student_in_dim - in_dim
+                weights["student_net.0.weight"] = torch.nn.functional.pad(weights["net.0.weight"], (0, extra))
+                weights["student_net.0.bias"] = weights["net.0.bias"].clone()
+                for layer in (2, 4):
+                    weights[f"student_net.{layer}.weight"] = weights[f"net.{layer}.weight"].clone()
+                    weights[f"student_net.{layer}.bias"] = weights[f"net.{layer}.bias"].clone()
+                weights["student_norm.mean"] = torch.nn.functional.pad(weights["norm.mean"], (0, extra))
+                weights["student_norm.var"] = torch.cat((weights["norm.var"], weights["norm.var"].new_ones(extra)))
+                weights["student_norm.count"] = weights["norm.count"].clone()
+                self.load_state_dict(weights)
+                return
+            missing, unexpected = self.load_state_dict(weights, strict=False)
+            expected = {key for key in self.state_dict() if key.startswith(("student_net.", "student_norm."))}
+            if set(missing) != expected or unexpected:
+                raise ValueError(f"Invalid unconditional Critic weights: missing {missing}, unexpected {unexpected}")
+            return
+        weights["net.0.weight"] = torch.nn.functional.pad(weights["net.0.weight"], (0, 1))
+        self.load_state_dict(weights)

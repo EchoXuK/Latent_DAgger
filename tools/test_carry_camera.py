@@ -1,15 +1,18 @@
-"""Compare live Warp images against independent MuJoCo near-hit continuation at 15 clip poses."""
+"""Compare Warp depths to MuJoCo and verify pixel equivalence for both render optimizations."""
 
+import argparse
 import csv
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
 import torch
+import warp as wp
 
 from blinkmimic.box_carry import STAGES, task_motion, task_robot
-from blinkmimic.carry_camera import CarryCamera, HEIGHT, MOUNT_POS, NEAR, WIDTH, camera_rays
+from blinkmimic.carry_camera import CarryCamera, HEIGHT, MOUNT_POS, NEAR, WIDTH, camera_rays, clean_depth
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
@@ -46,6 +49,15 @@ def check(mirrored=False):
         camera.prepare_mirror(Mirror(robot, XiLayout(robot, dev).slices, dev))
     gpu = camera.raw(mirrored=mirrored).clamp(max=2)
     torch.testing.assert_close(camera.raw(ids[::2], mirrored=mirrored).clamp(max=2), gpu[::2])
+    meters, targets = camera.raw(mirrored=mirrored, with_targets=True)
+    subset_meters, subset_targets = camera.raw(ids[::2], mirrored=mirrored, with_targets=True)
+    torch.testing.assert_close(meters.clamp(max=2), gpu, atol=0, rtol=0)
+    torch.testing.assert_close(subset_meters, meters[::2])
+    torch.testing.assert_close(subset_targets.foreground, targets.foreground[::2])
+    torch.testing.assert_close(subset_targets.visible, targets.visible[::2])
+    torch.testing.assert_close(subset_targets.table_visible, targets.table_visible[::2])
+    assert targets.visible.any() and not targets.visible[9:].any()
+    assert not targets.foreground[9:].any()
     if mirrored:
         camera.fast_mirror = True
         fast = camera.raw(mirrored=True).clamp(max=2)
@@ -59,7 +71,8 @@ def check(mirrored=False):
     qpos = env.sim.data.qpos.cpu().numpy()
     mocap_pos = env.sim.data.mocap_pos.cpu().numpy()
     sizes = env.sim.model.geom_size[:, env.box_geom].cpu().numpy()
-    all_errors, near_hits, box_pixels = [], 0, []
+    all_errors, near_hits, box_pixels, masks = [], 0, [], []
+    table_masks = []
     for i in range(15):
         data.qpos[:] = qpos[i]
         data.mocap_pos[:] = mocap_pos[i]
@@ -68,7 +81,17 @@ def check(mirrored=False):
             for entity in (env.robot, env.box):
                 adr = entity.indexing.free_joint_q_adr.cpu().numpy()
                 data.qpos[adr[1]] = 2 * origin[1] - qpos[i, adr[1]]
-                data.qpos[adr[[4, 6]]] *= -1
+            robot_adr = env.robot.indexing.free_joint_q_adr.cpu().numpy()
+            data.qpos[robot_adr[[4, 6]]] *= -1
+            box_adr = env.box.indexing.free_joint_q_adr.cpu().numpy()
+            box_rot = np.empty(9)
+            mujoco.mju_quat2Mat(box_rot, qpos[i, box_adr[3:7]].astype(np.float64))
+            box_rot = box_rot.reshape(3, 3)
+            reflection = np.diag([1, -1, 1]) @ box_rot @ np.diag([1, 1, -1])
+            assert reflection[2, 1] == box_rot[2, 1]
+            reflected_quat = np.empty(4)
+            mujoco.mju_mat2Quat(reflected_quat, reflection.flatten())
+            data.qpos[box_adr[3:7]] = reflected_quat
             joints = env.robot.indexing.joint_q_adr.cpu().numpy()
             for j, name in enumerate(robot.joint_names):
                 other = name.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
@@ -96,15 +119,108 @@ def check(mirrored=False):
                 dist[j] = start + seg if seg >= 0 else -1
                 if dist[j] < 0 or dist[j] > NEAR:
                     break
-        cpu = np.where(dist >= 0, dist * rays[:, 0], 2).clip(0, 2).reshape(HEIGHT, WIDTH)
+        optical_depth = np.where(dist >= 0, dist * rays[:, 0], 1e6)
+        in_range = (optical_depth >= .12) & (optical_depth <= 2)
+        masks.append(((geom == env.box_geom) & in_range).reshape(HEIGHT, WIDTH))
+        table_masks.append(((geom == camera.table_geom) & in_range).reshape(HEIGHT, WIDTH))
+        cpu = optical_depth.clip(0, 2).reshape(HEIGHT, WIDTH)
         all_errors.append(np.abs(gpu[i].cpu().numpy() - cpu))
         box_pixels.append(int((geom == env.box_geom).sum()))
     errors = np.stack(all_errors)
     print(f"GPU/CPU {errors.size} pixels, near hits {near_hits}, p99 {np.quantile(errors, .99):.6g} m, "
           f"max {errors.max():.6g} m, box counts {box_pixels}")
     assert near_hits > 0 and max(box_pixels) > 0 and np.quantile(errors, .999) < .001 and errors.max() < .02
+    expected_mask = (clean_depth(torch.tensor(np.stack(masks), device=dev, dtype=torch.float32) * 2) * 255).round()
+    assert ((expected_mask - targets.foreground).abs() <= 1).float().mean() > .999
+    expected_table = clean_depth(torch.tensor(np.stack(table_masks), device=dev, dtype=torch.float32) * 2)
+    torch.testing.assert_close(targets.table_visible, expected_table.flatten(1).any(-1))
+    assert targets.table_visible.any() and not targets.table_visible.all()
+
+
+@torch.no_grad()
+def check_deduplicated():
+    dev = "cuda:0"
+    robot = task_robot("g1", "box_carry")
+    kin, layout = Kinematics(robot, dev), XiLayout(robot, dev)
+    motion = task_motion("box_carry", None, robot, kin, dev)
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing)
+    env = TrackingSim(make_sim(robot), len(motion.names), robot, motion, mdp, dev, eval_mode=True)
+    original = CarryCamera(env)
+    groups = env.sim.mj_model.geom_group.copy()
+    optimized = CarryCamera(env, deduplicate_meshes=True, render_reset_subset=True)
+    full_dedup = CarryCamera(env, deduplicate_meshes=True)
+    assert optimized.rc.bvh_ngeom < original.rc.bvh_ngeom
+    np.testing.assert_array_equal(groups, env.sim.mj_model.geom_group)
+    mirror = Mirror(robot, layout.slices, dev)
+    original.prepare_mirror(mirror)
+    optimized.prepare_mirror(mirror)
+    full_dedup.prepare_mirror(mirror)
+    peak = 0.
+
+    def compare(ids=None):
+        nonlocal peak
+        for mirrored in (False, True):
+            reference, ref_labels = original.raw(ids, mirrored=mirrored, with_targets=True)
+            depth, labels = optimized.raw(ids, mirrored=mirrored, with_targets=True)
+            torch.testing.assert_close(depth, reference, atol=0, rtol=0)
+            error = (clean_depth(depth) - clean_depth(reference)).abs().max().item()
+            peak = max(peak, error)
+            assert error == 0., f"Pixel mismatch {error:.6f} (mirrored={mirrored})"
+            for name in ("visible", "foreground", "ankle_height", "table_visible"):
+                torch.testing.assert_close(getattr(labels, name), getattr(ref_labels, name), atol=0, rtol=0)
+
+    ids = torch.arange(env.N, device=dev)
+    shuffled = ids[torch.randperm(len(ids), device=dev)]
+    for frames in (motion.clip_start, motion.clip_start + motion.clip_len // 2, motion.clip_end):
+        env.reset(ids, frames)
+        compare()
+        for rows in shuffled.split(optimized.subset_limit):
+            compare(rows)
+    env.reset(ids, motion.clip_start)
+    for _ in range(3):
+        env.step(torch.zeros(env.N, env.J, device=dev))
+        env.f.copy_(torch.minimum(env.f, motion.clip_end - 1))
+    subset = ids[::9].flip(0)
+    support_frames = motion.clip_end.flip(0)[subset] - 1
+    env.reset(subset, support_frames)
+    compare(subset)
+    compare()
+    for count in (1, 31, 32, 33, 65, optimized.subset_limit, optimized.subset_limit + 1):
+        compare(shuffled[:count])
+    assert set(optimized.subsets) == {32, 64, 128, 512}
+
+    # The optimized paired path reuses its gathered worlds, including variable box sizes.
+    data = env.sim.wp_data
+    pose = tuple(wp.to_torch(getattr(data, name)) for name in ("qpos", "qvel", "mocap_pos", "mocap_quat"))
+    snapshots = [t.clone() for t in pose]
+    env.randomize = True
+    torch.manual_seed(17)
+    reference = full_dedup.images(subset, paired=True, with_targets=True)
+    torch.manual_seed(17)
+    actual = optimized.images(subset, paired=True, with_targets=True)
+    for a, b in zip(actual[:3], reference[:3]):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    for field in ("visible", "foreground", "ankle_height", "table_visible"):
+        torch.testing.assert_close(getattr(actual[-1], field), getattr(reference[-1], field), atol=0, rtol=0)
+    _, mirror_targets = full_dedup.raw(subset, mirrored=True, with_targets=True)
+    torch.manual_seed(17)
+    with patch.object(optimized, "_gather_subset", wraps=optimized._gather_subset) as gather:
+        paired = optimized.images(subset, paired=True, with_targets=True, mirror_targets=True)
+    gather.assert_called_once_with(subset)
+    for a, b in zip(paired[:3], reference[:3]):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    torch.testing.assert_close(paired[3], mirror_targets.visible)
+    for a, b in zip(pose, snapshots):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    print(f"{env.N} clips plus live subset reset: BVH {original.rc.bvh_ngeom} -> {optimized.rc.bvh_ngeom} geoms, "
+          f"max clean pixel error {peak:.6g}, identical paired noise and geometry labels")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dedup", action="store_true", help="validate deduplicated depths over the full carry library")
+    args = parser.parse_args()
     check()
     check(mirrored=True)
+    if args.dedup:
+        check_deduplicated()

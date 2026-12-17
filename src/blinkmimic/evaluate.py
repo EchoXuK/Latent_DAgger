@@ -35,8 +35,14 @@ parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dyna
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--online", action="store_true", help="evaluate the online policy stored in a full checkpoint")
 parser.add_argument("--pair_details", action="store_true", help="record first failure frames and raw command saturation")
+parser.add_argument("--eval_branch", choices=("teacher", "live_a", "student"), default="teacher",
+                    help="roll out the frozen teacher, current A policy or deployable B policy")
+parser.add_argument("--eval_steps", type=int, help="evaluate a fixed prefix on clips with at least this many transitions")
+parser.add_argument("--eval_hold", action="store_true", help="hold reference commands for up to 40 control ticks")
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
+if args.eval_steps is not None and args.eval_steps < 1:
+    parser.error("--eval_steps must be positive")
 
 import dataclasses
 import re
@@ -45,16 +51,21 @@ import numpy as np
 import torch
 
 import blinkmimic.networks as networks
-from blinkmimic.box_carry import task_motion, task_robot
+from blinkmimic.box_carry import STAGES, TABLE_HALF_SIZE, box_features, task_motion, task_robot
 from blinkmimic.carry_metrics import CarryStageStats
+from blinkmimic.carry_task import CarryPhysicalStats, CarryStudentTask
+from blinkmimic.cmd_gen import CommandMode
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
-from blinkmimic.mdp import MDP
-from blinkmimic.networks import Policy, evaluation_weights, policy_kwargs
+from blinkmimic.mdp import MDP, unflatten_state
+from blinkmimic.networks import Policy, evaluation_weights, policy_kwargs, run_mlp
 from blinkmimic.robot import RobotSpec, get_robot
 from blinkmimic.rotations import mat_to_quat
-from blinkmimic.tri_latent import BODY, TriLatentPolicy, privileged
+from blinkmimic.tri_latent import (
+    DEPTH_GEOMETRY_METRICS, GEOMETRY_VARIANTS, SHADOW_VERSION, ReconstructionHeads, TriLatentPolicy, command_alignment,
+    depth_geometry_errors, init_depth_gate, step_depth_gate,
+)
 
 
 def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> RobotSpec:
@@ -83,23 +94,47 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
+
+
+def validate_eval_branch(checkpoint):
+    with_commands = checkpoint["args"].get("student_mode") in ("shadow", "alternating")
+    if with_commands and "teacher_pi" not in checkpoint and args.eval_branch != "student":
+        parser.error("this checkpoint only contains the student policy; use --eval_branch student")
+
+
 ck = torch.load(args.ckpt, map_location="cpu", weights_only=False) if args.ckpt else None
+if ck is not None:
+    validate_eval_branch(ck)
 args_file = os.path.join(args.run_dir, "args.json")
 run_args = ck["args"] if ck else {}
 if ck is None and os.path.isfile(args_file):
     with open(args_file) as stream:
         run_args = json.load(stream)
 task = run_args.get("task", "tracking")
+student_branch = args.eval_branch == "student"
+command_run = run_args.get("student_mode") in ("shadow", "alternating")
+if (args.eval_branch != "teacher" or args.eval_hold) and not command_run:
+    parser.error("--eval_branch live_a/student and --eval_hold require a latent-B checkpoint or run")
 robot = task_robot(args.robot, task)
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = task_motion(task, args.motion_dir or run_args.get("motion_dir"), robot, kin, dev)
+cmd_dim = int(run_args.get("cmd_dim", 7))
+motion = task_motion(task, args.motion_dir or run_args.get("motion_dir"), robot, kin, dev,
+                     with_commands=command_run, cmd_dim=cmd_dim)
+# Keep the default RewardCfg for comparable Model A/B norm_return. Training ep_ret_norm
+# uses the training reward weights and can have a different normalization.
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
-C = len(motion.names)
+selected_clips = torch.arange(len(motion.names), device=dev)
+if args.eval_steps is not None:
+    selected_clips = selected_clips[motion.clip_len > args.eval_steps]
+    if not len(selected_clips):
+        parser.error("no clips have enough transitions for --eval_steps")
+clip_names = [motion.names[i] for i in selected_clips.tolist()]
+C = len(clip_names)
 N = C * args.repeats
-clip_of = torch.arange(N, device=dev) % C
+clip_of = selected_clips.repeat(args.repeats)
 
 
 @torch.no_grad()
@@ -108,13 +143,41 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     K, Hh = a_["goal_frames"], a_["hist"]
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
+    with_commands = a_.get("student_mode") in ("shadow", "alternating")
+    open_loop = with_commands and args.eval_branch == "teacher"
+    physical = CarryPhysicalStats(CarryStudentTask(mdp, robot.joint_names), clip_of) if student_branch and with_commands else None
     if camera is not None:
-        pi = TriLatentPolicy(Hh, a_.get("tri_variant", "original")).to(dev)
+        policy_commands = with_commands and not open_loop
+        eval_cmd_dim = int(a_.get("cmd_dim", 7))
+        pi = TriLatentPolicy(Hh, a_.get("tri_variant", "original"), with_commands=policy_commands,
+                             predict_rel_root=policy_commands and a_.get("predict_rel_root", False),
+                             cmd_dim=eval_cmd_dim if policy_commands else 7).to(dev)
     else:
         pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                     dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    pi.load_state_dict(evaluation_weights(ck, args.online))
+    pi.load_state_dict(ck["teacher_pi"] if open_loop else evaluation_weights(ck, args.online))
     pi.eval()
+    if with_commands:
+        stages = torch.tensor([STAGES.index(stage) for stage in motion.stages], device=dev)[clip_of]
+        modes_seen = torch.zeros((N, len(CommandMode)), device=dev, dtype=torch.bool)
+    if open_loop:
+        student = TriLatentPolicy(Hh, a_["tri_variant"], with_commands=True,
+                                  predict_rel_root=a_.get("predict_rel_root", False),
+                                  cmd_dim=int(a_.get("cmd_dim", 7))).to(dev).eval()
+        student.load_state_dict(evaluation_weights(ck, args.online))
+        scale = ck["command_scale"].to(dev)
+        alignment = torch.zeros((len(STAGES), 5), device=dev, dtype=torch.float64)
+    decoders = None
+    if camera is not None and not student_branch and "decoders" in ck and (
+        (open_loop and ck.get("shadow_version", 1) >= SHADOW_VERSION) or a_.get("tri_variant") in GEOMETRY_VARIANTS
+    ):
+        has_command_aux = any(key.startswith("cmd_aux_head.") for key in ck["decoders"])
+        decoders = ReconstructionHeads(Hh, a_["tri_variant"], with_commands=has_command_aux,
+                                       cmd_dim=int(a_.get("cmd_dim", 7))).to(dev).eval()
+        decoders.load_state_dict(ck["decoders"])
+        depth_policy = student if open_loop else pi
+        geometry_sum = torch.zeros(len(DEPTH_GEOMETRY_METRICS), device=dev, dtype=torch.float64)
+        geometry_count = torch.zeros_like(geometry_sum)
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
@@ -127,26 +190,58 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     first_failure = torch.full((N,), -1, device=dev, dtype=torch.long) if args.pair_details else None
     first_bits = torch.zeros_like(first_failure) if args.pair_details else None
     hist = None
+    alpha_d = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     box_traj = {"box_pos": [], "box_quat": [], "box_linvel": [], "box_angvel": []} if stage_stats else {}
     step = 0
-    while not bool(env.done_eval.all()):
+    while args.eval_steps is None or step < args.eval_steps:
+        active = ~env.done_eval if physical is None else ~env.done_eval | physical.active
+        if not bool(active.any()):
+            break
         o = env.observe()
         alive = ~env.done_eval.clone()
-        obs = o[:, :BODY] if camera is not None else o
+        obs = o[:, :pi.body_dim] if camera is not None else o
         hist = obs[:, None].expand(-1, Hh, -1) if hist is None else torch.cat((hist[:, 1:], obs[:, None]), 1)
-        goal = motion.goal(env.f, K)
         if camera is None:
-            a = pi(hist, goal)
+            a = pi(hist, motion.goal(env.f, K))
             if args.pair_details and stage_stats is not None:
                 stage_stats.add_commands(slice(None), a, alive)
         else:
-            depth = camera.images()[0]
-            x = privileged(o, goal)
+            images = camera.images(with_targets=decoders is not None)
+            depth = images[0]
+            if student_branch or open_loop:
+                cmd = motion.commands.sample_cmd(env.f, train=False, eval_hold=args.eval_hold)
+                modes_seen |= alive[:, None] & cmd[:, 3:7].bool()
+            if student_branch:
+                if alpha_d is None:
+                    alpha_d = init_depth_gate(cmd)
+                alpha_d = step_depth_gate(alpha_d, cmd)
+            if not student_branch:
+                x = pi.privileged(o, motion.goal(env.f, K))
             a = torch.empty_like(env.a_prev)
             for start in range(0, N, C):
                 sl = slice(start, start + C)
-                a[sl] = pi.eval_action(hist[sl], depth[sl], x[sl], alive[sl], stage_stats, sl, step % 16 == 0)
+                if student_branch:
+                    a[sl] = pi.eval_command_action(hist[sl], depth[sl], cmd[sl], alive[sl], stage_stats, sl, step % 16 == 0,
+                                                   alpha_d=alpha_d[sl])
+                else:
+                    a[sl] = pi.eval_action(hist[sl], depth[sl], x[sl], alive[sl], stage_stats, sl, step % 16 == 0)
+            if open_loop:
+                _, latent, cosine, action, depth_cosine = command_alignment(student, pi, hist, depth, cmd, x, scale,
+                                                                           shared_depth=student.causal_carry)
+                batch_metrics = torch.stack((latent, cosine, action, depth_cosine, torch.ones_like(action)), -1)
+                alignment.index_add_(0, stages, torch.where(alive[:, None], batch_metrics, 0.).double())
+            if decoders is not None:
+                targets = images[-1]
+                state = env.state()
+                box = box_features(state, motion.scene(env.f))
+                pred = run_mlp(decoders.depth_box_head, depth_policy.encode_depth(depth))
+                visible = targets.visible & box[:, 0].bool()
+                error, valid = depth_geometry_errors(pred, box, visible, targets.table_visible, state[0][:, 2],
+                    targets.ankle_height, motion.place_clips[motion.clip_id[env.f]], TABLE_HALF_SIZE[2])
+                valid &= alive[:, None]
+                geometry_sum += torch.where(valid, error, 0.).sum(0, dtype=torch.float64)
+                geometry_count += valid.sum(0)
         step += 1
         if record:
             S = env.state()
@@ -156,6 +251,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 for states, value in zip(box_traj.values(), (S[6], mat_to_quat(S[7]), S[8], S[9])):
                     states.append(value.cpu())
         out = env.step(a)
+        if physical is not None:
+            physical.add(unflatten_state(out["s1"], object_state=True), camera.contacts(), cmd, out["f"])
         if args.pair_details:
             frame = out["f"] + 1 - motion.clip_start[clip_of]
             hit = alive & out["term"]
@@ -177,18 +274,20 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             stage_stats.add(out, alive)
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
     clip_len = motion.clip_len[clip_of]
-    cap = (clip_len - 1).float() * mdp.step_reward_limit(motion.clip_start[clip_of])
+    steps = clip_len - 1 if args.eval_steps is None else (clip_len - 1).clamp_max(args.eval_steps)
+    cap = steps.float() * mdp.step_reward_limit(motion.clip_start[clip_of])
     norm = ret / cap
     norm_c = norm.view(args.repeats, C).mean(0)
     fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
     res = {
+        "reward_cfg": "eval_default",
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / cap.sum()).item(),
         "n_failed": int(env.failed_eval.sum().item()),
         "fail_rate": env.failed_eval.float().mean().item(),
-        "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
-        "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
-        "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
+        "failed": [clip_names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
+        "per_clip": {clip_names[i]: round(norm_c[i].item(), 4) for i in range(C)},
+        "per_clip_fail_rate": {clip_names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
     }
     if args.pair_details:
         res["weights"] = "online" if args.online else "deployed"
@@ -198,14 +297,43 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         if motion.object_state:
             if not torch.equal(first_bits > 0, env.failed_eval):
                 raise RuntimeError("evaluation failure reasons disagree with the official termination")
-            res["first_failure_bits"] = dict(zip(motion.names, first_bits.view(args.repeats, C).T.tolist()))
-        res["first_failure_frames"] = dict(zip(motion.names, first_failure.view(args.repeats, C).T.tolist()))
+            res["first_failure_bits"] = dict(zip(clip_names, first_bits.view(args.repeats, C).T.tolist()))
+        res["first_failure_frames"] = dict(zip(clip_names, first_failure.view(args.repeats, C).T.tolist()))
         if stage_stats is not None:
             exceeded, total = stage_stats.commands.sum(0).tolist()
             res["command_saturation"] = dict(exceeded=exceeded, total=total)
     if stage_stats:
-        res["per_stage"] = stage_stats.summary()
+        res["per_stage"] = stage_stats.summary(clip_ids=selected_clips if args.eval_steps else None, steps=args.eval_steps)
         res.update(n_clips=C, n_rollouts=N, success_rate=1 - res["fail_rate"], iteration=ck["iteration"])
+    if args.eval_steps is not None:
+        res.update(eval_steps=args.eval_steps, eval_branch=args.eval_branch, survival_rate=1 - res["fail_rate"],
+                   excluded_short_clips=[name for name, n in zip(motion.names, motion.clip_len.tolist()) if n <= args.eval_steps])
+    if with_commands:
+        res.update(eval_branch=args.eval_branch, eval_hold=args.eval_hold)
+        for i, stage in enumerate(STAGES):
+            if stage in res["per_stage"]:
+                counts = modes_seen[stages == i].sum(0).tolist()
+                res["per_stage"][stage]["rollouts_by_mode"] = {mode.name: counts[mode] for mode in CommandMode}
+    if physical is not None:
+        res["physical_survival_rate"] = (N - int(physical.failed.sum())) / N
+        if args.eval_steps is None:
+            res["physical_success_count"] = int(physical.completed.sum())
+            res["physical_success_rate"] = res["physical_success_count"] / N
+            for i, stage in enumerate(STAGES):
+                if stage in res["per_stage"]:
+                    row = res["per_stage"][stage]
+                    row["physical_success_count"] = int(physical.completed[stages == i].sum())
+                    row["physical_success_rate"] = row["physical_success_count"] / row["n_rollouts"]
+    if open_loop:
+        def alignment_stats(row):
+            latent, cosine, action, depth_cosine, count = row.tolist()
+            return dict(samples=int(count), latent_loss=latent / count, cosine=cosine / count,
+                        action_rms=(action / count) ** 0.5, depth_cosine=depth_cosine / count) if count else dict(samples=0)
+        res["open_loop"] = alignment_stats(alignment.sum(0))
+        res["open_loop"]["per_stage"] = {stage: alignment_stats(row) for stage, row in zip(STAGES, alignment)}
+    if decoders is not None:
+        res["depth_geometry"] = {key: dict(samples=int(count), mean=error / count if count else None)
+            for key, error, count in zip(DEPTH_GEOMETRY_METRICS, geometry_sum.tolist(), geometry_count.tolist())}
     if record:
         box_data = {}
         if stage_stats:
@@ -213,9 +341,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                         "ref_box_rot": motion.box_rot.cpu().numpy(), "ref_box_linvel": motion.box_lin_vel.cpu().numpy(),
                         "ref_box_angvel": motion.box_ang_vel.cpu().numpy()}
         arrays = {k: torch.stack(v).numpy() for k, v in (traj | box_traj).items()}
-        np.savez_compressed(record, names=np.array(motion.names), **arrays, **box_data,
+        np.savez_compressed(record, names=np.array(clip_names), **arrays, **box_data,
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
-                            clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
+                            clip_start=motion.clip_start[selected_clips].cpu().numpy(),
+                            clip_len=motion.clip_len[selected_clips].cpu().numpy())  # fmt: skip
     return res
 
 
@@ -224,7 +353,7 @@ env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize
 camera = None
 if run_args.get("policy_mode") == "tri_latent":
     from blinkmimic.carry_camera import CarryCamera
-    camera = CarryCamera(env)
+    camera = CarryCamera(env, deduplicate_meshes=run_args.get("render_mesh_dedup") == "on")
 if ck is not None:
     res = evaluate(env, ck, args.record)
     print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
@@ -235,7 +364,11 @@ if ck is not None:
         tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
         json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
     sys.exit(0)
-out_csv = os.path.join(args.run_dir, "eval.csv")
+eval_suffix = (f"_{args.eval_branch}_{args.eval_steps}step" if args.eval_steps is not None
+               else f"_{args.eval_branch}" if args.eval_branch != "teacher" else "")
+if args.eval_hold:
+    eval_suffix += "_hold"
+out_csv = os.path.join(args.run_dir, f"eval{eval_suffix}.csv")
 done = set()
 if os.path.exists(out_csv):
     done = {int(l.split(",")[0]) for l in open(out_csv).read().strip().splitlines()[1:]}
@@ -247,11 +380,12 @@ while True:
     for c in todo:
         it = int(os.path.basename(c)[5:11])
         ck = torch.load(c, map_location="cpu", weights_only=False)
+        validate_eval_branch(ck)
         t0 = time.time()
         res = evaluate(env, ck)
         line = f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{'|'.join(res['failed'])}\n"
         open(out_csv, "a").write(line)
-        json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)
+        json.dump(res, open(c.replace(".pt", f"_eval{eval_suffix}.json"), "w"), indent=1)
         print(f"[eval] it {it} ({ck['wall_time'] / 3600:.2f} h): norm return {res['norm_return']:.4f}, failed {res['n_failed']}/{C} ({time.time() - t0:.0f}s)", flush=True)
         done.add(it)
     if not args.watch:

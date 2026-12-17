@@ -61,6 +61,8 @@ class RewardCfg:
     term_body_pos: float = 0.5
     term_box_pos: float = 0.25
     term_box_ori: float = 0.8
+    w_foot_pos: float = 0.0
+    foot_pos_std: float = 0.09
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -151,11 +153,12 @@ class MDP:
     # ---------------- reward / termination ----------------
     def step_reward_limit(self, f):
         """Per-frame score cap for simulator returns, excluding the imagination-only foot bonus."""
-        if not self.motion.object_state:
-            return MAX_STEP_REWARD
         c = self.cfg
+        limit = MAX_STEP_REWARD + (c.w_foot_pos * CONTROL_DT if len(self.feet) else 0.)
+        if not self.motion.object_state:
+            return limit
         box_weight = c.w_box_pos + c.w_box_ori + c.w_box_linvel + c.w_box_angvel
-        return MAX_STEP_REWARD + CONTROL_DT * box_weight * self.motion.scene(f)[..., 0]
+        return limit + CONTROL_DT * box_weight * self.motion.scene(f)[..., 0]
 
     def _aligned_body_positions(self, p, R, rp, rR, f):
         # Align the reference links to the simulated pelvis XY and relative yaw, retaining reference height.
@@ -164,7 +167,7 @@ class MDP:
         ref_pos = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), self.motion.body_p[f] - rp.unsqueeze(-2))
         return ref_pos, dR
 
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, kinematic_terms: bool = False):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
@@ -176,21 +179,37 @@ class MDP:
         rp, rR = m.root_p[f], m.root_R[f]
         ref_bp, dR = self._aligned_body_positions(p, R, rp, rR, f)
         ref_bR = mm3(dR.unsqueeze(-3), m.body_R[f])
-        body_pos_sq = (ref_bp - bp).square().sum(-1)
+        position_error = ref_bp - bp
+        body_pos_sq = position_error.square().sum(-1)
         e_pos = body_pos_sq.mean(-1)
+        if c.w_foot_pos and len(self.feet):
+            foot_error = position_error[..., self.feet, :]
+            z_error = foot_error[..., 2]
+            offset = getattr(m, "ref_foot_offset", None)
+            if offset is not None:
+                z_error = z_error - offset[f]
+            foot_sq = foot_error[..., :2].square().sum(-1) + z_error.square()
+            e_foot = foot_sq.mean(-1)
+            if c.w_foot_pos > 0 and offset is not None:
+                reward_body_pos_sq = body_pos_sq.clone()
+                reward_body_pos_sq[..., self.feet] = foot_sq
+                e_pos = reward_body_pos_sq.mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
         e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
         e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
         e_rp = ((rp - p) ** 2).sum(-1)
         e_ro = rot_angle_sq(rR, R)
+        root_track = 0.5 * torch.exp(-e_rp / c.root_pos_std**2)
+        body_style = torch.exp(-e_pos / c.body_pos_std**2) + torch.exp(-e_ori / c.body_ori_std**2)
         r_track = (
-            torch.exp(-e_pos / c.body_pos_std**2)
-            + torch.exp(-e_ori / c.body_ori_std**2)
+            body_style
             + torch.exp(-e_lv / c.body_linvel_std**2)
             + torch.exp(-e_av / c.body_angvel_std**2)
-            + 0.5 * torch.exp(-e_rp / c.root_pos_std**2)
+            + root_track
             + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
         )
+        if c.w_foot_pos and len(self.feet):
+            r_track = r_track + c.w_foot_pos * torch.exp(-e_foot / c.foot_pos_std**2)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
@@ -212,6 +231,8 @@ class MDP:
                 "action_rate": r_rate,
                 "joint_limit": r_lim,
             }
+            if kinematic_terms:
+                detail.update(body_style=body_style * CONTROL_DT, body_p=bp, body_v=bv)
         if m.object_state:
             box_p, box_R, box_v, box_w = S[6:]
             ref_p, ref_R, ref_v, ref_w = m.box_state(f)

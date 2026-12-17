@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Model B · 轨迹跟踪审计</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#142e39;--light:#516972;--rule:#dce4e5;--sea:#007769;--rust:#b44723;--slate:#54798e}
+body{margin:0;font:15px/1.65 system-ui,"Noto Sans CJK SC",sans-serif;color:var(--ink);background:#f4f6f5;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:36px 24px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #bccfd1;padding-bottom:14px}
+a{color:var(--sea);text-underline-offset:4px}header b,small{font-size:12px;letter-spacing:.08em}
+h1{font-size:clamp(25px,3vw,36px);letter-spacing:-.03em;line-height:1.35;margin:24px 0 8px}
+h2{font-size:19px;margin:0 0 5px}p{margin:6px 0 12px;color:var(--light)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:22px 0 16px}
+section,article{background:white;padding:23px;border:1px solid var(--rule);border-radius:12px;min-width:0}
+section{margin-bottom:16px}strong{color:var(--sea)}.bars{margin:20px 0}
+.line{display:grid;grid-template-columns:100px auto 88px;align-items:center;gap:12px;margin:11px 0;font-size:14px}
+.rail{height:13px;background:#edf1f1;border-radius:3px;overflow:hidden}
+.fill{height:100%;background:var(--slate);border-radius:3px}
+.val{text-align:right} .note{font-size:13px;margin-bottom:0}
+.choices{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+button,select,input{background:#fff;border:1px solid #bfcccd;border-radius:6px;color:var(--ink);font:inherit;font-size:14px;min-height:36px;padding:5px 11px;max-width:100%}
+button,select{cursor:pointer}button[aria-pressed=true],button:hover{background:var(--ink);color:white;border-color:var(--ink)}
+.table{overflow:auto;max-height:510px}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-size:13px}td,th{padding:9px 11px;border-bottom:1px solid var(--rule)}
+th{background:#f0f4f4;position:sticky;top:0}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
+.bad{color:var(--rust)}.good{color:var(--sea);font-weight:650}
+tr:hover{background:#f1f8f6}#summary{font-weight:600;font-size:14px}#q{flex:1;min-width:150px}
+footer{font-size:13px;color:var(--light)}
+@media(max-width:780px){main{padding:20px 12px}.grid{grid-template-columns:1fr}section,article{padding:17px}.line{grid-template-columns:92px auto 77px;gap:6px;font-size:13px}header{flex-wrap:wrap}}
+</style>
+<main>
+<header><b>BLINKMIMIC　/　G1　/　MODEL B</b><small>第 7704 轮　·　种子 0　·　2026-12-16</small></header>
+<h1>持箱走得越久，偏离参考路径的风险越高</h1>
+<p>原始全库评估中，物理完成 <b>965 / 1,036</b>，严格跟踪通过 <b>846 / 1,036</b>。190 次严格失败中，125 次来自持箱移动，其中 105 次先触发箱体位置误差超过 25 厘米。</p>
+<div class="grid">
+<article><h2>原始评估 · 持箱严格通过率</h2>
+<p class="note">按参考帧数分组，横条满格为 100%。</p>
+<div id="lengths" class="bars"></div>
+<p class="note">在 111 条超过 500 帧的持箱轨迹中，前 100 步全部通过，片尾仅剩 29 条通过。长片段也更常包含大角度转弯。</p>
+</article>
+<article><h2>全库复测 · 加入转速反馈</h2>
+<p class="note">同一组权重，每组 1,036 条，按轨迹配对并调换试验顺序。</p>
+<div id="pairs" class="bars"></div>
+<p class="note">将指令与对应的 8 帧实测角速度对齐后积分纠偏。严格通过率平均变化 <strong id="gain"></strong>。物理完成分别变化 <span id="phys"></span>。</p>
+</article>
+</div>
+<section>
+<h2>501 条持箱轨迹上的干预对照</h2>
+<p class="note">下图每行均为一次单独复测。末列为通过条数。真值实验只用于定位原因，实测反馈只读取本体和原有指令。</p>
+<div class="choices" id="switch"><button aria-pressed="true" data-key="tracking">严格跟踪</button><button aria-pressed="false" data-key="physical">物理完成</button><button aria-pressed="false" data-key="long_track">长片段严格跟踪</button></div>
+<div id="tests" class="bars"></div>
+<p class="note">40 帧保持只降低前三维速度指令的更新频率。偏差试验只给新增积分器的竖直角速度加 0.02 rad/s。低频指令或测量偏差下，反馈收益明显缩小。</p>
+</section>
+<section>
+<h2>逐条核查</h2>
+<p class="note">首次失败取原始全库评估。后六次取 6849、7276、7704 轮各两次历史复测。最右四列为本次两组全库复测的通过次数，每列满分 2 次。</p>
+<div class="choices">
+<select id="stage" aria-label="任务"><option value="">全部任务</option></select>
+<select id="reason" aria-label="首次失败原因"><option value="fail">全部严格失败</option><option value="">全部结果</option><option value="16">箱体位置</option><option value="32">箱体姿态</option><option value="4">根部位置</option><option value="8">关键身体点</option><option value="0">通过</option></select>
+<select id="group" aria-label="复测分组"><option value="">全部分组</option><option value="long">超过 500 帧</option><option value="stable">后六次均失败</option><option value="win">反馈两次均挽回</option><option value="loss">反馈两次均退步</option></select>
+<input type="search" id="q" placeholder="查找编号或动作名" aria-label="编号或动作名">
+<button id="reset">清除筛选</button>
+</div>
+<p id="summary" aria-live="polite"></p>
+<div class="table">
+<table><thead><tr><th>编号</th><th>动作</th><th>帧数</th><th>原始结果</th><th>首败步</th><th>后六次通过</th><th>基线跟踪</th><th>反馈跟踪</th><th>基线物理</th><th>反馈物理</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+</section>
+<footer>所有轨迹均来自训练库。这里的指令由参考动作生成，尚未验证用户实时指令或实机表现。　<a href="clips.csv">完整清单</a>　<a href="paired.csv">配对区间</a>　<a href="measurements.zip">原始复测数据</a></footer>
+</main>
+<script>
+const clips=__CLIPS__, probes=__PROBES__;
+const byId=id=>document.getElementById(id);
+const names=['接近抬箱','持箱移动','放箱松手','行走','跌倒起身'];
+const reasons={0:'通过',4:'根部位置',8:'关键身体点',16:'箱体位置',32:'箱体姿态'};
+const cases=[['base','学生基线'],['true_rel','真实相对旋转'],['true_z','A 潜变量'],['live_a','两者均用真值'],['xy','位置真值纠偏'],['yaw','航向真值纠偏'],['xy_yaw','位置与航向真值'],['gyro','直接积分'],['sync','对齐后积分'],['sync_bias','对齐加偏差'],['vel40','速度保持 40 帧'],['sync_hold','保持并纠偏']];
+function bar(where,label,n,total,color){
+ const row=document.createElement('div'); row.className='line';
+ const rate=(100*n/total).toFixed(1);
+ row.innerHTML='<span>'+label+'</span><div class="rail"><div class="fill" style="width:'+rate+'%;background:var(--'+color+')"></div></div><span class="val">'+n+' / '+total+'</span>';
+ row.title=rate+'%'; row.setAttribute('aria-label',label+' '+rate+'%');byId(where).append(row);
+}
+let low=0;
+for(const high of [250,500,1000,2000,Infinity]){
+ const data=clips.filter(c=>c[0].startsWith('02')&&c[1]>low&&c[1]<=high);
+ bar('lengths',high===Infinity?'超过 2000 帧':(low+1)+'–'+high+' 帧',data.filter(c=>!c[2]).length,data.length,high<=500?'slate':'rust');low=high;
+}
+const total=i=>clips.reduce((s,c)=>s+c[i],0);
+const signed=n=>n>0?'+'+n:String(n);
+byId('gain').textContent=signed(Number((50*(total(9)+total(10)-total(7)-total(8))/clips.length).toFixed(2)))+' 个百分点';
+byId('phys').textContent=signed(total(13)-total(11))+' 条、'+signed(total(14)-total(12))+' 条';
+for(const [i,label] of ['第一组基线','第一组反馈','第二组基线','第二组反馈'].entries()){
+ const col=[7,9,8,10][i];bar('pairs',label,clips.reduce((s,c)=>s+c[col],0),clips.length,i%2?'sea':'slate');
+}
+function redraw(key){
+ byId('tests').replaceChildren();
+ for(const [id,label] of cases){
+  const x=probes.find(p=>p.mode===id);
+  bar('tests',label,x[key],key==='long_track'?111:501,id==='sync'?'sea':id==='base'?'ink':['vel40','sync_hold','sync_bias'].includes(id)?'rust':'slate');
+ }
+}
+byId('switch').onclick=e=>{
+ if(!e.target.dataset.key)return;
+ for(const b of byId('switch').children)b.setAttribute('aria-pressed',String(b===e.target));
+ redraw(e.target.dataset.key);
+};
+redraw('tracking');
+names.forEach((n,i)=>byId('stage').add(new Option(n,'0'+(i+1))));
+function filterRows(){
+ const reason=byId('reason').value,stage=byId('stage').value,group=byId('group').value,q=byId('q').value.trim().toLowerCase();
+ let count=0,fa=0;
+ const batch=document.createDocumentFragment();
+ clips.forEach((c,i)=>{
+  const [name,len,bits,step,,,late,a,b,f,g,p,r,s,t]=c;
+  if(!name.startsWith(stage)||(reason==='fail'?!bits:reason!==''&&Number(reason)!==bits))return;
+  if(q&&(/^\d+$/.test(q)?String(i)!==q:!name.toLowerCase().includes(q)))return;
+  if(group==='stable'&&late||group==='long'&&len<=500||group==='win'&&(a+b||f+g!==2)||group==='loss'&&(a+b!==2||f+g))return;
+  const tr=document.createElement('tr');
+  [i,name,len,reasons[bits],step<0?'—':step,late,a+b,f+g,p+r,s+t].forEach((v,k)=>{
+   const td=document.createElement('td');td.textContent=v;
+   if(k===3)td.className=bits?'bad':'good';
+   if((k===7||k===9)&&v!==tr.lastChild.textContent*1)td.className=v>Number(tr.lastChild.textContent)?'good':'bad';
+   tr.append(td);
+  });
+  batch.append(tr);count++;fa+=Number(bits!==0);
+ });
+ byId('rows').replaceChildren(batch);
+ byId('summary').textContent='筛选出 '+count+' 条，原始严格失败 '+fa+' 条';
+}
+for(const id of ['stage','reason','group','q'])byId(id).oninput=filterRows;
+byId('reset').onclick=()=>{for(const id of ['stage','reason','group','q'])byId(id).value='';filterRows()};
+filterRows();
+</script>
+</html>

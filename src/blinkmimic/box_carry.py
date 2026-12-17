@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from mjlab.entity import EntityCfg
 
+from .cmd_gen import CommandLib, reference_modes
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec, get_robot
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, yaw_mat
@@ -83,17 +84,19 @@ def scene_entities() -> dict[str, EntityCfg]:
     return {"box": EntityCfg(spec_fn=box), "table1": EntityCfg(spec_fn=table), "table2": EntityCfg(spec_fn=table)}
 
 
-def task_motion(task, motion_dir, robot, kin, device):
+def task_motion(task, motion_dir, robot, kin, device, *, with_commands=False, cmd_dim: int = 7):
     directory = motion_dir or robot.motion_dir
     if task == "box_carry":
-        return CarryMotionLib(directory, kin, device, robot.joint_names)
+        return CarryMotionLib(directory, kin, device, robot.joint_names, with_commands=with_commands, cmd_dim=cmd_dim)
+    if with_commands:
+        raise ValueError("Expert commands require the box_carry task")
     return MotionLib.from_dir(directory, robot, kin, device)
 
 
 class CarryMotionLib(MotionLib):
     object_state = True
 
-    def __init__(self, directory, kin, device, joint_names):
+    def __init__(self, directory, kin, device, joint_names, *, with_commands=False, cmd_dim: int = 7):
         root = Path(directory)
         with (root / "manifest.csv").open(newline="") as manifest:
             rows = [row for row in csv.DictReader(manifest) if row["split"] == "train" and row["stage"] in STAGES]
@@ -102,6 +105,7 @@ class CarryMotionLib(MotionLib):
         joint_order = [OMNICONTACT_JOINTS.index(name) for name in joint_names]
         lo, hi = kin.q_lo.cpu().numpy(), kin.q_hi.cpu().numpy()
         box_states, scenes = [], []
+        mode_ids = []
 
         def load_reference(path):
             row = records[path]
@@ -133,6 +137,8 @@ class CarryMotionLib(MotionLib):
                     box[:, 3] = 1.0
                     half = np.zeros(3, dtype=np.float32)
                     tables = np.zeros((2, 3), dtype=np.float32)
+                if with_commands:
+                    mode_ids.append(torch.from_numpy(reference_modes(row, data, n)))
             if box.shape != (n, 13) or not all(np.isfinite(a).all() for a in (pos, quat, joints, box, half, tables)):
                 raise ValueError(f"Invalid state or scene data in {path}")
             if has_box and (half.shape != (3,) or np.any(half <= 0)):
@@ -144,15 +150,35 @@ class CarryMotionLib(MotionLib):
 
         super().__init__(list(records), kin, device, load_reference)
         self.stages = [row["stage"] for row in records.values()]
+        self.clip_stage = torch.tensor([STAGES.index(stage) for stage in self.stages], device=device)
+        self.place_clips = self.clip_stage == STAGES.index("03_lower_place")
         self.names = [f"{stage}/{name}" for stage, name in zip(self.stages, self.names)]
         self.scenes = torch.as_tensor(np.stack(scenes), dtype=torch.float32, device=device)
         box = torch.cat(box_states).to(device)
         self.box_pos, quat, self.box_lin_vel, self.box_ang_vel = box.split((3, 4, 3, 3), -1)
         self.box_rot = quat_to_mat(quat)
+        self.commands = CommandLib(self, torch.cat(mode_ids), cmd_dim=cmd_dim) if with_commands else None
+        if with_commands:
+            self.recovery_complete = torch.tensor(
+                [(row.get("recovery_complete") or "").strip().lower() == "true" for row in records.values()],
+                device=device,
+            )
 
     def scene(self, f):
         """Per-clip presence, half size and two support centers."""
         return self.scenes[self.clip_id[f]]
+
+    def walking_clip_indices(self) -> tuple[int, ...]:
+        walking = []
+        for clip, (stage, name) in enumerate(zip(self.stages, self.names)):
+            action = name.casefold().replace("-", "_").replace(" ", "_")
+            if stage == STAGES[3] and "run" not in action and ("walk" in action or "side_step" in action):
+                walking.append(clip)
+        return tuple(walking)
+
+    def running_clip_indices(self) -> tuple[int, ...]:
+        return tuple(clip for clip, (stage, name) in enumerate(zip(self.stages, self.names))
+                     if stage == STAGES[3] and "run" in name.casefold())
 
     def box_state(self, f):
         return self.box_pos[f], self.box_rot[f], self.box_lin_vel[f], self.box_ang_vel[f]

@@ -167,7 +167,10 @@ class WristReplay:
                 target = data["contact"][rows, extra_env[:, None], 2:].float()
         outputs = []
         for j in range(k):
-            state, contact, z = fit.world_step(state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j])
+            if fit.policy.causal_carry:
+                state, contact = fit.world_contact_step(state, actions[:, j], prev[:, j], xi[:, j], scene_aux)
+            else:
+                state, contact, z = fit.world_step(state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j])
             outputs.append(contact[:, 2:])
         aux = F.binary_cross_entropy_with_logits(torch.stack(outputs, 1), target, reduction="none")
         feet = (base_bce[..., :2].sum(-1) * valid).sum()

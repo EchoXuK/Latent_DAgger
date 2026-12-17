@@ -1,6 +1,11 @@
 # Training presets (flags of `python -m blinkmimic.train`). With no flags, train.py is the SuperMimic baseline; every
 # change is a flag, so all methods share simulator, MDP and evaluator.
-BLINKMIMIC_UPDATE="--pi_ema 0.995 --no_sync --fused_adam --compile_more --lr 4e-4 --wm_batches 5 --wm_hidden 1024,1024,1024 --fail_reset 0.3 --contact_reward 0.25 --wm_structured --wm_mirror 0.5 --pi_opt muon --wm_opt muon --pi_ref_skip --wm_only_iters 0 --bin_fix --ref_contact_fix --ckpt_minutes 0 --cuda_graph --graph_early --pi_batch 2048 --pi_lr_mult 4 --lr_decay_ret 0.75 --lr_decay_len 300 --iterations 3500 --ckpt_every 100 --ckpt_light --lr_decay_by 1400"
+BLINKMIMIC_COMMON="--no_sync --fused_adam --compile_more --lr 4e-4 --wm_batches 5 --wm_hidden 1024,1024,1024 --fail_reset 0.3 --wm_structured --wm_mirror 0.5 --pi_opt muon --wm_opt muon --bin_fix --ref_contact_fix --cuda_graph --graph_early --pi_batch 2048 --lr_decay_ret 0.75 --lr_decay_len 300 --ckpt_light --lr_decay_by 1400"
+BLINKMIMIC_UPDATE="$BLINKMIMIC_COMMON --pi_ema 0.995 --contact_reward 0.25 --pi_ref_skip --wm_only_iters 0 --ckpt_minutes 0 --pi_lr_mult 4 --iterations 3500 --ckpt_every 100"
+DIRECT_BODY_COMMON="--fused_rot --policy_mode tri_latent --buffer_steps 320 --actor_updates 1 --critic_cadence actor --wrist_sampling importance --warmup_steps 64 --wm_window 8 --wm_batch 2048 --hist 10 --horizon 32 --depth_chunk 512 --log_every 100"
+DIRECT_BODY="${BLINKMIMIC_UPDATE/--pi_ref_skip/} $DIRECT_BODY_COMMON --tri_variant direct_body --num_envs 3027"
+DIRECT_BODY_CAUSAL="$BLINKMIMIC_COMMON $DIRECT_BODY_COMMON --num_envs 4096 --ckpt_every 100000 --ckpt_minutes 5 --rolling_full"
+P2_COMMAND="${DIRECT_BODY_CAUSAL/--depth_chunk 512/--depth_chunk 4096}"
 declare -A PRESET=(
   # SuperMimic (paper hyperparameters, mjlab reimplementation)
   [supermimic]=""
@@ -13,7 +18,14 @@ declare -A PRESET=(
   [main]="$BLINKMIMIC_UPDATE --fused_rot --collect_graph --reset_masked --eprobe_share 0.15 --eprobe_graph --eprobe_async 20 --eprobe_start 1000 --eprobe_every 125 --eprobe_decay 0.7"
   # Per-world box geometry is set by eager resets. Evaluation runs separately from collection.
   [box_carry]="$BLINKMIMIC_UPDATE --fused_rot"
-  [direct_body]="${BLINKMIMIC_UPDATE/--pi_ref_skip/} --fused_rot --policy_mode tri_latent --tri_variant direct_body --num_envs 3027 --buffer_steps 320 --actor_updates 1 --critic_cadence actor --wrist_sampling importance --warmup_steps 64 --wm_window 8 --wm_batch 2048 --hist 10 --horizon 32 --depth_chunk 512 --log_every 100 --iterations 25176 --ckpt_every 100000 --ckpt_minutes 5 --rolling_full --full_at_updates 8582 18828 25176"
+  [direct_body]="$DIRECT_BODY --iterations 25176 --ckpt_every 100000 --ckpt_minutes 5 --rolling_full --full_at_updates 8582 18828 25176"
+  [direct_body_p0]="$DIRECT_BODY_CAUSAL --tri_variant direct_body_p0"
+  [direct_body_p1]="$DIRECT_BODY_CAUSAL --tri_variant direct_body_p1"
+  [direct_body_p2]="$DIRECT_BODY_CAUSAL --tri_variant direct_body_p2"
+  [shadow]="${DIRECT_BODY/--ckpt_light/} --student_mode shadow --pi_ema 0 --num_envs 4096 --iterations 500 --log_every 25 --lr_decay_by 0 --lr_decay_ret 0 --pi_lr_mult 1"
+  [shadow_p2]="$P2_COMMAND --task box_carry --tri_variant direct_body_p2 --student_mode shadow --teacher_ckpt logs/direct_body_p2_2h_s0/last.pt --stage1_wm_updates 0 --cmd_lr 3e-4 --cmd_lr_min 6e-5 --cmd_action_weight 8.0 --pi_ema 0 --eprobe_share 0 --iterations 1500 --log_every 25 --lr_decay_by 0 --lr_decay_ret 0 --pi_lr_mult 1 --render_reset_subset on"
+  [alternating]="${DIRECT_BODY/--ckpt_light/} --student_mode alternating --num_envs 4096 --iterations 6000 --log_every 100 --lr_decay_by 0 --lr_decay_ret 0 --pi_lr_mult 0.5"
+  [alternating_p2]="$P2_COMMAND --task box_carry --tri_variant direct_body_p2 --student_mode alternating --teacher_ckpt logs/direct_body_p2_2h_s0/last.pt --cmd_dim 10 --predict_rel_root --student_reward_blend 0.15 --student_track_term --stage1_wm_updates 0 --cmd_lr 3e-4 --cmd_lr_min 6e-5 --cmd_action_weight 8.0 --stage1_5_iters 100 --pi_lr 8e-5 --pi_warmup_iters 100 --anchor_weight 0.2 --dagger_weight 0.30 --stage3_dagger_weight 0.15 --tracking_gate_min 0.70 --stage2_cmd_bptt_lr 0.0 --gate_chunk_envs 512 --render_mesh_dedup on --render_reset_subset on --pi_ema 0.995 --eprobe_share 0 --iterations 6000 --lr_decay_by 0 --lr_decay_ret 0"
   [tri_latent]="--num_envs 1024 --buffer_steps 1000 --hist 10 --pi_batch 1024 --wm_hidden 1024,1024,1024 --wm_structured --bin_fix --fail_reset 0.3 --contact_reward 0.25 --ref_contact_fix --no_sync --fused_adam --fused_rot --compile_more --cuda_graph --graph_early --iterations 8000 --ckpt_every 2000 --ckpt_minutes 10"
 )
-unset BLINKMIMIC_UPDATE
+unset BLINKMIMIC_COMMON BLINKMIMIC_UPDATE DIRECT_BODY_COMMON DIRECT_BODY DIRECT_BODY_CAUSAL P2_COMMAND
