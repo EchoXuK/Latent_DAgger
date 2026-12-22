@@ -1,0 +1,6 @@
+{
+  "input_checkpoint": "teacher_joint16_s0/full_I008000.pt",
+  "input_sha256": "5fa9c8144a44b26d9b343846408e70f1fb744221a5c6d8af5afe3f67d5d8ed38",
+  "weights_sha256": "be2398155f004ce1ce446d2f980af9884c6e58c1d67221e1b49160e926caeb9e",
+  "evaluation_prefix": "teacher_joint16_eval/joint16_8000"
+}

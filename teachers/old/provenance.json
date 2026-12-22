@@ -1,0 +1,6 @@
+{
+  "input_checkpoint": "direct_body_p2_deploy_s0/last.pt",
+  "input_sha256": "025ae8c6ef78883481aa791f6261efd27d9f5a00f8e0e0c34f48e2871429c241",
+  "weights_sha256": "81fc8230f266caf5a1da4df0809403351d53672cbba68ec45706f3aea0db34c9",
+  "evaluation_prefix": "stage2a_teacher_eval/teacher_a8000"
+}

@@ -1,0 +1,6 @@
+{
+  "input_checkpoint": "stage2a_teacher_s0_v3a/full_I003500.pt",
+  "input_sha256": "0097f334d0e023891a4cb4f538fb68579f9af87454e1a7643ee9c64423dcc2b5",
+  "weights_sha256": "87745167df497e762f1b4f1f8476500e287ce611d9182bdafa9374af31be399a",
+  "evaluation_prefix": "stage2a_v3a_eval/v3a_3500"
+}
