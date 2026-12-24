@@ -13,6 +13,35 @@ import torch
 import torch.nn as nn
 
 
+@torch.no_grad()
+def masked_step(optimizer, valid):
+    """Skip invalid updates without branching on a device scalar.
+
+    Captured training uses fused Adam. For eager, unfused Adam/Muon preserve
+    the original update arithmetic and restore parameters and moments by mask.
+    """
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            if p.grad is not None:
+                p.grad.copy_(torch.where(valid, p.grad, 0.))
+    if isinstance(optimizer, MuonAdam):
+        optimizer.step(ok=valid)
+    elif optimizer.defaults.get("fused"):
+        optimizer.found_inf = (~valid).float()
+        try:
+            optimizer.step()
+        finally:
+            optimizer.found_inf = None
+    else:
+        params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
+        saved = [(p.clone(), {k: v.clone() for k, v in optimizer.state.get(p, {}).items()}) for p in params]
+        optimizer.step()
+        for p, (old, moments) in zip(params, saved):
+            p.copy_(torch.where(valid, p, old))
+            for key, value in optimizer.state.get(p, {}).items():
+                value.copy_(torch.where(valid.to(value.device), value, moments[key] if key in moments else torch.zeros_like(value)))
+
+
 def _linears(m: nn.Module) -> list[nn.Linear]:
     return [x for x in m.modules() if isinstance(x, nn.Linear)]
 
@@ -125,12 +154,7 @@ class MuonAdam:
                 self.muon.step()
                 for t, k in zip(ps + bufs(), keep):
                     t.copy_(torch.where(ok, t, k))
-            assert self.adam.defaults["fused"], "a gated step needs the fused Adam (--fused_adam)"
-            self.adam.found_inf = (~ok).float()  # the fused kernel skips the step and undoes the step count
-            try:
-                self.adam.step()
-            finally:
-                self.adam.found_inf = None
+            masked_step(self.adam, ok)
             return
         if self.capturable:
             self._muon_step_tensor_lr()
@@ -279,3 +303,40 @@ def check():
 
 if __name__ == "__main__":
     raise SystemExit(0 if check() else 1)
+
+
+def clean_rows(x, valid):
+    mask = valid.bool().reshape(*valid.shape, *([1] * (x.ndim - valid.ndim)))
+    return torch.where(mask, x, x.new_zeros(()))
+
+
+def clean_state(state, valid):
+    if torch.is_tensor(state):
+        return clean_rows(state, valid)
+    return tuple(torch.where(valid[..., None, None], x, torch.eye(3, device=x.device, dtype=x.dtype))
+                 if i in (1, 7) else clean_rows(x, valid) for i, x in enumerate(state))
+
+
+class StatsTransaction:
+    """Snapshot mutable buffers before forward. Roll back rejected candidates in place."""
+    def __init__(self, buffers):
+        self.saved = [(x, x.clone()) for x in buffers]
+
+    def finite(self):
+        return torch.stack([x.isfinite().all() for x, _ in self.saved]).all()
+
+    @torch.no_grad()
+    def commit(self, ok):
+        for x, old in self.saved:
+            x.copy_(torch.where(ok, x, old))
+
+
+@torch.no_grad()
+def gated_ema(average, live, decay, ok):
+    ema_steps = average.n_averaged
+    first = ema_steps == 0
+    for dest, src in zip((*average.module.parameters(), *average.module.buffers()),
+                         (*live.parameters(), *live.buffers()), strict=True):
+        candidate = torch.where(first, src, dest.lerp(src, 1 - decay)) if src.is_floating_point() else src
+        dest.copy_(torch.where(ok, candidate, dest))
+    ema_steps.add_(ok.long())

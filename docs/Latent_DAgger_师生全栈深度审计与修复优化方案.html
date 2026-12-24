@@ -1,0 +1,2298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="BlinkMimic – Latent DAgger 面向宇树 Unitree G1 人形机器人全身控制与视觉运动蒸馏的师生全栈深度审计与修复优化方案（Antigravity × Codex gpt-6.3-astra max 交替四轮交叉证伪收敛版）。">
+<title>BlinkMimic · Latent DAgger 师生全栈深度审计与修复优化方案</title>
+<style>
+:root {
+  --paper: #f7f5ee;
+  --paper-2: #efede4;
+  --card: #fffefa;
+  --ink: #193c35;
+  --ink-deep: #112a25;
+  --muted: #4a645d;
+  --soft: #647b74;
+  --line: #d4dcd4;
+  --line-strong: #b5c3bc;
+  --green: #146c60;
+  --green-tint: #eaf3ef;
+  --accent: #b55236;
+  --accent-tint: #faf0ec;
+  --amber: #8c6223;
+  --amber-tint: #f8f2e4;
+  --slate: #3b5978;
+  --slate-tint: #edf2f7;
+  --serif: "Noto Serif CJK SC", "Songti SC", "STSong", Georgia, serif;
+  --sans: "Source Sans 3", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: "IBM Plex Mono", "Geist Mono", "DejaVu Sans Mono", monospace;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 15.5px/1.80 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--green); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+a:hover { color: var(--accent); }
+a:focus-visible, summary:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skip {
+  position: absolute;
+  top: -100px;
+  left: 12px;
+  padding: 8px 14px;
+  background: var(--card);
+  border: 1px solid var(--green);
+  z-index: 20;
+  font-weight: 600;
+}
+.skip:focus { top: 12px; }
+
+/* Masthead */
+.mast {
+  background: var(--ink-deep);
+  color: #edf5ef;
+  border-bottom: 5px solid #c39158;
+}
+.mast-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 32px 36px 36px;
+}
+.topline {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #35574f;
+  font: 600 12px/1.5 var(--mono);
+  letter-spacing: 0.08em;
+  color: #b7d2c6;
+  text-transform: uppercase;
+}
+.mast h1 {
+  font-family: var(--serif);
+  font-size: clamp(27px, 3.8vw, 44px);
+  font-weight: 700;
+  line-height: 1.24;
+  letter-spacing: -0.02em;
+  margin: 20px 0 12px;
+  color: #f8f7ef;
+}
+.mast h1 span { color: #e8b89a; }
+.mast .subtitle {
+  max-width: 92ch;
+  margin: 0 0 24px;
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: #cfe0d7;
+}
+.mast .subtitle .m { font-family: 'Cambria Math', 'STIX Two Math', Georgia, serif; font-style: italic; white-space: nowrap; }
+.m sub, .m sup { font-style: normal; font-size: 0.76em; }
+code {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff3dc;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  border-top: 1px solid #35574f;
+  padding-top: 18px;
+}
+.kpi {
+  padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid #2d4e46;
+  border-radius: 6px;
+}
+.kpi b {
+  display: block;
+  font: 600 clamp(20px, 2.1vw, 28px)/1.18 var(--mono);
+  color: #fff3dc;
+  letter-spacing: -0.03em;
+}
+.kpi span {
+  display: block;
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: #bfd4ca;
+}
+
+/* Two-column editorial grid */
+.page-grid {
+  display: grid;
+  grid-template-columns: 228px minmax(0, 1fr);
+  gap: clamp(24px, 3vw, 44px);
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 28px 36px 76px;
+  align-items: start;
+}
+
+/* Sticky TOC Rail */
+.rail {
+  position: sticky;
+  top: 24px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.rail-title {
+  display: block;
+  margin-bottom: 10px;
+  font: 600 11px/1.5 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.rail a {
+  display: block;
+  padding: 7px 10px;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+  text-decoration: none;
+}
+.rail a:hover {
+  background: var(--green-tint);
+  border-left-color: var(--green);
+  color: var(--ink-deep);
+}
+.rail-meta {
+  margin-top: 18px;
+  padding: 12px;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.rail-meta code {
+  font-size: 11px;
+  word-break: break-all;
+}
+
+/* Sections & Typography */
+main { min-width: 0; }
+section.chapter {
+  margin-bottom: 52px;
+  padding-bottom: 40px;
+  border-bottom: 1px solid var(--line);
+}
+section.chapter:last-of-type {
+  border-bottom: none;
+}
+.eyebrow {
+  display: inline-block;
+  font: 600 11px/1.4 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+h2 {
+  font-family: var(--serif);
+  font-size: clamp(22px, 2.5vw, 30px);
+  font-weight: 700;
+  line-height: 1.30;
+  color: var(--ink-deep);
+  margin: 0 0 14px;
+}
+h3 {
+  font-family: var(--serif);
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.38;
+  color: var(--ink-deep);
+  margin: 28px 0 10px;
+}
+h4 {
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  color: var(--ink-deep);
+  margin: 20px 0 8px;
+}
+p { margin: 0 0 14px; }
+ul, ol { margin: 0 0 16px; padding-left: 22px; }
+li { margin-bottom: 6px; }
+
+code {
+  font: 500 13px/1.45 var(--mono);
+  background: var(--paper-2);
+  color: var(--ink-deep);
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+pre {
+  margin: 14px 0 18px;
+  padding: 16px 18px;
+  background: #142824;
+  color: #edf5ef;
+  border: 1px solid #2b4a43;
+  border-radius: 6px;
+  overflow-x: auto;
+  font: 12.8px/1.62 var(--mono);
+}
+pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border: none;
+  font-size: inherit;
+}
+
+/* Badges */
+.badge {
+  display: inline-block;
+  font: 600 11px/1.3 var(--mono);
+  padding: 2px 7px;
+  border-radius: 4px;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+.b-p0 { background: var(--accent-tint); color: var(--accent); border: 1px solid #e0a796; }
+.b-p1 { background: var(--amber-tint); color: var(--amber); border: 1px solid #dcc08e; }
+.b-p2 { background: var(--slate-tint); color: var(--slate); border: 1px solid #b5c7da; }
+.b-ok { background: var(--green-tint); color: var(--green); border: 1px solid #9fcabc; }
+.b-wd { background: var(--paper-2); color: var(--muted); border: 1px solid var(--line-strong); text-decoration: line-through; }
+.b-tag { background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); }
+
+/* Cards, Callouts, Math Boxes */
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  margin: 16px 0 20px;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 16px 18px;
+}
+.card.focal {
+  border-color: var(--accent);
+  background: #fffcfb;
+}
+.card.emerald {
+  border-color: var(--green);
+  background: #fafdfb;
+}
+.card h4 { margin-top: 0; }
+
+.callout {
+  margin: 16px 0 20px;
+  padding: 14px 18px;
+  border-left: 4px solid var(--green);
+  background: var(--green-tint);
+  border-top: 1px solid #cde0d8;
+  border-right: 1px solid #cde0d8;
+  border-bottom: 1px solid #cde0d8;
+  border-radius: 0 6px 6px 0;
+}
+.callout.warn {
+  border-left-color: var(--accent);
+  background: var(--accent-tint);
+  border-top-color: #ebd0c7;
+  border-right-color: #ebd0c7;
+  border-bottom-color: #ebd0c7;
+}
+.callout.amber {
+  border-left-color: var(--amber);
+  background: var(--amber-tint);
+  border-top-color: #e6d5b6;
+  border-right-color: #e6d5b6;
+  border-bottom-color: #e6d5b6;
+}
+.callout-title {
+  display: block;
+  font: 700 13.5px/1.45 var(--sans);
+  margin-bottom: 6px;
+  color: var(--ink-deep);
+}
+
+.math-box {
+  margin: 14px 0 18px;
+  padding: 14px 18px;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  font: 13.5px/1.75 var(--mono);
+  color: var(--ink-deep);
+  overflow-x: auto;
+}
+.math-box .math-label {
+  display: block;
+  font: 600 11px/1.4 var(--mono);
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+/* Tables */
+.table-wrap {
+  margin: 16px 0 22px;
+  overflow-x: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--card);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+th, td {
+  padding: 10px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  background: var(--paper-2);
+  color: var(--ink-deep);
+  font-weight: 700;
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+  border-bottom: 1px solid var(--line-strong);
+}
+tr:last-child td { border-bottom: none; }
+tr.highlight-row td { background: var(--accent-tint); }
+tr.good-row td { background: var(--green-tint); }
+td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+
+/* Figure / SVG frames */
+figure.diagram-frame {
+  margin: 22px 0 26px;
+  padding: 16px;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+}
+figure.diagram-frame svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+figure.diagram-frame figcaption {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+figure.diagram-frame figcaption strong { color: var(--ink-deep); }
+
+/* Diff comparison blocks */
+.diff-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+  margin: 14px 0 20px;
+}
+.diff-col {
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--card);
+  overflow: hidden;
+}
+.diff-head {
+  padding: 8px 12px;
+  font: 600 12px/1.4 var(--mono);
+  border-bottom: 1px solid var(--line);
+}
+.diff-head.before { background: var(--accent-tint); color: var(--accent); }
+.diff-head.after { background: var(--green-tint); color: var(--green); }
+.diff-col pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  font-size: 12.2px;
+}
+
+/* Collapsible details for audit cards */
+details.audit-item {
+  margin: 12px 0;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+details.audit-item[open] {
+  border-color: var(--ink);
+}
+details.audit-item summary {
+  cursor: pointer;
+  padding: 12px 16px;
+  font-weight: 700;
+  font-size: 14.8px;
+  line-height: 1.5;
+  color: var(--ink-deep);
+  background: #fbfaf4;
+  border-radius: 6px;
+  list-style-position: outside;
+}
+details.audit-item[open] summary {
+  border-bottom: 1px solid var(--line);
+  border-radius: 6px 6px 0 0;
+}
+.audit-body {
+  padding: 14px 18px 16px;
+}
+
+footer.doc-footer {
+  margin-top: 48px;
+  padding: 20px 24px;
+  background: var(--paper-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+@media (max-width: 960px) {
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .page-grid { grid-template-columns: 1fr; padding: 20px 18px 56px; }
+  .rail { position: static; margin-bottom: 16px; }
+  .mast-inner { padding: 24px 18px 28px; }
+}
+@media print {
+  body { background: #ffffff; font-size: 12pt; }
+  .rail, .skip { display: none; }
+  .page-grid { display: block; max-width: none; padding: 0; }
+  details.audit-item { break-inside: avoid; }
+  figure.diagram-frame { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main-content">跳至正文内容</a>
+
+<header class="mast">
+  <div class="mast-inner">
+    <div class="topline">
+      <span>BlinkMimic · Latent DAgger Full-Stack Architecture &amp; Math Audit</span>
+      <span>Antigravity × Codex (gpt-6.3-astra · effort=max · 4-Turn Converged) · 2026-12-22</span>
+    </div>
+    <h1>Latent DAgger 师生全栈深度审计与<span>修复优化方案</span></h1>
+    <p class="subtitle">
+      面向宇树 Unitree G1 人形机器人（29 DoF · 50 Hz 控制 / 200 Hz MuJoCo Warp 四子步物理 · 腕部两级限幅 <code>±5 N·m</code>）的全身控制、零指令自稳与视觉搬箱策略蒸馏：覆盖教师与学生 <strong>16模态可微世界模型、共享 Actor、双头 Critic、SHAC/GAE 变长边界、损失校准、奖励课程、因果指令规划、重要性采样与部署门控</strong> 十大子系统源码级证伪与数学重构规范。
+    </p>
+    <div class="kpi-strip">
+      <div class="kpi">
+        <b>96.20% vs 74.23%</b>
+        <span><code>teacher_joint16_2h</code>（15,107 轮 <code>deploy_v1</code> 3×）：严格跟踪 <code>T_A</code> 极高，但物理通过率 <code>P</code> 受困于 <code>02</code>（55.76%）与 <code>loaded05</code>（22.92%）。</span>
+      </div>
+      <div class="kpi">
+        <b>36.82% 重置劫持</b>
+        <span>仅占库 2.8%（30 条）的空手 <code>04_locomotion</code> 吞噬 36.82% 重置预算，单跑步片段占 <code>soft</code> 33.53%，将主任务 <code>02</code> 挤压至 30.24%。</span>
+      </div>
+      <div class="kpi">
+        <b>21 实锤 + 2 证伪</b>
+        <span>跨 <code>src/blinkmimic/</code> 全仓定位 21 项代码与数学缺陷（<code>C1–C11</code> + <code>Q1–Q11</code>，含 7 项 <code>P0</code>），并用不动点与反例撤回 2 项伪问题。</span>
+      </div>
+      <div class="kpi">
+        <b>2.22e-16 精度对齐</b>
+        <span>固定形状变长边界 SHAC/GAE 递推、含 <code>presence</code> 标准化补偿的 Critic 扩维迁移（<code>1.07e-14</code>）与单变量 25 项证伪矩阵全部完成数值验证。</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="page-grid">
+  <nav class="rail" aria-label="文档章节导航">
+    <span class="rail-title">章节导航 · Contents</span>
+    <a href="#ch1">01 · 执行摘要与实验全景</a>
+    <a href="#ch2">02 · 训练范式形式化建模</a>
+    <a href="#ch3">03 · 十大子系统深度审计总表</a>
+    <a href="#ch4">04 · 教师 Joint16-v2 修复方案</a>
+    <a href="#ch5">05 · 学生因果蒸馏与部署优化</a>
+    <a href="#ch6">06 · 逐文件代码重构与迁移契约</a>
+    <a href="#ch7">07 · 四轮对抗演进与否决档案</a>
+    <a href="#ch8">08 · 四阶段路线图与证伪矩阵</a>
+    <a href="#ch9">09 · 全仓源码锚点与术语索引</a>
+    <div class="rail-meta">
+      <strong>审计溯源元数据</strong><br>
+      仓库基线：<code>d264658</code> (+worktree)<br>
+      协作会话：<code>20261222-220217-LatentDAgger师生全栈深度联合审计</code><br>
+      Codex 线程：<code>01a29e0f-651f-7e32-85a5-b7920738d84f</code><br>
+      模型配置：<code>gpt-6.3-astra (max, timeout=3000s)</code>
+    </div>
+  </nav>
+
+  <main id="main-content">
+
+    <!-- ==================== CHAPTER 1 ==================== -->
+    <section class="chapter" id="ch1">
+      <span class="eyebrow">Chapter 01 · Executive Summary &amp; Empirical Panorama</span>
+      <h2>一、执行摘要与历史实验全景复盘</h2>
+
+      <p>
+        <strong>Latent DAgger</strong> 构建于 BlinkMimic、MuJoCo Warp 与 PyTorch 之上，旨在为宇树 Unitree G1（29 DoF）建立一套<strong>“特权教师高精度可微想象控制 → 共享 Actor + 低维潜变量交替在线蒸馏 → 纯本体历史 + 深度视觉 + 因果运动指令真机闭环部署”</strong>的统一学习框架。全系统横跨五大任务域：<code>01_approach_lift</code>（靠近弯腰抬箱）、<code>02_carry_move</code>（持箱行走转向）、<code>03_lower_place</code>（弯腰平稳放箱）、<code>04_locomotion</code>（空手走跑转向）以及 <code>05_zero_stand</code>（含 <code>empty05</code> 空手静站、<code>loaded05</code> 负重静站与任意运动切零自稳定）。
+      </p>
+
+      <div class="callout warn">
+        <span class="callout-title">核心矛盾诊断：为什么教师严格跟踪率高达 96.20%，物理任务通过率却卡在 74.23%（持箱行走 55.76%、负重静站 22.92%）？</span>
+        经对全部代码路径、检查点（<code>teacher_joint16_2h_s0/last.pt</code>、<code>alternating_p2_deploy_b1b2_s0/last.pt</code>）、151 条回放诊断日志及 3,186 条正式评测轨迹的交叉审计，我们证实：<strong>过去一阶段摸索出的“四态/16态联合接触预测 + <code>layer2_structural</code> 结构性动作延迟路由 + 双手抓持保持奖励 M2 + 腕部 PD 力矩护栏”大方向完全正确</strong>，但其真实潜力被<strong>课程重置劫持（<code>C1</code>）、稀疏跳变采样坍缩（<code>C2</code>）、片段终点伪死亡价值混叠（<code>C3</code>）、16模态动力学零空间与预估污染（<code>C4</code>）、延迟动作 Critic 失明（<code>Q3</code>）以及门控/恢复静默覆写（<code>Q1/Q2/Q4</code>）</strong>严重对冲。
+      </div>
+
+      <h3>1.1 关键里程碑实验与五任务严格指标全景对账</h3>
+      <p>
+        下表汇总了从基准教师 Model A（8000 轮）、连续接触改进实验 <code>stage2a_v4a/v4b</code>、手脚联合 16 模态教师 <code>teacher_joint16</code>（8000 轮与 2 小时 15,107 轮）到交替蒸馏学生 <code>alternating_p2_deploy_b1b2</code>（12,500 轮）的同口径量化表现。注意区分旧门控完成率 <code>Legacy Completed</code> 与正式验收统一物理通过率 <code>Unified P</code>（正是这一 35 个百分点的口径鸿沟构成了本审计捕获的 <code>Q2</code> 级门控缺陷）：
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>模型 / 实验检查点</th>
+              <th>核心机制配置</th>
+              <th>评测工况 (N)</th>
+              <th class="num">严格跟踪 T_A</th>
+              <th class="num">统一物理 P</th>
+              <th class="num">联合达标 Y</th>
+              <th class="num">02 持箱 P</th>
+              <th class="num">loaded05 P</th>
+              <th>主导失效机理 / 审计备注</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>direct_body_p2_deploy</code><br><small>基线教师 (8000 it)</small></td>
+              <td><code>layer1_stopgrad</code> · 独立腕二分类 · 无 M2 / 无 PD 护栏</td>
+              <td><code>deploy_v1</code> (3186)</td>
+              <td class="num">94.8%</td>
+              <td class="num">~61.4%</td>
+              <td class="num">~58.1%</td>
+              <td class="num">~39.5%</td>
+              <td class="num">~14.6%</td>
+              <td><code>lag=4</code> 首拍动作梯度切断，腕部高频打满 <code>±5 N·m</code> 弹箱</td>
+            </tr>
+            <tr>
+              <td><code>stage2a_v4a</code><br><small>4态腕联合 + M2 + PD切线尾</small></td>
+              <td><code>layer2_structural</code> · 4态腕 · <code>soft_cap=0.005</code> · <code>pd_tail_cap=8.0</code></td>
+              <td><code>deploy_v1</code> (1062)</td>
+              <td class="num">95.39%</td>
+              <td class="num">76.65%</td>
+              <td class="num">73.16%</td>
+              <td class="num">61.28%</td>
+              <td class="num">31.25%</td>
+              <td><code>02</code> 重置占比正常（<strong>57.58%</strong>），腕部饱和显著下降</td>
+            </tr>
+            <tr>
+              <td><code>teacher_joint16</code><br><small>16模态手脚联合 (8000 it)</small></td>
+              <td><code>wm_joint_contact_modes</code> · <code>joint_importance</code> · <strong>漏设</strong> <code>soft_cap / tail_cap</code></td>
+              <td><code>deploy_v1</code> (3186)</td>
+              <td class="num">95.48%</td>
+              <td class="num">72.91%</td>
+              <td class="num">68.80%</td>
+              <td class="num">53.89%</td>
+              <td class="num">20.83%</td>
+              <td><code>04</code> 劫持 35.21% 重置；事件前 100ms(5ms) 腕饱和 <strong>21.62%(14.22%)</strong></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>teacher_joint16_2h</code></strong><br><small>当前主线教师 (15,107 it)</small></td>
+              <td>16模态 WM · <code>cuda_graph + compile_more</code> · <code>soft_cap=0</code> · <code>tail_cap=0</code></td>
+              <td><code>deploy_v1</code> (3186)</td>
+              <td class="num"><strong>96.20%</strong><br><small>3065/3186</small></td>
+              <td class="num"><strong>74.23%</strong><br><small>2365/3186</small></td>
+              <td class="num"><strong>70.24%</strong><br><small>2238/3186</small></td>
+              <td class="num"><strong>55.76%</strong><br><small>838/1503</small></td>
+              <td class="num"><strong>22.92%</strong><br><small>11/48</small></td>
+              <td>旧门控 <code>02 completed</code> 虚高达 <strong>90.89%</strong>（1366/1503）；<code>04</code> 劫持升至 <strong>36.82%</strong></td>
+            </tr>
+            <tr>
+              <td><code>teacher_joint16_2h</code><br><small>分任务拆解 (15,107 it)</small></td>
+              <td>同上（<code>01 / 03 / 04 / empty05</code> 四组子任务表现）</td>
+              <td><code>deploy_v1</code> (子集)</td>
+              <td class="num">93.4%–100%</td>
+              <td class="num">91.0%–100%</td>
+              <td class="num">48.9%–91.0%</td>
+              <td class="num">—</td>
+              <td class="num">—</td>
+              <td><code>01</code> P=91.03% (426/468)；<code>03</code> P=92.61% (953/1029)；<code>empty05</code> P=100% (48/48)</td>
+            </tr>
+            <tr>
+              <td><code>alternating_p2_deploy_b1b2</code><br><small>旧教师蒸馏学生 (12,500 it)</small></td>
+              <td>Stage 3 · 10D 非因果前视 · <code>l05=0.5/0.5/0.25</code> · 双 AdamW 并发</td>
+              <td>Stage 3 Gate</td>
+              <td class="num">—</td>
+              <td class="num">受限于旧教师</td>
+              <td class="num">受限于前视</td>
+              <td class="num">继承腕脱离</td>
+              <td class="num">需专项权重</td>
+              <td>11/12 共享张量双优化器动量余弦为负；实时/冻结 Actor 潜雅可比漂移 <strong>14.71%</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>1.2 当前“初步觉得可能正确”的四大探索方向科学评估</h3>
+      <div class="card-grid">
+        <div class="card emerald">
+          <h4>1. WM 四态腕部联合接触预测 <span class="badge b-ok">方向正确 · 保留升级</span></h4>
+          <p>相比早期左右腕独立 Bernoulli 乘积 <span class="m">p<sub>L</sub> p<sub>R</sub></span>，四态联合分类显式建模了双掌夹持箱体的力学强耦合（同步受压与同步滑脱），使 <code>teacher_hold_penalty</code> 与学生 <code>carry_task</code> 能直接优化真实联合抓持概率 <span class="m">p<sub>11</sub></span> 与双脱风险 <span class="m">p<sub>00</sub></span>。</p>
+        </div>
+        <div class="card emerald">
+          <h4>2. <code>layer2_structural</code> 动作延迟路由 <span class="badge b-ok">物理严密 · 需补 Critic</span></h4>
+          <p>在 <code>networks.py:85-95</code> 按 <span class="m">α = 1 - lag/4</span> 线性路由 <span class="m">(ã, ã<sub>prev</sub>)</span>，精确反映了 20 ms 控制周期内新旧 PD 目标在 4 个 5 ms 物理子步中的真实占空比。唯一缺口是 <strong>Critic 漏掉了 <code>a_prev</code>（<code>Q3</code>）</strong>，导致 <code>lag=4</code> 边界步价值梯度断流。</p>
+        </div>
+        <div class="card focal">
+          <h4>3. 双手抓持保持奖励 M2 + 腕 PD 护栏 <span class="badge b-p1">机制有效 · 参数/传播受阻</span></h4>
+          <p>M2（<code>0.5 p00 + 0.6(1-p11)</code>）提供了单手失握恢复梯度，但单步满罚 <code>-0.033</code> 仅占想象正奖励上界 <code>0.208</code> 的 15.9%，且未写入真实课程 <code>bin_G</code>；同时 <code>train_teacher_joint16.sh</code> 漏开了 <code>--teacher_pd_tail_cap 8.0</code>，且未迁移至学生阶段（<code>C9</code>）。</p>
+        </div>
+        <div class="card focal">
+          <h4>4. 16模态双手双脚联合接触 WM <span class="badge b-p0">上限更高 · 存在三处实现病灶</span></h4>
+          <p>手脚 16 模态（<code>LF×8 + RF×4 + LW×2 + RW×1</code>）抓住了迈步冲击传导至双掌滑脱的全身耦合动力学，但当前实现受困于：① <code>JointReplay</code> <code>cap=8</code> 稀疏质量泄漏（<code>C2</code>）；② <code>modes.mean(-2)</code> 预估污染与专家不可辨识零空间（<code>C4</code>）；③ 学生双脚奖励仍乘边缘概率（<code>C11</code>）。</p>
+        </div>
+      </div>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 460" role="img" aria-labelledby="arch-overview-title arch-overview-desc">
+          <title id="arch-overview-title">Latent DAgger 师生双策略全栈数据流与 P0/P1 核心审计病灶总览图</title>
+          <desc id="arch-overview-desc">自左向右展示特权教师与16模态世界模型、共享Actor与双头Critic想象优化、以及可部署学生因果指令闭环三大分区，标注C1至C11与Q1至Q11关键缺陷所在的数据流位置。</desc>
+          <defs>
+            <pattern id="arch-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+              <circle cx="10" cy="10" r="0.8" fill="rgba(25,60,53,0.10)"/>
+            </pattern>
+            <marker id="arch-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#4a645d"/>
+            </marker>
+            <marker id="arch-arrow-focal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#b55236"/>
+            </marker>
+            <marker id="arch-arrow-green" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#146c60"/>
+            </marker>
+          </defs>
+
+          <!-- Background -->
+          <rect x="0" y="0" width="1000" height="460" fill="#fffefa"/>
+          <rect x="0" y="0" width="1000" height="460" fill="url(#arch-dots)"/>
+
+          <!-- 3 Architectural Zones (z-order: before arrows and nodes) -->
+          <rect x="24" y="36" width="304" height="396" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="64" y="40" width="224" height="16" rx="2" fill="#fffefa"/>
+          <text x="176" y="52" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.12em">ZONE A · TEACHER &amp; 16-MODE WM</text>
+
+          <rect x="356" y="36" width="288" height="396" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="388" y="40" width="224" height="16" rx="2" fill="#fffefa"/>
+          <text x="500" y="52" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.12em">ZONE B · SHAC H=32 &amp; SHARED ACTOR</text>
+
+          <rect x="672" y="36" width="304" height="396" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="704" y="40" width="240" height="16" rx="2" fill="#fffefa"/>
+          <text x="824" y="52" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.12em">ZONE C · STUDENT B &amp; DEPLOY LOOP</text>
+
+          <!-- Orthogonal Connectors (emitted BEFORE node rects) -->
+          <!-- Node 1 (176,144) -> Node 2 (176,184) vertical -->
+          <line x1="176" y1="144" x2="176" y2="184" stroke="#b55236" stroke-width="1.4" marker-end="url(#arch-arrow-focal)"/>
+          <!-- Node 2 (304,224) -> Node 4 (380,120) two-bend orthogonal r=8 -->
+          <path d="M 304,224 H 332 Q 340,224 340,216 V 128 Q 340,120 348,120 H 380" fill="none" stroke="#b55236" stroke-width="1.4" marker-end="url(#arch-arrow-focal)"/>
+          <!-- Node 3 (304,352) -> Node 5 (380,248) two-bend orthogonal r=8 -->
+          <path d="M 304,352 H 336 Q 344,352 344,344 V 256 Q 344,248 352,248 H 380" fill="none" stroke="#146c60" stroke-width="1.2" marker-end="url(#arch-arrow-green)"/>
+          <!-- Node 5 (500,204) -> Node 4 (500,164) vertical BPTT action -->
+          <line x1="500" y1="204" x2="500" y2="164" stroke="#b55236" stroke-width="1.4" marker-end="url(#arch-arrow-focal)"/>
+          <!-- Node 5 (500,284) -> Node 6 (500,324) vertical gate eval -->
+          <line x1="500" y1="284" x2="500" y2="324" stroke="#4a645d" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arch-arrow)"/>
+          <!-- Node 7 (824,144) -> Node 8 (824,196) vertical causal cmd -->
+          <line x1="824" y1="144" x2="824" y2="196" stroke="#146c60" stroke-width="1.2" marker-end="url(#arch-arrow-green)"/>
+          <!-- Node 8 (696,240) -> Node 5 (620,240) horizontal z_b + hat_rel into Shared Actor -->
+          <line x1="696" y1="240" x2="620" y2="240" stroke="#146c60" stroke-width="1.4" marker-end="url(#arch-arrow-green)"/>
+          <!-- Node 5 (620,264) -> Node 9 (696,356) two-bend orthogonal r=8 deploy action -->
+          <path d="M 620,264 H 652 Q 660,264 660,272 V 348 Q 660,356 668,356 H 696" fill="none" stroke="#4a645d" stroke-width="1.2" marker-end="url(#arch-arrow)"/>
+          <!-- Node 9 (824,392) -> Node 1 (176,76) feedback bottom rail? Keep clean: Node 9 -> Node 6 (620,356) sim/eval feedback -->
+          <line x1="696" y1="372" x2="620" y2="372" stroke="#4a645d" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arch-arrow)"/>
+
+          <!-- Masked Edge Labels (6-10px breathing room) -->
+          <rect x="128" y="156" width="96" height="16" rx="3" fill="#fffefa"/>
+          <text x="176" y="167" fill="#b55236" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">C1/C2 采样失真</text>
+
+          <rect x="448" y="176" width="104" height="16" rx="3" fill="#fffefa"/>
+          <text x="500" y="187" fill="#b55236" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">C3/Q3 边界断梯度</text>
+
+          <rect x="628" y="216" width="64" height="16" rx="3" fill="#fffefa"/>
+          <text x="660" y="227" fill="#146c60" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">z_b + hat_rel</text>
+
+          <!-- 9 Nodes (strictly on 4px grid) -->
+          <!-- Node 1 -->
+          <rect x="48" y="76" width="256" height="68" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="176" y="98" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">课程重置与 JointReplay 缓冲</text>
+          <text x="176" y="116" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">6784 Bins · M=8192 → B=2048</text>
+          <text x="176" y="133" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C1] 04劫持36.8% · [C2] cap=8漏84%</text>
+
+          <!-- Node 2 (Focal #1) -->
+          <rect x="48" y="184" width="256" height="84" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.8"/>
+          <text x="176" y="206" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">16模态可微世界模型 (Model A/B)</text>
+          <text x="176" y="224" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">376D → 3×1024 → 16×82D + 16 Logits</text>
+          <text x="176" y="241" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C4] mean16污染 &amp; 13D零空间 · [Q11]</text>
+          <text x="176" y="257" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">layer2_structural 4子步延迟路由</text>
+
+          <!-- Node 3 -->
+          <rect x="48" y="316" width="256" height="76" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="176" y="338" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">特权编码器 &amp; 冻结深度编码器</text>
+          <text x="176" y="356" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">Priv 905D→256D · Depth 18×32→64D</text>
+          <text x="176" y="374" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">Teacher z_a 监督靶 · Student 共享视觉</text>
+
+          <!-- Node 4 (Focal #2) -->
+          <rect x="380" y="76" width="240" height="88" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.8"/>
+          <text x="500" y="98" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">SHAC H=32 想象 &amp; 双头 Critic</text>
+          <text x="500" y="116" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">Critic 1279D/1289D → [256,128]</text>
+          <text x="500" y="133" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C3] 终点d=1坍缩100× · [Q3] 缺a_prev</text>
+          <text x="500" y="149" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">[C6/Q9] 归一化迁移 · [Q5] NaN事务</text>
+
+          <!-- Node 5 -->
+          <rect x="380" y="204" width="240" height="80" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.5"/>
+          <text x="500" y="226" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">师生共享 Actor 主干</text>
+          <text x="500" y="244" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">10×99D + 64D + 256D = 1310D → 29D</text>
+          <text x="500" y="261" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[Q7] 冻结/实时Actor雅可比漂移14.7%</text>
+          <text x="500" y="276" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">[2048, 1024, 512, 256] · MuonAdam</text>
+
+          <!-- Node 6 -->
+          <rect x="380" y="324" width="240" height="68" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="500" y="346" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">交替晋级门控 &amp; 恢复基础设施</text>
+          <text x="500" y="364" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[Q1] long_probe漏路由 · [Q2] P差35%</text>
+          <text x="500" y="380" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[Q4] --resume 静默吞没实验覆盖参数</text>
+
+          <!-- Node 7 -->
+          <rect x="696" y="76" width="256" height="68" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="824" y="98" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">因果指令规划 &amp; 传感器延迟环</text>
+          <text x="824" y="116" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C8] 前视泄漏/五次状态 · [C5] 40ms跳帧</text>
+          <text x="824" y="132" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[Q6] 弯腰航向翻180° · [Q8] 图像时间戳</text>
+
+          <!-- Node 8 -->
+          <rect x="696" y="196" width="256" height="88" rx="6" fill="#fffefa" stroke="#146c60" stroke-width="1.4"/>
+          <text x="824" y="218" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">学生 CmdEncoder &amp; hat_rel 头</text>
+          <text x="824" y="236" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">1004D → 256D z_b · hat_rel 5×6D=30D</text>
+          <text x="824" y="253" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C7-rev] 双AdamW 11/12动量反向互搏</text>
+          <text x="824" y="269" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C9] 学生缺腕部PD切线尾护栏</text>
+
+          <!-- Node 9 -->
+          <rect x="696" y="324" width="256" height="68" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="824" y="346" fill="#112a25" font-size="12.5" font-weight="700" text-anchor="middle">Unitree G1 物理执行与接触环境</text>
+          <text x="824" y="364" fill="#4a645d" font-size="10" font-family="'IBM Plex Mono', monospace" text-anchor="middle">200Hz PD · 腕限幅 ±5 N·m · MuJoCo Warp</text>
+          <text x="824" y="380" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">[C10-rev] 局部安全旁路 · [C11] 桌碰撞0</text>
+        </svg>
+        <figcaption>
+          <strong>图 1 · Latent DAgger 师生双策略全栈计算图与 21 项确认缺陷空间分布</strong>：赤陶色高亮节点（16模态可微世界模型、SHAC <span class="m">H=32</span> 与双头 Critic）是梯度生成与多步想象的核心枢纽；翠绿色节点为师生共享的 1310D Actor 控制底座。图中标注编号与第 3 章审计总表一一对应。
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- ==================== CHAPTER 2 ==================== -->
+    <section class="chapter" id="ch2">
+      <span class="eyebrow">Chapter 02 · Mathematical Formalization of Current Paradigm</span>
+      <h2>二、当前训练范式的严格数学形式化建模</h2>
+
+      <p>
+        在对具体代码缺陷做归因与改造之前，必须精确写出当前仓库（<code>direct_body_p2</code> + <code>wm_joint_contact_modes=True</code> + <code>wm_structured=True</code> + <code>alternating_p2_deploy</code>）在内存与显存中实际运行的数学模型与张量契约。任何忽略半隐式漂移扣除、归一化双路径或延迟动作占空比的“直觉修改”都会破坏现有检查点几何结构。
+      </p>
+
+      <h3>2.1 状态流形、半隐式漂移扣除与 <code>layer2_structural</code> 延迟动力学</h3>
+      <p>
+        携箱系统的完整马尔可夫物理状态元组定义为 10 元流形状态（扁平化存储为 <code>84D</code>，其中四元数占 4D，运行中解包为 <span class="m">3× 3</span> 旋转矩阵）：
+      </p>
+      <div class="math-box">
+        <span class="math-label">流形状态与切空间增量维度（src/blinkmimic/mdp.py:68-106 · networks.py:252-296）</span>
+        S_t = (p_t, R_t, v_t, ω_t, q_t, q̇_t, p_t^box, R_t^box, v_t^box, ω_t^box)<br>
+        • 机器人自由基与关节（扁平 71D / 切空间增量 70D）：p_t ∈ ℝ³, R_t ∈ SO(3), v_t, ω_t ∈ ℝ³, q_t, q̇_t ∈ ℝ²⁹<br>
+        • 箱体刚体状态（扁平 13D / 切空间增量 12D）：p_t^box ∈ ℝ³, R_t^box ∈ SO(3), v_t^box, ω_t^box ∈ ℝ³<br>
+        • 航向不变特征输入：x_inv(S_t) ∈ ℝ⁷¹（以 H_t = yaw_mat(R_t) 投影高度、局部重力、局部线/角速度与关节位姿速度）
+      </div>
+
+      <p>
+        在 50 Hz 控制周期（<span class="m">Δ t = 0.02 s</span>）内，底层 MuJoCo Warp 执行 4 个 5 ms 物理子步（<span class="m">δ t = 0.005 s</span>）。当模拟器抽样整局动作延迟 <span class="m">lag ∈ {0, 1, 2, 3, 4}</span> 子步（存于模拟上下文 <span class="m">ξ ∈ ℝ<sup>222</sup></span> 的切片 <code>[216:217]</code>）时，前 <span class="m">lag</span> 个子步继续执行上一拍动作 <span class="m">a<sub>t-1</sub></span>，后 <span class="m">4 - lag</span> 个子步执行当前动作 <span class="m">a<sub>t</sub></span>。<code>networks.py:85-95</code> 的 <code>layer2_structural</code> 将该物理机制编码为无梯度截断的分段线性输入路由：
+      </p>
+      <div class="math-box">
+        <span class="math-label">结构性动作延迟路由与半隐式积分（src/blinkmimic/networks.py:85-95, 266-280, 415-439）</span>
+        α(ξ) = clamp(1 − lag(ξ) / 4, 0, 1),   a_dyn = α a_t + (1 − α) a_{t−1},   a_prev,dyn = a_{t−1}   (当 lag = 0 时退化为 a_prev,dyn = a_t)<br>
+        半隐式漂移权重 DRIFT_W = (4 + 1) / (2 × 4) = 0.625：<br>
+        p_{t+1} = p_t + Δt · [ (1 − 0.625) v_t + 0.625 v_{t+1} ] + H_t Δp_res,   R_{t+1} = R_t · Exp( Δt · [(1 − 0.625) ω_b,t + 0.625 ω_b,t+1] + Δθ_res )<br>
+        q_{t+1} = q_t + Δt · [ (1 − 0.625) q̇_t + 0.625 q̇_{t+1} ] + Δq_res   （箱体 p^box, R^box 同理，按 present ∈ {0,1} 掩码）
+      </div>
+
+      <h3>2.2 16模态手脚联合接触混合世界模型（Joint16）</h3>
+      <p>
+        启用 <code>--wm_joint_contact_modes</code> 后，世界模型将左脚（<code>LF</code>，位权 8）、右脚（<code>RF</code>，位权 4）、左腕（<code>LW</code>，位权 2）、右腕（<code>RW</code>，位权 1）的接触布尔态编码为联合模态索引 <span class="m">m = 8 c<sub>LF</sub> + 4 c<sub>RF</sub> + 2 c<sub>LW</sub> + c<sub>RW</sub> ∈ {0, …, 15}</span>。主干 MLP <span class="m">F_ϑ</span> 接收归一化后的 <code>376D</code> 特征，输出隐藏表征 <span class="m">h<sub>t</sub> ∈ ℝ<sup>1024</sup></span> 与 16 组归一化切空间专家增量 <span class="m">δ<sub>t,m</sub> ∈ ℝ<sup>82</sup></span>（<code>dynamics_head.weight</code> 形状为 <code>[1312, 1024]</code>）：
+      </p>
+      <div class="math-box">
+        <span class="math-label">当前 16 模态前向两步计算图（src/blinkmimic/networks.py:348-365, 383-400）</span>
+        1. 均匀算术均值预估：δ̄_t = (1/16) Σ_{m=0}^{15} δ_{t,m},   S_prov = Integrate(S_t, Unnorm(δ̄_t), scene)<br>
+        2. 预估掌箱运动学几何：g_t = wrist_geometry(detach(S_prov), scene) ∈ ℝ¹⁸   （空手 scene[0]=0 时显式置零）<br>
+        3. 掩码接触门控与物理混合：l_t = mask_unboxed( W_ψ([h_t, g_t]) ) ∈ ℝ¹⁶,   p_t = softmax(l_t),   δ_t = Σ_{m=0}^{15} p_{t,m} δ_{t,m}<br>
+        4. 最终下一拍状态积分（从原始 S_t 出发，绝不从 S_prov 二次积分）：S_{t+1} = Integrate(S_t, Unnorm(δ_t), scene)
+      </div>
+
+      <h3>2.3 师生三潜变量共享 Actor 与四阶段交替 Latent DAgger</h3>
+      <p>
+        教师（Model A）与学生（Model B）严格共享同一个高容量控制头 <span class="m">A<sub>ω</sub>: ℝ<sup>1310</sup> → ℝ<sup>29</sup></span>（隐藏层 <code>[2048, 1024, 512, 256]</code>）与冻结深度编码器 <span class="m">E<sub>depth</sub>: ℝ<sup>18× 32</sup> → ℝ<sup>64</sup></span>（经 <code>LayerNorm + tanh</code>）。两者的唯一差异在于<strong>特权潜变量 <span class="m">z<sub>a</sub> ∈ ℝ<sup>256</sup></span> 与历史相对根旋转 <span class="m">10× 6D</span> 的替换方式</strong>：
+      </p>
+      <ul>
+        <li><strong>教师路径（Model A）</strong>：读取真实 10 帧含相对根旋转历史 <span class="m">o<sup>hist,A</sup><sub>t</sub> ∈ ℝ<sup>10× 99</sup></span>、特权丢弃门控深度 <span class="m">z<sub>d</sub><sup>A</sup></span> 以及由当前箱体载荷（24D）+ 未来 10 帧参考轨迹（881D）编码的特权潜变量 <span class="m">z<sub>a</sub> = tanh(LN(E<sub>priv</sub>(x<sub>priv</sub>))) ∈ ℝ<sup>256</sup></span>。</li>
+        <li><strong>学生路径（Model B）</strong>：仅读取可部署 10 帧纯本体历史 <span class="m">o<sup>body</sup><sub>t</sub> ∈ ℝ<sup>10× 93</sup></span>、<code>FREE_MOVE</code> 斜坡门控深度 <span class="m">z̃<sub>d</sub><sup>B</sup> = α<sub>d</sub> z<sub>d</sub></span> 与低维指令 <span class="m">c<sub>t</sub> ∈ ℝ<sup>10 (或 7)</sup></span>，由命令编码器生成 <span class="m">z<sub>b</sub> = tanh(LN(E<sub>θ</sub>(c<sub>t</sub>, o<sup>body</sup><sub>t</sub>, sg(z̃<sub>d</sub><sup>B</sup>)))) ∈ ℝ<sup>256</sup></span>；再由辅助残差头 <span class="m">H<sub>φ</sub>(o<sup>body</sup><sub>t,-1</sub>, sg(z<sub>b</sub>)) ∈ ℝ<sup>5× 6</sup></span> 重建最近 5 帧相对根旋转（前 5 帧填单位旋转 <span class="m">I<sub>6D</sub></span>），拼回 <code>1310D</code> 送入共享 <span class="m">A<sub>ω</sub></span>。</li>
+        <li><strong>四阶段交替演进（<code>alternating.py</code>）</strong>：<strong>Stage 1</strong>（纯教师采集 + 影子拟合 `fit_cmd`）→ <strong>Stage 1.5</strong>（双头 Critic 与 WM 暖启动，启用首档混合）→ <strong>Stage 2 Rung 0..3</strong>（想象/重置学生比例依次按 <code>(0.15,0.05) → (0.30,0.15) → (0.50,0.30) → (0.80,0.60)</code> 爬坡，联合优化学生 RL、想象 `imagined_dagger` 与教师防退化 `anchor_loss`）→ <strong>Stage 3</strong>（100% 学生采集与想象精调，保留 `0.15` 域内 DAgger 权重）。</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>模块 / 张量通道</th>
+              <th>当前维度契约</th>
+              <th>归一化与激活机制</th>
+              <th>优化器归属（Teacher / Student Stage 3）</th>
+              <th>源码权威位置</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>WorldModel</code> 主干输入</td>
+              <td><code>351D</code> + <code>25D</code> = <code>376D</code></td>
+              <td><code>in_norm(351)</code> + 按 <code>present</code> 掩码的 <code>box_norm(24)</code></td>
+              <td><code>opt_wm</code> (MuonAdam)</td>
+              <td><code>networks.py:115-210, 405-426</code></td>
+            </tr>
+            <tr>
+              <td><code>dynamics_head</code> / <code>wrist_head</code></td>
+              <td><code>16×82D=1312D</code> / <code>1042D→16D</code></td>
+              <td><code>out_norm(70)</code> + <code>box_out_norm(12)</code>；无箱屏蔽 12 腕态</td>
+              <td><code>opt_wm</code> (MuonAdam)</td>
+              <td><code>networks.py:348-365</code></td>
+            </tr>
+            <tr>
+              <td><code>priv_encoder</code> (<span class="m">z<sub>a</sub></span>)</td>
+              <td><code>24D + 881D = 905D → 256D</code></td>
+              <td><code>priv_norm(905)</code> 按 <code>present</code> 输出掩码 + <code>LN + tanh</code></td>
+              <td>教师期 <code>opt_wm</code> + 慢速 <code>opt_pi</code>；学生期<strong>冻结</strong></td>
+              <td><code>tri_latent.py:257-284, 331-347</code></td>
+            </tr>
+            <tr>
+              <td><code>cmd_encoder</code> (<span class="m">z<sub>b</sub></span>) + <code>hat_rel</code></td>
+              <td><code>1004D → 256D</code> / <code>349D → 30D</code></td>
+              <td><code>cmd_norm(6或3)</code> + <code>body_norm[:93]</code> + <code>LN + tanh</code>；零初始化残差</td>
+              <td><code>opt_cmd</code> (监督) <strong>与</strong> <code>opt_cmd_rl</code> (BPTT) <strong>双优化器共享</strong></td>
+              <td><code>tri_latent.py:292-301, 351-371</code></td>
+            </tr>
+            <tr>
+              <td>共享 <code>Actor</code> (<span class="m">A<sub>ω</sub></span>)</td>
+              <td><code>990 + 64 + 256 = 1310D → 29D</code></td>
+              <td><code>body_norm(99)</code>；末层权重 <code>×0.01</code> 初始化；部署裁剪 <code>[-20, 20]</code></td>
+              <td><code>opt_pi</code> (MuonAdam + EMA <code>pi_avg</code>)</td>
+              <td><code>tri_latent.py:277-286, 373-402</code></td>
+            </tr>
+            <tr>
+              <td>双头 <code>Critic</code> (<span class="m">V<sub>A</sub>, V<sub>B</sub></span>)</td>
+              <td>教师 <code>1279D</code> / 学生 <code>1289D</code> (<strong>拟扩至 1308/1318D</strong>)</td>
+              <td><code>norm(1279)</code>（<strong>未对无箱掩码</strong>）+ <code>student_cmd_norm(10)</code>；<code>[256,128]</code> ELU</td>
+              <td><code>opt_v</code> (Adam, <code>critic_epochs × minibatches</code>)</td>
+              <td><code>networks.py:613-701</code> · <code>mdp.py:320-335</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== CHAPTER 3 ==================== -->
+    <section class="chapter" id="ch3">
+      <span class="eyebrow">Chapter 03 · Ten-Subsystem Deep Audit Registry</span>
+      <h2>三、十大子系统全量深度审计缺陷总表（21 项实锤缺陷 + 2 项证伪撤回）</h2>
+
+      <p>
+        本章汇总我方与 Codex（<code>gpt-6.3-astra</code>, <code>effort=max</code>）在四轮交替对抗中逐行核验的全部 <strong>23 项审计条目</strong>（初始主张 <code>C1–C12</code> 与深潜补猎新增 <code>Q1–Q11</code>）。其中 <strong>7 项为 <code>P0</code> 级阻断/失真缺陷</strong>，<strong>11 项为 <code>P1</code> 级核心架构/梯度缺陷</strong>，<strong>3 项为 <code>P2</code> 级条件化/开放缺口</strong>，另有 <strong>2 项子推论（<code>C10-1</code> 首拍深度门相位偏移、<code>C7-2</code> <code>hat_rel</code> 一阶动作梯度断路）</strong>经严格数学反例证伪后明确撤回，杜绝无效工程折腾。
+      </p>
+
+      <h3>3.1 全栈审计注册总表（Master Audit Ledger）</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>等级 / 证据</th>
+              <th>所属子系统</th>
+              <th>核心缺陷机制与定量实证</th>
+              <th>精确源码锚点</th>
+              <th>收敛状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="highlight-row">
+              <td><strong><code>C1</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Derivation</span></td>
+              <td>课程重置 / 教师奖励与腕部 PD</td>
+              <td>真实 <code>step_core</code> 与 <code>eprobe</code> 对脱手/腕饱和失明；教师无阶段上限致 2.8% 空手 <code>04</code> 劫持 <strong>36.82%</strong> 重置（<code>02</code> 跌至 30.24%）；漏开 <code>pd_tail_cap=8</code>；三拍失握相关风险未建模。</td>
+              <td><code>env.py:484-535,880-895</code><br><code>teacher_route_a.py:131-209</code><br><code>train_teacher_joint16.sh:18</code></td>
+              <td><span class="badge b-ok">6单变量拆解收敛</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>C2</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>重要性采样 (<code>JointReplay</code>)</td>
+              <td><code>cap=8/M</code> 在稀疏率 <span class="m">ρ&lt;12.5%</span> 时向零跳变窗口倒灌 <strong>&gt;84%–92%</strong> 质量（实测腕事件仅过采样 <code>2.11×</code>）；模态评分呈 <span class="m">√(N<sub>m</sub>)</span> 偏置；物理混合反传破坏接触概率自然校准。</td>
+              <td><code>joint_replay.py:30-48,65-76</code><br><code>tri_training.py:717-769</code><br><code>train.py:1364-1373</code></td>
+              <td><span class="badge b-ok">支撑内封顶+校准验收</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>C3</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>价值边界 / SHAC &amp; GAE</td>
+              <td><code>clip_end</code> 正常耗时终点被置 <code>d=1.0</code> 清零 Bootstrap：恒定站姿 <code>05</code> 上同状态 GAE 目标从 <strong>18.40 坍缩至 0.184（差 100×）</strong>；且 <code>objective.py</code> 固定 <span class="m">γ<sup>H</sup></span> 无法仅靠置零填充修复。</td>
+              <td><code>train.py:1498-1506,1726,1920-1925</code><br><code>objective.py:8-28</code></td>
+              <td><span class="badge b-ok">ACCEPTED (2.22e-16)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C4</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>16模态世界模型 (<code>step_carry</code>)</td>
+              <td>有箱时 <code>modes.mean(-2)</code> 混入范数 <code>31.4</code> 的腾空/单手切片（<code>02</code> 中段 <span class="m">p<sub>11</sub></span> 偏移 <code>0.0578</code>）；混合监督逐样本存在 <span class="m">≥ 13</span> 维代数零空间；WM 训练与 Actor 想象共用 <code>detach_wrist_state</code>。</td>
+              <td><code>networks.py:348-400</code><br><code>tri_training.py:267,383-402</code></td>
+              <td><span class="badge b-ok">无环先验+结构化锚定</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C5</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Derivation</span></td>
+              <td>传感器延迟时序 (<code>deploy_v1</code>)</td>
+              <td>采集/评测启用 <code>DeploySensorBuffer</code>（25% 20ms 本体滞后、3% 丢包、0–3拍深度滞后、35% 保持），想象步却回退零延迟，致 25% 延迟世界首拍发生 <strong><span class="m">o<sub>-1</sub>→ o<sub>1</sub></span> 40ms 历史跳帧</strong>。</td>
+              <td><code>dr.py:381-435</code><br><code>train.py:1737-1766,1839,2325</code><br><code>tri_training.py:430-442</code></td>
+              <td><span class="badge b-ok">ACCEPTED (双态队列)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C6</code></strong></td>
+              <td><span class="badge b-p2">P2</span> <span class="badge b-tag">Proof</span></td>
+              <td>Critic 归一化与旧权重迁移</td>
+              <td><code>Critic.norm</code> 未按 <code>present</code> 隔离箱体 24D 与目标箱体 150D，无箱注入 <code>2.73 std</code> 常数；首层虽可代数吸收，但切换掩码若漏算 <code>presence</code> 自身标准化（<span class="m">μ<sub>p</sub>=0.882,σ<sub>p</sub>=0.323</span>）会产生 <code>86.44</code> 跳变。</td>
+              <td><code>networks.py:26-71,613-701</code><br><code>mdp.py:320-335</code></td>
+              <td><span class="badge b-ok">精确仿射补偿 (2.8e-14)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C7-rev</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>学生 Stage 3 双优化器调度</td>
+              <td><code>opt_cmd</code>（42,100步）与 <code>opt_cmd_rl</code>（5,100步）并发步进共享参数，实测 <strong>11/12 个张量预条件动量方向余弦为负（<code>-0.085 ~ -0.388</code>）</strong>，<code>cmd_ln</code> 二阶矩 RMS 比 <code>2.04–2.10</code>。</td>
+              <td><code>train.py:1034-1051,1988-2035,3385</code></td>
+              <td><span class="badge b-ok">ACCEPTED (同点受控对照)</span></td>
+            </tr>
+            <tr>
+              <td><code>C7-2</code></td>
+              <td><span class="badge b-wd">撤回</span> <span class="badge b-tag">Counterex</span></td>
+              <td><code>hat_rel</code> 动作梯度路径</td>
+              <td>原怀疑 <code>z_b.detach()</code> 切断 <code>action_mse</code> 对 <code>hat_rel</code> 的梯度；CPU 反传证实仅截断 <code>hat_rel→z_b→cmd_encoder</code> 间接项，<code>hat_rel</code> 四参数一阶动作梯度范数 <code>0.44–3.42</code> 完整保留。</td>
+              <td><code>tri_latent.py:121-125,367-371</code></td>
+              <td><span class="badge b-wd">已证伪撤回</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>C8</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Derivation</span></td>
+              <td>学生因果指令与在线监督契约</td>
+              <td>主线默认 100% 依赖未来 <code>4–11</code> 帧非因果参考前视；在线五次斜坡回放仅存限速目标（首步差 <code>1.50 cm</code>）；<code>cmd_norm</code> 在覆盖前仅用教师行更新；在线样本清零 <code>dagger_scale</code> 稀释分母。</td>
+              <td><code>cmd_gen.py:141-182</code> · <code>presets.sh:28</code><br><code>causal_planner.py:95-216</code><br><code>online_cmd.py:23-123</code></td>
+              <td><span class="badge b-ok">统一状态机 Z_t + 资格谓词</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C9</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Derivation</span></td>
+              <td>学生腕部保护与负重静站迁移</td>
+              <td>教师腕部 PD 力矩惩罚被 <code>train.py:327-332</code> 路由拦截无法迁入学生，且当前学生预设 <code>loaded05_*_weight=0</code>（学生已有联合 <span class="m">p<sub>11</sub></span> 持握梯度，缺的是执行器力矩切线尾护栏）。</td>
+              <td><code>train.py:327-332,1425-1477</code><br><code>carry_task.py:168-211,255-261</code></td>
+              <td><span class="badge b-ok">ACCEPTED (独立PD接线)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C10-rev</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>学生世界系终止与安全旁路</td>
+              <td>默认开启世界系 <code>e_root_pos &gt; 0.5m</code> 误杀无里程计速度跟随；而现有 <code>local</code> 终止漏掉关键体约束，且 <code>stop_active/ramp_active</code> 会把整个 <code>tracking</code> 清零旁路安全保护。</td>
+              <td><code>carry_task.py:95-127</code><br><code>train.py:1466-1490</code></td>
+              <td><span class="badge b-ok">平移不变局部安全约束</span></td>
+            </tr>
+            <tr>
+              <td><code>C10-1</code></td>
+              <td><span class="badge b-wd">撤回</span> <span class="badge b-tag">Fixed-Pt</span></td>
+              <td>首拍 <code>depth_gate</code> 双步进</td>
+              <td><code>evaluate / carry_gate / deploy_gate</code> 首拍多调一次 <code>step_depth_gate</code>，但对所有合法 one-hot 模式恒有 <span class="m">step(init(c),c) ≡ init(c)</span>（最大差 <code>0</code>），不产生首拍相位偏移。</td>
+              <td><code>tri_latent.py:81-90</code></td>
+              <td><span class="badge b-wd">不动点证伪撤回</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>C11</code></strong></td>
+              <td><span class="badge b-p2">P2</span> <span class="badge b-tag">Proof</span></td>
+              <td>双脚联合接触概率与桌板碰撞</td>
+              <td>Joint16 下学生静站仍用边缘乘积 <span class="m">p<sub>LF</sub>p<sub>RF</sub></span> 而非联合概率 <span class="m">∑<sub>m=12</sub><sup>15</sup> p<sub>m</sub></span>；机器人 <code>(2,5)</code> 与桌板 <code>(8,4)</code> 位交集为 0 物理不碰撞，评测中 <strong>695/3186</strong> 回合穿透代理柱（<code>02</code> 占 467）。</td>
+              <td><code>networks.py:334-346</code><br><code>carry_task.py:220,233</code><br><code>box_carry.py:123-167</code></td>
+              <td><span class="badge b-ok">ACCEPTED</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>Q1</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>全量门控 (<code>CarryGateProbe</code>)</td>
+              <td><code>long_probe</code> 新建子探针时遗漏 <code>dynamics_actions=self.dynamics_actions</code>，使最长 32 条 <code>02</code> 片段想象退回 <code>(action, previous)</code>（单拍腕角速度中位偏差 <code>0.353 rad/s</code>），污染 Rung 3 晋级。</td>
+              <td><code>carry_gate.py:276,285,319-329</code><br><code>train.py:2573-2575</code></td>
+              <td><span class="badge b-ok">ACCEPTED (立即修复)</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>Q2</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>晋级门控 vs 正式评测口径</td>
+              <td>Stage 2 Rung 3 <code>physical_success &gt;= 0.85</code> 读取旧 <code>completed</code>（<code>15107</code> 教师在 <code>02</code> 为 <strong>90.89%</strong> = 1366/1503），而正式验收统一 <code>P</code> 仅为 <strong>55.76%</strong>（838/1503），造成 35 个百分点虚假达标。</td>
+              <td><code>carry_gate.py:398,470</code><br><code>alternating.py:288</code><br><code>carry_task.py:855-870</code></td>
+              <td><span class="badge b-ok">ACCEPTED (同轨双计)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q3</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>Critic 状态完备性 (<code>a_prev</code>)</td>
+              <td>Critic 缺失 29D <code>a_prev</code>：在 <code>lag=4</code> 下仅改 <code>a_prev</code> 1 单位即令下一拍腕速度变 <code>0.869 rad/s</code> 而价值输出全同；更使边界步动作 <span class="m">a<sub>L<sub>b</sub>-1</sub></span> 的未来物理执行价值梯度严格为 0。</td>
+              <td><code>mdp.py:223,320-335</code><br><code>train.py:1521,1950-1956</code></td>
+              <td><span class="badge b-ok">ACCEPTED (+29D 扩维)</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>Q4</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>恢复基础设施 (<code>--resume</code>)</td>
+              <td><code>train.py:515-530</code> 无条件用检查点 <code>prior</code> 覆盖 CLI 传入的 <code>reset_soft_bin_cap / teacher_pd_tail_cap</code>；<code>train.sh</code> 合并三源参数后无法识别用户显式零值覆盖，且漏掉多项在线参数。</td>
+              <td><code>train.py:509-544</code><br><code>scripts/train.sh:57-104,137-159</code></td>
+              <td><span class="badge b-ok">四源优先级配置协议</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q5</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>数值安全与 CUDA Graph 事务</td>
+              <td>无效行含 NaN 时末端 <code>torch.where(valid, x^2, 0)</code> 反向仍产 <code>0*NaN=NaN</code>；WM <code>z_mean</code> 与 Critic <code>norm</code> 早于反向写入，WM/Critic 无 <code>ok=finite</code> 门控，异常步 EMA 仍递增计数。</td>
+              <td><code>tri_training.py:535-553,802-808</code><br><code>train.py:1508-1512,2036-2121,3395</code><br><code>optim.py:17-40,139-165</code></td>
+              <td><span class="badge b-ok">预清洗+事务提交契约</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q6</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>高俯仰航向坐标系连续性</td>
+              <td><code>03</code> 弯腰段 470 帧离线连续航向与学生奖励 <code>yaw_mat</code> 夹角 <strong>&gt;90°</strong>；而单帧 <code>safe_yaw_mat</code> 在纯俯仰 <span class="m">cos θ: -0.249→ -0.251</span> 处发生 <strong>180° 瞬时翻转跳变</strong>。</td>
+              <td><code>rotations.py:120-161</code><br><code>cmd_gen.py:141-147</code><br><code>carry_task.py:176-179,241-246</code></td>
+              <td><span class="badge b-ok">有记忆滞回因果航向</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q7</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Derivation</span></td>
+              <td>蒸馏冻结/实时 Actor 雅可比漂移</td>
+              <td><code>fit_cmd</code> 用冻结 <code>teacher.actor</code> 算学生动作，部署用 RL 更新后的 <code>policy.actor</code>；<code>B1B2</code> 实测末 256 维潜变量雅可比相对 Frobenius 漂移达 <strong>14.71%</strong>。</td>
+              <td><code>tri_training.py:584-600</code><br><code>tri_latent.py:110-131</code></td>
+              <td><span class="badge b-ok">ACCEPTED (函数式stopgrad)</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q8</code></strong></td>
+              <td><span class="badge b-p2">P2</span> <span class="badge b-tag">Open gap</span></td>
+              <td>滞后深度图与同步辅助标签</td>
+              <td>开启 <code>replay_policy_depth</code> 时输入图像来自 <span class="m">t-Δ</span>，但几何可见性与接触标签取同步时刻 <span class="m">t</span>，存在“几何不可辨识”与“预测当前隐状态”的时间契约歧义（镜像 FK 已验证 <span class="m">&lt;2.1× 10<sup>-5</sup> m/s</span>）。</td>
+              <td><code>dr.py:413-435</code> · <code>train.py:2424-2448</code><br><code>tri_training.py:660-694</code></td>
+              <td><span class="badge b-ok">ACCEPTED (分拆时间戳)</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>Q9</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td>双头 Critic 扩维迁移陷阱</td>
+              <td><code>train.py:1230-1242</code> 凭 <code>student_net.0.weight</code> 形状不等判定旧单头，直接扩 29D 会误删整个学生头！且学生首层右补零误差达 <strong>44.52</strong>，插在 10D <code>cmd</code> 列之前误差仅 <strong>1.07e-14</strong>。</td>
+              <td><code>train.py:1230-1263</code><br><code>networks.py:618-646,681-701</code></td>
+              <td><span class="badge b-ok">显式版本号+命令前插列</span></td>
+            </tr>
+            <tr>
+              <td><strong><code>Q10</code></strong></td>
+              <td><span class="badge b-p1">P1</span> <span class="badge b-tag">Proof</span></td>
+              <td>延长停止窗跨越 <code>clip_end</code> 帧推进</td>
+              <td>真实 <code>env.step_core</code> 在 <code>stop_remaining &gt; 1</code> 时用末帧评分并将下一源帧锁在 <code>clip_end-1</code>，想象展开却统一钳到 <code>clip_end</code>，且教师普通采样未携带 <code>ep_step</code>。</td>
+              <td><code>env.py:886-895</code><br><code>train.py:1734-1746,1905-1934</code></td>
+              <td><span class="badge b-ok">源帧/目的帧双序列对齐</span></td>
+            </tr>
+            <tr class="highlight-row">
+              <td><strong><code>Q11</code></strong></td>
+              <td><span class="badge b-p0">P0</span> <span class="badge b-tag">Proof</span></td>
+              <td><code>deploy_gate</code> WM 键集合强校验</td>
+              <td><code>deploy_gate.py:77-85</code> 强制要求 <code>weights.keys() == template.keys()</code>；直接往 <code>WorldModel</code> 加先验头或辅助头会导致新旧检查点及内嵌 <code>teacher_wm_ref</code> 恢复直接抛异常崩溃。</td>
+              <td><code>deploy_gate.py:77-142,635-641</code><br><code>tri_training.py:166-205</code></td>
+              <td><span class="badge b-ok">训练头入decoders+版本化</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>3.2 核心机制深度剖析与定量证明</h3>
+
+      <details class="audit-item" open>
+        <summary>[子系统 1 &amp; 2 · C2 &amp; C1] 为什么 16模态 WM 的腕脱离学习效率低？—— 采样稀疏泄漏、联合校准反例与 04 课程劫持</summary>
+        <div class="audit-body">
+          <p>
+            <strong>（1）<code>JointReplay.bounded_proposal</code> 稀疏支撑倒灌定理（<code>joint_replay.py:34-48</code>）：</strong>
+            候选池大小 <span class="m">M = 4B = 8192</span>，单窗口全局封顶 <span class="m">l = C/M = 8/8192</span>。设正分窗口支撑集为 <span class="m">S = {i : s<sub>i</sub> &gt; 0}</span>，大小 <span class="m">n = |S|</span>，稀疏占比 <span class="m">ρ = n/M</span>。现行重分配公式 <span class="m">q<sub>i</sub> = q<sub>i</sub><sup>0</sup> + (l - q<sub>i</sub><sup>0</sup>)(1 - m)/(C - m)</span>（其中 <span class="m">q<sub>i</sub><sup>0</sup> = min(p<sub>i</sub>, l), m = ∑<sub>i</sub> q<sub>i</sub><sup>0</sup> ≤ Cρ</span>）赋予正支撑集的总概率质量严格满足紧上界：
+          </p>
+          <div class="math-box">
+            q(S) = m + (Cρ − m)(1 − m) / (C − m) ≤ min(1, Cρ) = min(1, 8ρ)
+          </div>
+          <p>
+            当 <span class="m">n = 80</span>（<span class="m">ρ ≈ 0.98%</span>）时，即使 <code>changes</code> 分层本意是 100% 聚焦接触跳变窗口，等分正支撑仅获得 <span class="m">8 × (80/8192) = 7.8125%</span> 质量（非等分如一个窗口评分为 1000、其余 79 个为 1 时更降至 <code>7.4652%</code>），<strong>其余 92.19%–92.53% 概率质量被全部均匀倾倒给零事件窗口</strong>！回放日志 <code>joint_replay.jsonl</code>（151 个采样点）证实：腕接触事件总过采样倍率仅 <strong>2.1141×</strong>，极稀有过渡态 <code>0001 / 0010</code>（占池 <code>0.025% / 0.021%</code>）过采样仅 <code>2.74× / 2.57×</code>，而稳态 <code>1111</code> 因 <span class="m">∑<sub>m</sub> n<sub>i,m</sub>/√(N<sub>m</sub>)</span> 贡献 <span class="m">∝ √(N<sub>m</sub>)</span> 仍霸占池中 <code>41.18%</code>。
+          </p>
+          <p>
+            <strong>（2）完整 MIS 无法保证混合接触头概率校准的反例（Codex Round 2 严格证伪）：</strong>
+            由于 <code>step_carry</code> 将 <span class="m">p = softmax(l)</span> 直接用于物理增量混合 <span class="m">δ = ∑<sub>m</sub> p<sub>m</sub> δ<sub>m</sub></span>，总损失同时包含物理误差与 <span class="m">0.3×</span> 分类交叉熵。考察二分类极简反例：真实接触频率 <span class="m">y = 0.2</span>，两固定专家输出 <span class="m">δ<sub>0</sub> = 0, δ<sub>1</sub> = 1</span>，物理目标 <span class="m">Δ S = 0.8</span>。即便在完整自然池上精确无偏求期望，联合风险 <span class="m">R(p) = 0.3 CE(0.2, p) + (p - 0.8)<sup>2</sup></span> 在真实频率 <span class="m">p = 0.2</span> 处的导数为 <span class="m">R'(0.2) = 0 - 2(0.8 - 0.2) = -1.2 ≠ 0</span>！这意味着物理混合梯度 <span class="m">∂ δ / ∂ l<sub>m</sub> = p<sub>m</sub>(δ<sub>m</sub> - δ)</span> 会主动拉偏分类概率以补偿专家欠拟合，因此必须在保留自然验证池上独立监控接触 NLL 与 Brier 校准度，并将事件强化辅助头与主混合门控解耦。
+          </p>
+          <p>
+            <strong>（3）教师课程重置劫持与两级力矩口径核定（<code>C1</code>）：</strong>
+            在 <code>teacher_joint16_2h_s0/last.pt</code>（6,784 个 bin）上精确复算：由于未设 <code>reset_soft_bin_cap</code>（<code>0.0</code>）且教师 <code>stage_reset_cap=None</code>，<code>04_locomotion</code> 在均匀 <span class="m">U</span>、难度 <span class="m">S</span>、历史均值 <span class="m">A</span>、失败 <span class="m">F</span>、探针 <span class="m">E</span> 五分量上的质量分别为 <code>2.51% / 96.10% / 89.39% / 19.03% / 35.00%</code>（单跑步 bin <code>C3_-_run_stageii</code> 占 <span class="m">S</span> 高达 <strong>33.53%</strong>），合成后吞噬全训练 <strong>36.82%</strong> 的下一次重置概率，将主任务 <code>02_carry_move</code> 压缩至 <strong>30.24%</strong>。仅增加 <code>04 &lt;= 0.12</code> 阶段上限即可将 <code>04</code> 压回 <strong>11.74%</strong>、<code>02</code> 恢复至 <strong>43.98%</strong>。同时重解析 8000 轮原始 5 ms 力矩记录（1,551 条轨迹）：<code>02 + loaded05</code> 低支撑事件前 <strong>100 ms 窗口（47,708 子步）</strong>执行器/关节饱和率为 <strong>21.62% / 22.08%</strong>，事件前 <strong>5 ms 单子步（4,797 子步）</strong>饱和率为 <strong>14.22% / 14.53%</strong>。
+          </p>
+        </div>
+      </details>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 500" role="img" aria-labelledby="replay-reset-title replay-reset-desc">
+          <title id="replay-reset-title">教师重置预算分布、JointReplay 稀疏有效质量与门控口径偏差实测对比哑铃图</title>
+          <desc id="replay-reset-desc">在共享 0% 至 100% 水平百分比轴上对比六个关键指标的当前缺陷值（空心圆点）与修正后目标/真实值（实心赤陶圆点），直观展示 04 阶段从 36.8% 降至 11.7%、Soft Top-5 从 74.3% 降至 2.5%、稀疏跳变有效质量从 7.8% 升至 100.0% 以及门控旧完成率 90.9% 与真实 P 55.8% 的差距。</desc>
+
+          <rect x="0" y="0" width="1000" height="500" fill="#fffefa"/>
+
+          <!-- Shared 0..100% Axis & Vertical Gridlines (x = 200 + 7.6 * v) -->
+          <line x1="200" y1="40" x2="200" y2="420" stroke="rgba(25,60,53,0.28)" stroke-width="1"/>
+          <line x1="352" y1="56" x2="352" y2="408" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="504" y1="56" x2="504" y2="408" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="656" y1="56" x2="656" y2="408" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="808" y1="56" x2="808" y2="408" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="960" y1="56" x2="960" y2="408" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+
+          <!-- Tick Labels -->
+          <text x="200" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">0%</text>
+          <text x="352" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">20%</text>
+          <text x="504" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">40%</text>
+          <text x="656" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">60%</text>
+          <text x="808" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">80%</text>
+          <text x="960" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">100%</text>
+          <text x="580" y="458" fill="#4a645d" font-size="8" font-family="'IBM Plex Mono', monospace" letter-spacing="0.14em" text-anchor="middle">PERCENTAGE SHARE / PASS RATE (SHARED 0–100% LINEAR SCALE)</text>
+
+          <!-- Row 1 (y=76): 04 空手重置占比 36.8% (480) -> 11.7% (289) -->
+          <line x1="289" y1="76" x2="480" y2="76" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="480" cy="76" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="289" cy="76" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="277" y="80" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">11.7%</text>
+          <text x="492" y="80" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace">36.8%</text>
+          <text x="188" y="80" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">04 空手重置预算占比 [C1]</text>
+
+          <!-- Row 2 (y=140): 02 持箱重置占比 30.2% (430) -> 44.9% (541) -->
+          <line x1="430" y1="140" x2="541" y2="140" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="430" cy="140" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="541" cy="140" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="418" y="144" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">30.2%</text>
+          <text x="553" y="144" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace">44.9%</text>
+          <text x="188" y="144" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">02 持箱重置预算占比 [C1]</text>
+
+          <!-- Row 3 (y=204): Soft Top-5 Bin 集中度 74.3% (765) -> 2.5% (219) -->
+          <line x1="219" y1="204" x2="765" y2="204" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="765" cy="204" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="219" cy="204" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="207" y="208" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">2.5%</text>
+          <text x="777" y="208" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace">74.3%</text>
+          <text x="188" y="208" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">Soft 前5 Bin 集中度 [C1]</text>
+
+          <!-- Row 4 (y=268): JointReplay 跳变层有效质量 (ρ=1%) 7.8% (259) -> 100.0% (960) -->
+          <line x1="259" y1="268" x2="960" y2="268" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="259" cy="268" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="960" cy="268" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="247" y="272" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">7.8%</text>
+          <text x="960" y="256" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">100.0%</text>
+          <text x="188" y="272" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">稀疏跳变层有效质量 [C2]</text>
+
+          <!-- Row 5 (y=332): JointReplay 零事件质量泄漏 92.2% (901) -> 0.0% (200, floor label above dot) -->
+          <line x1="200" y1="332" x2="901" y2="332" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="901" cy="332" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="200" cy="332" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="200" y="320" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">0.0%</text>
+          <text x="913" y="336" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace">92.2%</text>
+          <text x="188" y="336" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">跳变层零事件泄漏率 [C2]</text>
+
+          <!-- Row 6 (y=396): 02 晋级门控旧完成率 90.9% (891) vs 统一物理 P 55.8% (624) -->
+          <line x1="624" y1="396" x2="891" y2="396" stroke="rgba(25,60,53,0.58)" stroke-width="1.2"/>
+          <circle cx="891" cy="396" r="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.6"/>
+          <circle cx="624" cy="396" r="6" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="612" y="400" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">55.8%</text>
+          <text x="903" y="400" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace">90.9%</text>
+          <text x="188" y="400" fill="#112a25" font-size="11.5" font-weight="600" text-anchor="end">02 旧门控 vs 真实统一P [Q2]</text>
+
+          <!-- Legend strip -->
+          <line x1="80" y1="472" x2="960" y2="472" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <circle cx="206" cy="488" r="5.5" fill="#fffefa" stroke="#4a645d" stroke-width="1.5"/>
+          <text x="218" y="492" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace">当前代码 / 旧门控口径实测值</text>
+          <circle cx="466" cy="488" r="5.5" fill="#b55236" stroke="#112a25" stroke-width="1"/>
+          <text x="478" y="492" fill="#112a25" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600">修正契约后 / 统一物理 P 真实值</text>
+          <text x="960" y="492" fill="#4a645d" font-size="8.5" font-family="'IBM Plex Mono', monospace" text-anchor="end">行序：按子系统因果链路（课程 → 采样 → 门控）排列</text>
+        </svg>
+        <figcaption>
+          <strong>图 2 · 课程重置劫持（<code>C1</code>）、<code>JointReplay</code> 稀疏质量泄漏（<code>C2</code>）与门控完成率虚高（<code>Q2</code>）实测对比图</strong>：所有数值均来自 <code>teacher_joint16_2h_s0/last.pt</code>（15,107 轮）CPU 精确重建与 <code>M=8192, n=80</code> 支撑集精确代数计算，严格共享 0–100% 线性比例尺。
+        </figcaption>
+      </figure>
+
+      <details class="audit-item" open>
+        <summary>[子系统 3 &amp; 4 · C3, Q3, Q9, C6, Q5] 价值边界坍缩 100 倍、<code>lag=4</code> 末拍价值盲区与双头 Critic 扩维陷阱</summary>
+        <div class="audit-body">
+          <p>
+            <strong>（1）<code>clip_end</code> 伪死亡置 <code>d=1.0</code> 导致同状态 GAE 目标坍缩 100×（<code>C3</code>，<code>train.py:1726, 1920-1925</code>）：</strong>
+            <code>OBJECT_STATE=True</code> 时想象起点由 <code>sample_starts</code> 抽取，允许距离片段末尾剩余步数 <span class="m">L<sub>b</sub> = clip\<sub>e</sub>nd - f<sub>0</sub> &lt; 32</span>。第 1924 行执行 <code>d = torch.where(terminal_step, 1.0, d)</code>，把<strong>时间耗尽行政截断</strong>当成<strong>机器人摔倒终止</strong>，彻底清零 <span class="m">V(S<sub>end</sub>)</span>！在 300 帧静止站姿 <code>05_zero_stand</code>（恒定步奖励 <span class="m">r=0.184</span>，真实无限时域价值 <span class="m">V<sup>*</sup> = 18.4</span>）上，共有 <code>32/299 (10.70%)</code> 的采样起点受污染，首步 GAE 目标遵循精确闭式退化 <span class="m">Y<sub>0</sub>(L) = V<sup>*</sup> - γ V<sup>*</sup> (γλ)<sup>L-1</sup></span>，从 <span class="m">L ≥ 33</span> 的 <strong>18.4000</strong> 暴跌至 <span class="m">L=16</span> 的 <strong>11.1417</strong>、<span class="m">L=5</span> 的 <strong>4.1476</strong>、<span class="m">L=1</span> 的 <strong>0.1840</strong>！更关键的是，若仅将填充步 <span class="m">t ≥ L</span> 置 <span class="m">r<sub>t</sub>=0, d<sub>t</sub>=0</span>，由于 <code>objective.py:27</code> 固定乘 <span class="m">γ<sup>32</sup></span> 且 <code>_gae_targets</code> 在填充步继续乘 <span class="m">γ</span>，在 <span class="m">L=1</span> 时仍错误给出 <span class="m">J = 13.5236, Y<sub>0</sub> = 15.9259</span>（见下图绿线与琥珀线对比）。
+          </p>
+          <p>
+            <strong>（2）Critic 缺失 29D <code>a_prev</code> 引发 <code>lag=4</code> 边界物理价值断路与 <code>Q9</code> 迁移陷阱：</strong>
+            <code>mdp.critic_features</code>（<code>mdp.py:320-335</code>）完全不含上一拍动作 <span class="m">a<sub>t-1</sub></span>。但在 <code>layer2_structural</code> 且 <code>lag=4</code> 时，<span class="m">S<sub>t+1</sub> = WM(S<sub>t</sub>, a<sub>t-1</sub>, a<sub>t-1</sub>, ξ)</span>：CPU 实测仅将左腕 pitch 的 <span class="m">a<sub>t-1</sub></span> 改变 1 个动作单位，下一拍腕关节角速度中位数即改变 <strong>0.86854 rad/s</strong>，而当前 Critic 输出毫厘不变！尤其在想象末步 <span class="m">t = L<sub>b</sub> - 1</span>，策略输出的 <span class="m">a<sub>L<sub>b</sub>-1</sub></span> 完全不进入 <span class="m">S<sub>L<sub>b</sub></sub></span>，因 <span class="m">V(X<sub>L<sub>b</sub></sub>)</span> 也不读取 <span class="m">a<sub>L<sub>b</sub>-1</sub></span>，其未来物理执行价值梯度严格为 <strong>0</strong>。而在向双头 Critic 补入 29D <code>a_prev</code> 时，<code>train.py:1230-1242</code> 会因 <code>student_net.0.weight</code> 形状改变误触发 <code>legacy_dual_critic</code> 分支删除已训练学生头（<code>Q9</code>），且直接右补 29 零列会把动作喂给权重范数达 <code>47.25</code> 的命令列（预激活误差 <strong>44.52</strong>），必须按 <code>[基础特征 1279D, a_prev 29D, cmd 10D]</code> 插在命令列之前（误差 <strong>1.07e-14</strong>）。
+          </p>
+        </div>
+      </details>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 500" role="img" aria-labelledby="gae-collapse-title gae-collapse-desc">
+          <title id="gae-collapse-title">05_zero_stand 恒定站姿片段末端不同剩余步数下的 GAE 价值目标坍缩与精确变长 Bootstrap 对比折线图</title>
+          <desc id="gae-collapse-desc">横轴为距离参考片段末尾的剩余步数 remaining（从33步递减至1步），纵轴为首步GAE价值目标（共享0至20线性轴）。当前代码d=1.0曲线从18.40暴跌至0.184；仅清零填充步r=d=0的朴素草案仍下滑至15.93；修正版固定形状变长边界Bootstrap全程精确恒定于18.40。</desc>
+
+          <rect x="0" y="0" width="1000" height="500" fill="#fffefa"/>
+
+          <!-- Y Gridlines (V = 0, 5, 10, 15, 20 -> y = 420, 325, 230, 135, 40) -->
+          <line x1="100" y1="40" x2="940" y2="40" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="100" y1="135" x2="940" y2="135" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="100" y1="230" x2="940" y2="230" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="100" y1="325" x2="940" y2="325" stroke="rgba(25,60,53,0.08)" stroke-width="0.8"/>
+          <line x1="100" y1="420" x2="940" y2="420" stroke="rgba(25,60,53,0.28)" stroke-width="1"/>
+          <line x1="100" y1="40" x2="100" y2="420" stroke="rgba(25,60,53,0.28)" stroke-width="1"/>
+
+          <!-- Y Axis Labels -->
+          <text x="88" y="424" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">0.0</text>
+          <text x="88" y="329" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">5.0</text>
+          <text x="88" y="234" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">10.0</text>
+          <text x="88" y="139" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">15.0</text>
+          <text x="88" y="44" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="end">20.0</text>
+          <text x="28" y="230" fill="#4a645d" font-size="8" font-family="'IBM Plex Mono', monospace" letter-spacing="0.14em" text-anchor="middle" transform="rotate(-90 28 230)">GAE VALUE TARGET Y_0 (TRUE V* = 18.40)</text>
+
+          <!-- X Axis Labels (remaining = 33, 32, 24, 16, 10, 5, 2, 1 at x = 100..940 step 120) -->
+          <text x="100" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=33</text>
+          <text x="220" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=32</text>
+          <text x="340" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=24</text>
+          <text x="460" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=16</text>
+          <text x="580" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=10</text>
+          <text x="700" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=5</text>
+          <text x="820" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=2</text>
+          <text x="940" y="440" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">L=1</text>
+          <text x="520" y="458" fill="#4a645d" font-size="8" font-family="'IBM Plex Mono', monospace" letter-spacing="0.14em" text-anchor="middle">REMAINING STEPS TO CLIP_END (IDENTICAL STATIONARY STATE &amp; 10-FRAME GOAL)</text>
+
+          <!-- Area fill under focal collapsed curve -->
+          <polygon points="100,70.4 220,122.1 340,154.8 460,208.3 580,269.7 700,341.2 820,395.9 940,416.5 940,420 100,420" fill="rgba(181,82,54,0.08)"/>
+
+          <!-- Series 3 (Converged Exact Variable-Horizon Bootstrap: constant 18.40 -> y=70.4) -->
+          <polyline points="100,70.4 220,70.4 340,70.4 460,70.4 580,70.4 700,70.4 820,70.4 940,70.4" fill="none" stroke="#146c60" stroke-width="1.8" stroke-linejoin="round"/>
+
+          <!-- Series 2 (Rejected Naive Padding r=0, d=0: still discounts V by gamma on padded steps) -->
+          <polyline points="100,70.4 220,70.4 340,75.6 460,84.2 580,94.0 700,105.4 820,114.1 940,117.4" fill="none" stroke="#8c6223" stroke-width="1.4" stroke-dasharray="5,3" stroke-linejoin="round"/>
+
+          <!-- Series 1 (Focal: Current Code terminal_step -> d=1.0 Value Collapse) -->
+          <polyline points="100,70.4 220,122.1 340,154.8 460,208.3 580,269.7 700,341.2 820,395.9 940,416.5" fill="none" stroke="#b55236" stroke-width="2.2" stroke-linejoin="round"/>
+          <circle cx="100" cy="70.4" r="4" fill="#b55236"/>
+          <circle cx="220" cy="122.1" r="4" fill="#b55236"/>
+          <circle cx="340" cy="154.8" r="4" fill="#b55236"/>
+          <circle cx="460" cy="208.3" r="4" fill="#b55236"/>
+          <circle cx="580" cy="269.7" r="4" fill="#b55236"/>
+          <circle cx="700" cy="341.2" r="4" fill="#b55236"/>
+          <circle cx="820" cy="395.9" r="4" fill="#b55236"/>
+          <circle cx="940" cy="416.5" r="4" fill="#b55236"/>
+
+          <!-- Key Data Callout Annotations -->
+          <text x="108" y="60" fill="#146c60" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600">V* = 18.40 (精确边界 Bootstrap 误差 4.4e-16)</text>
+          <text x="932" y="132" fill="#8c6223" font-size="8.5" font-family="'IBM Plex Mono', monospace" text-anchor="end">朴素置零填充仍跌至 15.93</text>
+          <text x="460" y="196" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">11.14</text>
+          <text x="700" y="329" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">4.15</text>
+          <text x="928" y="406" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="700" text-anchor="end">0.184 (坍缩 100×)</text>
+
+          <!-- Legend -->
+          <line x1="100" y1="472" x2="940" y2="472" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="100" y="484" width="18" height="8" fill="#b55236"/>
+          <text x="126" y="492" fill="#112a25" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600">当前代码 (terminal_step → d=1.0)</text>
+          <rect x="396" y="484" width="18" height="8" fill="#8c6223"/>
+          <text x="422" y="492" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace">被否决朴素草案 (仅置填充 r=d=0)</text>
+          <rect x="692" y="484" width="18" height="8" fill="#146c60"/>
+          <text x="718" y="492" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600">收敛修正案 (逐样本 X_L 边界递推)</text>
+        </svg>
+        <figcaption>
+          <strong>图 3 · <code>C3</code> 时间耗尽截断伪装为死亡终止引发的 Critic 价值混叠曲线</strong>：在 300 帧静止 <code>05_zero_stand</code> 上，完全相同的输入状态因距离 <code>clip_end</code> 剩余步数 <span class="m">L</span> 不同被赋予相差 100 倍的回归靶（总体标准差 <code>2.94</code>），同时展示第 1 轮朴素置零填充方案被 Codex 检出的残留折扣误差及最终 <span class="m">4.44× 10<sup>-16</sup></span> 精确修复线。
+        </figcaption>
+      </figure>
+
+      <details class="audit-item" open>
+        <summary>[子系统 5, 6, 7 · C4, Q11, C7-rev, Q7, C8, Q6] 16模态专家零空间、Actor 雅可比漂移与高俯仰 180° 航向跳变</summary>
+        <div class="audit-body">
+          <p>
+            <strong>（1）16 模态动力学混合的逐样本 <span class="m">≥ 13</span> 维代数零空间定理（<code>C4</code>）：</strong>
+            固定任意隐藏特征 <span class="m">h</span>、先验概率 <span class="m">π<sup>0</sup></span>、精化概率 <span class="m">p</span> 及当拍真实模态标签 <span class="m">y ∈ {0,…,15}</span>。对任一输出坐标的 16 维专家向量施加扰动 <span class="m">ε ∈ ℝ<sup>16</sup></span>，只要满足线性方程组 <span class="m">Aε = 0</span>，其中 <span class="m">A = [π<sup>0ᵀ</sup>;  p^ᵀ;  e<sub>y</sub>^ᵀ] ∈ ℝ<sup>3× 16</sup></span>，则先验混合 <span class="m">π<sup>0</sup> · δ</span>、最终物理输出 <span class="m">p · δ</span> 与真实模态单点监督 <span class="m">δ<sub>y</sub></span> <strong>三者同时保持严格不变</strong>！因 <span class="m">rank(A) ≤ 3</span>，<span class="m">dimker(A) ≥ 13</span>（例如 <span class="m">y=0</span> 时取 <span class="m">ε = (0, 1, -2, 1, 0, …, 0)^ᵀ</span> 对均匀 <span class="m">π<sup>0</sup></span> 与线性 <span class="m">p</span> 残差为 <span class="m">6.94× 10<sup>-18</sup></span>）。这证明：仅观察混合一步误差下降绝不能保证稀有接触专家学到了真实物理响应，必须依赖<strong>结构化目标空间 <code>WorldModel.targets(S_real, S1_real)</code> 上的跨样本共享参数锚定 + 模态覆盖率监控 + 子步扰动方向校验</strong>。
+          </p>
+          <p>
+            <strong>（2）冻结教师 Actor 与实时共享 Actor 的 14.71% 潜变量雅可比漂移（<code>Q7</code>）及双 AdamW 互搏（<code>C7-rev</code>）：</strong>
+            在 <code>alternating_p2_deploy_b1b2_s0/last.pt</code>（it 12500）上重建 <code>1310→29</code> Actor 并求完整输入雅可比：经 Stage 2/3 RL 更新的实时 <code>pi_live.actor</code> 与 <code>fit_cmd</code> 所用的冻结 <code>teacher_pi.actor</code> 在末 256 维潜变量 <span class="m">z<sub>b</sub></span> 上的雅可比相对 Frobenius 差已达 <strong>14.71%</strong>！与此同时，<code>opt_cmd</code>（42,100 步）与 <code>opt_cmd_rl</code>（5,100 步）各自持有一套独立二阶矩与反向历史动量（11/12 张量预条件方向余弦为负），在 Stage 3 形成拉锯。
+          </p>
+          <p>
+            <strong>（3）高俯仰弯腰放箱时的航向分裂与 180° 翻转（<code>Q6</code>，<code>rotations.py:129-139</code>）：</strong>
+            遍历全库 1,062 条参考轨迹发现，<code>03_lower_place</code> 64,289 帧中有 4,902 帧前向水平投影模长 <span class="m">&lt;0.15</span>（最小 <code>0.00334</code>），离线连续航向与学生默认奖励 <code>yaw_mat</code> 夹角超过 90° 的帧达 <strong>470 帧</strong>（<code>01</code> 另有 223 帧）。但若直接替换为无记忆单帧 <code>safe_yaw_mat(proj_thresh=0.25)</code>，在纯俯仰旋转越过 <span class="m">cos θ = -0.25</span>（从 <span class="m">-0.249</span> 到 <span class="m">-0.251</span>）的瞬间，前轴水平余弦为 <span class="m">-1</span> 而侧轴推定余弦突变为 <span class="m">+1</span>，发生 <strong>180° 瞬时反向跳变</strong>！必须引入带上一拍航向记忆与滞回带的因果平滑估计器。
+          </p>
+        </div>
+      </details>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 436" role="img" aria-labelledby="grad-graph-title grad-graph-desc">
+          <title id="grad-graph-title">计算图三大梯度病灶剖析：step_carry 预估耦合、lag=4 末拍价值盲区与 fit_cmd 雅可比漂移</title>
+          <desc id="grad-graph-desc">分三列并排对比当前计算图中的三处核心梯度缺陷：左列展示16模态step_carry中modes.mean(-2)有箱污染与专家零空间；中列展示lag=4时末拍动作a_{L-1}不进S_L且Critic无a_prev导致物理价值梯度归零；右列展示fit_cmd经冻结Actor反传与部署实时Actor的14.71%雅可比漂移。</desc>
+          <defs>
+            <marker id="gg-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#4a645d"/>
+            </marker>
+            <marker id="gg-arrow-focal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#b55236"/>
+            </marker>
+            <marker id="gg-arrow-green" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#146c60"/>
+            </marker>
+          </defs>
+
+          <rect x="0" y="0" width="1000" height="436" fill="#fffefa"/>
+
+          <!-- 3 Sub-diagram Zones -->
+          <rect x="24" y="32" width="304" height="376" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="52" y="36" width="248" height="16" rx="2" fill="#fffefa"/>
+          <text x="176" y="48" fill="#4a645d" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.10em">A · 16-MODE STEP_CARRY [C4]</text>
+
+          <rect x="348" y="32" width="304" height="376" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="376" y="36" width="248" height="16" rx="2" fill="#fffefa"/>
+          <text x="500" y="48" fill="#4a645d" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.10em">B · LAG=4 BOUNDARY BLINDNESS [Q3]</text>
+
+          <rect x="672" y="32" width="304" height="376" rx="8" fill="rgba(25,60,53,0.025)" stroke="rgba(25,60,53,0.16)" stroke-width="1"/>
+          <rect x="700" y="36" width="248" height="16" rx="2" fill="#fffefa"/>
+          <text x="824" y="48" fill="#4a645d" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.10em">C · ACTOR JACOBIAN DRIFT [Q7/C7]</text>
+
+          <!-- Connectors BEFORE rects -->
+          <!-- Col A: N1(176,140) -> N2(176,196) -> N3(176,308) -->
+          <line x1="176" y1="140" x2="176" y2="196" stroke="#b55236" stroke-width="1.4" marker-end="url(#gg-arrow-focal)"/>
+          <line x1="176" y1="268" x2="176" y2="316" stroke="#146c60" stroke-width="1.4" marker-end="url(#gg-arrow-green)"/>
+
+          <!-- Col B: N4(500,140) -> N5(500,196) blocked; N4 right -> N6(500,316) fix path -->
+          <line x1="500" y1="140" x2="500" y2="196" stroke="#b55236" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#gg-arrow-focal)"/>
+          <line x1="500" y1="268" x2="500" y2="316" stroke="#b55236" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#gg-arrow-focal)"/>
+          <path d="M 616,108 H 632 Q 640,108 640,116 V 344 Q 640,352 632,352 H 616" fill="none" stroke="#146c60" stroke-width="1.4" marker-end="url(#gg-arrow-green)"/>
+
+          <!-- Col C: N7(824,140) -> N8(824,196) stale vs N7 -> N9(824,316) live -->
+          <line x1="824" y1="140" x2="824" y2="196" stroke="#b55236" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#gg-arrow-focal)"/>
+          <path d="M 708,108 H 692 Q 684,108 684,116 V 344 Q 684,352 692,352 H 708" fill="none" stroke="#146c60" stroke-width="1.4" marker-end="url(#gg-arrow-green)"/>
+
+          <!-- Masked Edge Labels -->
+          <rect x="116" y="160" width="120" height="16" rx="3" fill="#fffefa"/>
+          <text x="176" y="171" fill="#b55236" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">mean16 混入腾空态</text>
+
+          <rect x="436" y="160" width="128" height="16" rx="3" fill="#fffefa"/>
+          <text x="500" y="171" fill="#b55236" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">∂S_L / ∂a_{L-1} ≡ 0</text>
+
+          <rect x="760" y="160" width="128" height="16" rx="3" fill="#fffefa"/>
+          <text x="824" y="171" fill="#b55236" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">雅可比漂移 14.71%</text>
+
+          <!-- 9 Nodes (3 per column, total = 9) -->
+          <!-- N1 -->
+          <rect x="56" y="76" width="240" height="64" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="176" y="98" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">hidden h_t → 16×82D 专家 δ_m</text>
+          <text x="176" y="116" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">1111范数 18.55 vs 0011范数 31.38</text>
+          <text x="176" y="131" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">逐样本 dim ker(A) ≥ 13 零空间</text>
+
+          <!-- N2 -->
+          <rect x="56" y="196" width="240" height="72" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.6"/>
+          <text x="176" y="218" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">预估 S_prov &amp; FK 掌箱几何</text>
+          <text x="176" y="236" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">现行: δ̄ = (1/16)Σδ_m (p11差0.058)</text>
+          <text x="176" y="254" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">修正: 无环先验 π⁰(h) + L_mode 锚定</text>
+
+          <!-- N3 -->
+          <rect x="56" y="316" width="240" height="68" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="176" y="338" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">精化门控 p_t &amp; 物理积分 S_{t+1}</text>
+          <text x="176" y="356" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">WM训练: detach_state=True 隔离CE</text>
+          <text x="176" y="372" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">Actor想象: 校验雅可比后开放FK梯度</text>
+
+          <!-- N4 -->
+          <rect x="384" y="76" width="232" height="64" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="500" y="98" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">边界末步动作 a_{L_b - 1}</text>
+          <text x="500" y="116" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">lag=4 时 a_dyn = a_{L_b - 2}</text>
+          <text x="500" y="131" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">本拍仅剩 -w_rate||a - a_prev||²</text>
+
+          <!-- N5 -->
+          <rect x="384" y="196" width="232" height="72" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.6"/>
+          <text x="500" y="218" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">现行边界价值 V(S_L, f_L, ξ, g_L)</text>
+          <text x="500" y="236" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">不含 a_{L-1} → 未来执行梯度 = 0</text>
+          <text x="500" y="254" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">同输入下一拍腕速度混叠 0.869 rad/s</text>
+
+          <!-- N6 -->
+          <rect x="384" y="316" width="232" height="68" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="500" y="338" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">扩维价值 V(S_L, ..., a_{L-1}, cmd_L)</text>
+          <text x="500" y="356" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">恢复 D_H ∂V / ∂a_{L-1} 闭环通道</text>
+          <text x="500" y="372" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">[Q9] 插于 cmd 列前 (误差 1.07e-14)</text>
+
+          <!-- N7 -->
+          <rect x="708" y="76" width="232" height="64" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="824" y="98" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">CmdEncoder z_b &amp; hat_rel 残差</text>
+          <text x="824" y="116" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">z_b.detach() 仅截断经H间接项</text>
+          <text x="824" y="131" fill="#8c6223" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">opt_cmd vs opt_cmd_rl 11/12 反向</text>
+
+          <!-- N8 -->
+          <rect x="708" y="196" width="232" height="72" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.6"/>
+          <text x="824" y="218" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">现行 fit_cmd: frozen_teacher.actor</text>
+          <text x="824" y="236" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">冻结旧雅可比 J_{A_frozen, z_b}</text>
+          <text x="824" y="254" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">与 Stage 2/3 实时策略映射分离</text>
+
+          <!-- N9 -->
+          <rect x="708" y="316" width="232" height="68" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="824" y="338" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">修正: 函数式 stopgrad(live_actor)</text>
+          <text x="824" y="356" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">目标 a_A 冻结 · 学生侧对齐实时 J_A</text>
+          <text x="824" y="372" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">不更新 Actor 权重但保留输入反传</text>
+        </svg>
+        <figcaption>
+          <strong>图 4 · 三大隐蔽梯度与可辨识性缺陷对比图</strong>：左列（<code>C4</code>）展示 16 模态预估耦合与零空间锚定；中列（<code>Q3/Q9</code>）展示 <code>lag=4</code> 边界步待执行动作如何通过绿色旁路接入 Critic 恢复未来价值梯度；右列（<code>Q7/C7-rev</code>）展示如何用参数停止梯度的函数式实时 Actor 消除蒸馏与部署间的输入雅可比漂移。
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- ==================== CHAPTER 4 ==================== -->
+    <section class="chapter" id="ch4">
+      <span class="eyebrow">Chapter 04 · Teacher Policy (Model A · Joint16-v2) Optimization Specification</span>
+      <h2>四、教师策略（Model A · Joint16-v2）系统化修复与理论优化方案</h2>
+
+      <p>
+        教师策略的目标是在特权状态与 <code>deploy_v1</code> 物理扰动下，在保持严格跟踪率 <span class="m">T<sub>A</sub> ≥ 95%</span> 的同时，消除 <code>02_carry_move</code> 的 60 ms 连续双脱（从 55.76% 推向 <span class="m">≥ 82%</span>）与 <code>loaded05</code> 的持续失握/滑移（从 22.92% 推向 <span class="m">≥ 75%</span>），并将事件前 100 ms / 5 ms 腕部两级力矩饱和率压降至安全裕度内。以下四项数学重构彼此正交，均可独立开关、单变量证伪。
+      </p>
+
+      <h3>4.1 16模态世界模型无环先验预估、结构化专家锚定与双期梯度门控（修复 <code>C4 / Q11</code>）</h3>
+      <p>
+        <strong>（1）两阶段无环隐藏接触先验（消除有箱场景 <code>modes.mean(-2)</code> 异质污染）：</strong>
+        保留从原始 <span class="m">S<sub>t</sub></span> 积分的半隐式结构，引入仅依赖主干隐藏特征 <span class="m">h<sub>t</sub> ∈ ℝ<sup>1024</sup></span> 的轻量先验分类头 <span class="m">G<sub>0</sub>: ℝ<sup>1024</sup> → ℝ<sup>16</sup></span>，将预估几何构造完全解耦出算术均值：
+      </p>
+      <div class="math-box">
+        <span class="math-label">Joint16-v2 无代数环两步接触-动力学前向方程</span>
+        1. 隐藏接触先验（空手同样强制掩码仅允许腕 00 四态 {0,4,8,12}）：<br>
+           π⁰_t = softmax( mask_unboxed( G₀(h_t) ) ) ∈ Δ¹⁵<br>
+        2. 先验加权预估状态与掌箱运动学几何：<br>
+           δ_prov,t = Σ_{m=0}^{15} π⁰_{t,m} δ_{t,m},   S_prov,t = Integrate(S_t, Unnorm(δ_prov,t), scene)<br>
+           g_t = wrist_geometry(S_prov,t, scene, detach_state = is_wm_training)<br>
+        3. 几何精化接触分布与最终一步积分：<br>
+           p_t = softmax( mask_unboxed( G₁([h_t, g_t]) ) ),   δ_t = Σ_{m=0}^{15} p_{t,m} δ_{t,m},   S_{t+1} = Integrate(S_t, Unnorm(δ_t), scene)
+      </div>
+      <p>
+        <strong>（2）结构化漂移扣除空间上的真实模态专家锚定（收缩 <span class="m">≥ 13</span> 维局部零空间）：</strong>
+        由于 <code>wm_structured=True</code>，<code>dynamics_head</code> 输出的 82D 张量并非平坦状态差 <span class="m">S<sub>t+1</sub> - S<sub>t</sub></span>，而是扣除 <code>DRIFT_W=0.625</code> 半隐式速度积分漂移后再经 <code>out_norm(70) / box_out_norm(12)</code> 标准化的残差。因此在真实配对单步转移 <span class="m">(S<sub>t</sub><sup>real</sup>, S<sub>t+1</sub><sup>real</sup>)</span>（经镜像与 <code>_wm_actions</code> 延迟路由后，过滤仅用于提案分层的 <code>-1</code> 标记，空手样本仅监督前 70D 机器人坐标）上构造精确归一化目标 <span class="m">T<sub>t</sub> = Norm(WorldModel.targets(S<sub>t</sub><sup>real</sup>, S<sub>t+1</sub><sup>real</sup>))</span>，对真实下一拍接触模态 <span class="m">y<sub>t+1</sub> ∈ {0,…,15}</span> 施加小权重 Huber 锚定损失：
+      </p>
+      <div class="math-box">
+        <span class="math-label">真实接触模态专家监督损失与多步梯度隔离</span>
+        L_mode = (1 / B) Σ_{i=1}^B w_i Σ_{t=0}^{W-1} m_{i,t} · SmoothL1( M_scene ⊙ (δ_{i,t, y_{i,t+1}} − T_{i,t}) )<br>
+        L_prior = (1 / B) Σ_{i=1}^B w_i Σ_{t=0}^{W-1} m_{i,t} · CE( y_{i,t+1}, softmax(mask(G₀(sg_pred(h_{i,t})))) )
+      </div>
+      <p>
+        其中 <span class="m">sg<sub>pred</sub>(h<sub>i,t</sub>)</span> 在多步展开 <span class="m">t &gt; 0</span> 时阻断先验分类交叉熵经前序预测状态 <span class="m">S<sub>t</sub><sup>pred</sup></span> 向更早动力学头的串扰。<strong>双期梯度门控</strong>：WM 训练期强制 <code>detach_state=True</code>；Actor <span class="m">H=32</span> 想象期（WM 权重已冻结）仅在通过 MuJoCo Warp 配对子步扰动下的连续掌箱间隙与冲量方向一致性检验后，作为独立单变量开关放开 <code>detach_state=False</code>。<strong><code>deploy_gate</code> 版本契约（<code>Q11</code>）</strong>：训练专用辅助头一律放入 <code>trainer.decoders</code>；启用 <span class="m">G<sub>0</sub></span> 时同步递增 <code>wm_arch_version=2</code> 并在 <code>resolve_teacher_wm_ref</code> 按版本构造模板，严禁静默丢弃未知键。
+      </p>
+
+      <h3>4.2 支撑集内单次重分配 <code>JointReplay</code> 与接触概率校准保护（修复 <code>C2</code>）</h3>
+      <p>
+        彻底废除在全池 <span class="m">M=8192</span> 上套用 <span class="m">8/M</span> 导致稀疏跳变层 &gt;84% 质量倒灌零事件窗口的旧实现，改为<strong>正支撑集 <span class="m">S = {i : s<sub>i</sub> &gt; 0}</span> 内部单次容量重分配固定形状算法</strong>（无任何宿主条件分支，100% 兼容图捕获）：
+      </p>
+      <div class="math-box">
+        <span class="math-label">正支撑集内部封顶提案算法（κ ≥ 1，默认 κ = 4.0）</span>
+        令 a_i = 1[s_i &gt; 0],   n = Σ_{i=1}^M a_i,   p_i = (s_i · a_i) / max(Σ_j s_j a_j, ε)<br>
+        当 n &gt; 0 时定义支撑内上限 l_i = κ · a_i / max(n, 1)：<br>
+          v_i = min(p_i, l_i),   r_i = max(l_i − v_i, 0)<br>
+          q_active,i = where( Σ_j r_j &gt; ε,  v_i + (1 − Σ_j v_j) · r_i / max(Σ_j r_j, ε),  v_i )<br>
+        空支撑无分支合并：q_i = where( n &gt; 0,  q_active,i,  1 / M )   （因 Σ_i l_i = κ ≥ 1，单次分配必精确归一且 ∀i∉S, q_i ≡ 0）
+      </div>
+      <ul>
+        <li><strong>真逆频率模态评分（独立开关）</strong>：将 <code>modes</code> 层评分由 <span class="m">n<sub>i,m</sub>/√(N<sub>m</sub>)</span> 升级为 <span class="m">∑<sub>m=0</sub><sup>15</sup> n<sub>i,m</sub> / max(N<sub>m</sub>, 1)</span>，使每个已出现稀有接触模态在提案池中享有均等基础总权重。</li>
+        <li><strong>主风险 MIS 保持与独立校准门控</strong>：混合提案 <span class="m">q<sub>mix,i</sub> = (0.5)/(M) + 0.25 q<sub>mode,i</sub> + 0.25 q<sub>change,i</sub></span> 的无偏权重 <span class="m">w<sub>i</sub> = (1)/(M q<sub>mix,i</sub>) ∈ [(2)/(M+1), 2]</span> 同时作用于 <code>L_phys</code> 与主 16 类 <code>L_contact</code>；任何稀有释放/重抓强化项作为独立辅助头 <span class="m">ℒ<sub>aux</sub>(sg(h<sub>t</sub>))</span> 置于 <code>decoders</code> 中，并在保留自然回放池上强制验收接触概率 <strong>NLL、Brier Score、窗口唯一率、ESS 与 8/32 步物理误差</strong>。</li>
+      </ul>
+
+      <h3>4.3 固定形状变长边界 SHAC / GAE 递推与 29D <code>a_prev</code> 马尔可夫 Critic（修复 <code>C3 / Q3 / Q9 / Q10 / C6</code>）</h3>
+      <p>
+        对每条想象轨迹计算精确有效转移长度 <span class="m">L<sub>b</sub> = min(H, remaining<sub>b</sub>)</span>（同步补齐教师回放的 <code>ep_step</code> 预算与跨越 <code>clip_end</code> 停止窗的“评分帧 <code>clip_end</code> / 下一源帧 <code>clip_end-1</code>”双序列 <code>Q10</code>）。严格区分<strong>有效转移掩码 <span class="m">m<sub>t,b</sub> = 1[t &lt; L<sub>b</sub>]</span></strong> 与<strong>有效状态掩码 <span class="m">u<sub>t,b</sub> = 1[t ≤ L<sub>b</sub>]</span></strong>（严禁清零边界状态 <span class="m">X<sub>L<sub>b</sub></sub></span>），令单步存活率 <span class="m">s<sub>t,b</sub> = (1 - d<sub>fail,t,b</sub>)(1 - e<sub>t,b</sub>)</span>（基线行政耗时截断恒取 <span class="m">e<sub>t,b</sub> = 0</span>）：
+      </p>
+      <div class="math-box">
+        <span class="math-label">经 FP64 双精度校验（误差 ≤ 4.44e-16）的固定形状变长 SHAC 与 GAE 方程</span>
+        • Actor 变长折扣存活累积（消除 objective.py 固定 γ^H 惩罚）：<br>
+          D_{0,b} = 1,   D_{t+1,b} = D_{t,b} · where(m_{t,b},  γ · s_{t,b},  1)   ⇒   D_{H,b} ≡ γ^{L_b} Π_{k &lt; L_b} s_{k,b}<br>
+          J_b = Σ_{t=0}^{H-1} D_{t,b} · where(m_{t,b}, r_{t,b}, 0)  +  D_{H,b} · V_frozen( X_{L_b, b} )   （对 b : L_b &gt; 0 求均值）<br>
+        • Critic 变长边界回填 GAE（消除填充步重复 γ 折扣）：<br>
+          R_{H,b} = V_{H,b},   R_{t,b} = where( m_{t,b},  r_{t,b} + γ · s_{t,b} [ (1 − λ) V_{t+1,b} + λ R_{t+1,b} ],  V_{t,b} )
+      </div>
+      <p>
+        其中 <span class="m">X<sub>L<sub>b</sub>, b</sub></span> 在 Actor 更新中必须从<strong>保留状态梯度的 <span class="m">(H+1)</span> 想象序列</strong>（不可复用传给 Critic 的 detached 副本！）沿时间维执行 <code>torch.gather</code>，且拼接待执行动作序列 <span class="m">[a<sub>-1</sub>, a<sub>0</sub>, …, a<sub>H-1</sub>]</span> 在索引 <span class="m">L<sub>b</sub></span> 处的值 <span class="m">a<sub>L<sub>b</sub> - 1</sub></span>。这直接为 <code>lag=4</code> 末步动作打通 <span class="m">D<sub>H,b</sub> (∂ V(X<sub>L<sub>b</sub>,b</sub>))/(∂ a<sub>L<sub>b</sub>-1</sub>)</span> 梯度通道。
+      </p>
+
+      <h3>4.4 阶段预算硬上限、PD 切线尾逐腕聚合与质量守恒三拍失握风险（修复 <code>C1</code>）</h3>
+      <ol>
+        <li><strong>课程预算护栏与子组保底</strong>：为教师引入阶段上限 <code>TEACHER_STAGE_CAPS = {04_locomotion: 0.12}</code>、<code>reset_soft_bin_cap = 0.005</code>，并在 <code>carry_reset.py</code> 将第 5 阶段拆分为 <code>empty05 / loaded05 / recovery</code> 三个显式子组，赋予 <code>loaded05</code> 独立重置保底（<span class="m">≥ 6%</span>）；真实环境新增独立 <code>bin_contact_fail</code> 诊断与可选课程采样分支，不污染原始跟踪 <code>bin_G / G_max</code> 量纲。</li>
+        <li><strong>腕部 PD 切线尾与逐关节求和对照</strong>：显式启用 <code>teacher_pd_tail_cap = 8.0</code>（恢复 <span class="m">u ∈ (2, 8)</span> 区间的恒定惩罚斜率 <code>0.16</code>），并单变量对比四腕 <code>sum / mean</code> 与现行 <code>logsumexp</code> 聚合（避免单个已冲上 <span class="m">u ≥ 8</span> 平台的腕轴吞噬其余三轴梯度）。</li>
+        <li><strong>非重归一化质量守恒三拍首次违约风险</strong>：在真实回放中记录起点已获得的抓持状态 <code>acquired_0</code> 与当前连续失握拍数 <span class="m">streak<sub>0</sub> ∈ {0,1,2}</span>（严格对齐 <code>carry_task.py:763-782</code> 满足抓持后<strong>下一拍</strong>进入 <code>post_acquire</code> 的时序）。维护截至 <span class="m">t</span> 未违约且连续失握 <span class="m">k</span> 拍的联合质量 <span class="m">b<sub>t,k</sub></span>（<strong>严禁每拍重归一化</strong>）：
+          <div class="math-box">
+            F_t = b_{t-1,2} h_{t,2},   b_{t,0} = Σ_{k=0}^2 b_{t-1,k}(1 − h_{t,k}),   b_{t,1} = b_{t-1,0} h_{t,0},   b_{t,2} = b_{t-1,1} h_{t,1}<br>
+            L_streak = λ_streak · (1 / B_pos) Σ_b Σ_{t=0}^{H-1} γ^t · sg(C_t^other) · m_{t,b} · post_acquire_{t,b} · F_{t,b}
+          </div>
+          其中 <code>02</code> 取双脱事件（<span class="m">p<sub>00</sub></span>），<code>loaded05</code> 取非双手事件（<span class="m">1 - p<sub>11</sub></span>）；<span class="m">C<sub>t</sub><sup>other</sup></span> 仅含非接触存活因子并停止梯度，且因 <span class="m">F<sub>t</sub></span> 已是离散首次违约事件质量，<strong>不再额外乘 <code>CONTROL_DT=0.02</code></strong>。
+        </li>
+      </ol>
+    </section>
+
+    <!-- ==================== CHAPTER 5 ==================== -->
+    <section class="chapter" id="ch5">
+      <span class="eyebrow">Chapter 05 · Student Policy (Model B) Causal Distillation &amp; Deployment Loop</span>
+      <h2>五、学生策略（Model B）Latent DAgger 因果蒸馏与真机闭环优化方案</h2>
+
+      <p>
+        在教师通过统一物理通过率 <code>P</code> 与 5 ms/100 ms 两级力矩门控后，学生蒸馏的核心任务是：<strong>彻底剥离非因果未来参考轨迹依赖，弥合传感器/规划器在真实采集与想象 BPTT 之间的状态断层，并将教师习得的腕部柔顺抓持能力无损迁移至可部署闭环</strong>。
+      </p>
+
+      <h3>5.1 前缀不变性因果契约、10D vs 7D 路线对比与统一状态机 <span class="m">Z<sub>t</sub></span>（修复 <code>C8 / Q8</code>）</h3>
+      <p>
+        <strong>严格部署因果性判据（Prefix Invariance）</strong>：固定截至控制拍 <span class="m">t</span> 的历史传感器流 <span class="m">o<sub>≤ t</sub></span>、图像时间戳、随机数流与外部用户指令 <span class="m">u<sub>≤ t</sub></span>，任意篡改 <span class="m">t</span> 之后的未来参考轨迹 <span class="m">ref<sub>&gt;t</sub></span>，学生当拍接收的指令 <span class="m">c<sub>t</sub></span>、深度门 <span class="m">α<sub>d,t</sub></span> 与输出动作 <span class="m">a<sub>t</sub><sup>B</sup></span> 必须逐元素保持绝对不变（<span class="m">Δ ≡ 0</span>）。
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>维度对比</th>
+              <th>主推路线 A：因果 10D 在线规划（<code>SchemeBCausalPlanner</code> 闭环化）</th>
+              <th>对照路线 B：纯 7D 因果摇杆（全自主躯干俯仰/箱高调节）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>输入信号构成</strong></td>
+              <td><code>(vx, vy, wz)</code> 因果摇杆 + 4位模式 one-hot + 五次多项式规划的 <code>(root_z, pitch, box_dz)</code></td>
+              <td>仅 <code>(vx, vy, wz)</code> 因果后向差分/外部摇杆 + 4位模式 one-hot（无显式姿态目标）</td>
+            </tr>
+            <tr>
+              <td><strong>真机外部接口需求</strong></td>
+              <td>高层状态机触发模式 + 深度相机 ROI 或里程计估计台面高度/距离（带遮挡保持）</td>
+              <td>仅需操作员/导航栈给出平面速度与四态任务切换触发信号</td>
+            </tr>
+            <tr>
+              <td><strong>优势与适用场景</strong></td>
+              <td>不同台面高度（<code>01/03</code>）下下蹲深度与放箱俯仰可控性极强，与现有 10D 共享先验最平滑衔接</td>
+              <td>接口最简、无外部几何估计故障模式，但要求 <code>cmd_encoder</code> 纯靠 <code>18×32</code> 深度图推断弯腰时机</td>
+            </tr>
+            <tr>
+              <td><strong>必须补齐的因果改造</strong></td>
+              <td>替换离线 <code>mode_id</code> 与真值几何为可部署触发器；采集与想象共享完整状态机 <span class="m">Z<sub>t</sub></span></td>
+              <td>必须将 <code>CommandLib</code> 中心/前向差分速度替换为因果后向差分速度或合成摇杆流</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul>
+        <li><strong>采集与想象共用的纯因果状态转移 <span class="m">Z<sub>t+1</sub> = F(Z<sub>t</sub>, o<sub>t</sub>, u<sub>t</sub>, ξ<sub>t</sub>)</span></strong>：不再仅在回放中存目标值加限速（消除五次多项式 <span class="m">s(u)=10u<sup>3</sup>-15u<sup>4</sup>+6u<sup>5</sup></span> 首步 <code>0.759991 m</code> 与限速回放 <code>0.745 m</code> 的 <code>1.50 cm</code> 瞬态跳变），而是在缓冲中完整保存固定形状规划状态包 <code>(start_pose, target_pose, cur_pose, age, duration, grip_cnt, held_cnt, rel_cnt, flags, roi_ring)</code>，想象展开逐拍调用同一 <span class="m">F</span>。</li>
+        <li><strong>在线覆盖后重算 <code>cmd_pairs</code> 与统一监督资格谓词 <span class="m">E<sub>t,b</sub></span></strong>：在 <code>train.py:2338-2353</code> 完成在线斜坡/切零覆盖<strong>之后</strong>再构造镜像 <code>cmd_pairs</code> 并更新 <code>cmd_norm</code>；同时将真实采样 CDF（<code>buffer.py:216</code>）、域掩码与想象 DAgger 统一绑定到同一资格谓词：
+          <div class="math-box">
+            E_{t,b} = m_{t,b} ∧ use_student_b ∧ in_teacher_domain_{t,b} ∧ task_aligned_{t,b} ∧ (¬stop_active_{t,b})<br>
+            L_DAgger = [ Σ_b Σ_t E_{t,b} · sg(w_{t,b}) · mean_j(a_{t,b,j}^B − sg(a_{t,b,j}^A))² ] / max( 1,  Σ_b 1[Σ_t E_{t,b} &gt; 0] )
+          </div>
+          由此确保：任务对齐的因果斜坡样本继续享受高密度教师 DAgger 引导，而偏离参考轨迹的在线切零停止（<code>stop_active</code>）样本仅接受纯 RL 与静站自稳优化，且绝不稀释有资格样本的 DAgger 梯度分母（全批 <span class="m">∑ E<sub>t,b</sub>=0</span> 时跳过专属监督步进）。
+        </li>
+      </ul>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 468" role="img" aria-labelledby="causal-seq-title causal-seq-desc">
+          <title id="causal-seq-title">在线因果规划器 Z_t、传感器延迟环与 E_{t,b} 监督资格分流闭环时序图</title>
+          <desc id="causal-seq-desc">四条生命线依次为因果规划状态机Z_t、传感器延迟环DeploySensorBuffer、学生策略网络以及损失与优化门控。自顶向下展示单拍因果指令推进、带时间戳延迟观测读取、动作输出，以及在ALT组合片段内按监督资格谓词E_tb分流至实时Actor函数式DAgger或纯RL切零自稳两条分支。</desc>
+          <defs>
+            <marker id="seq-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#4a645d"/>
+            </marker>
+            <marker id="seq-arrow-focal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#b55236"/>
+            </marker>
+          </defs>
+
+          <rect x="0" y="0" width="1000" height="468" fill="#fffefa"/>
+
+          <!-- 4 Top Actor Boxes (x = 48, 288, 528, 768; w = 184; cx = 140, 380, 620, 860) -->
+          <rect x="48" y="24" width="184" height="44" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="140" y="43" fill="#112a25" font-size="11.5" font-weight="700" text-anchor="middle">因果规划状态机 Z_t</text>
+          <text x="140" y="59" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">Quintic + Mode/ROI</text>
+
+          <rect x="288" y="24" width="184" height="44" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="380" y="43" fill="#112a25" font-size="11.5" font-weight="700" text-anchor="middle">传感器延迟环 [C5/Q8]</text>
+          <text x="380" y="59" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">body_lag + depth_ring</text>
+
+          <rect x="528" y="24" width="184" height="44" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.6"/>
+          <text x="620" y="43" fill="#112a25" font-size="11.5" font-weight="700" text-anchor="middle">学生策略 Model B</text>
+          <text x="620" y="59" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">CmdEnc + hat_rel + Actor</text>
+
+          <rect x="768" y="24" width="184" height="44" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="860" y="43" fill="#112a25" font-size="11.5" font-weight="700" text-anchor="middle">资格门控 &amp; 优化器</text>
+          <text x="860" y="59" fill="#146c60" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">E_{t,b} · ok-gated step</text>
+
+          <!-- Lifelines -->
+          <line x1="140" y1="68" x2="140" y2="448" stroke="rgba(25,60,53,0.24)" stroke-width="1" stroke-dasharray="3,3"/>
+          <line x1="380" y1="68" x2="380" y2="448" stroke="rgba(25,60,53,0.24)" stroke-width="1" stroke-dasharray="3,3"/>
+          <line x1="620" y1="68" x2="620" y2="448" stroke="rgba(25,60,53,0.24)" stroke-width="1" stroke-dasharray="3,3"/>
+          <line x1="860" y1="68" x2="860" y2="448" stroke="rgba(25,60,53,0.24)" stroke-width="1" stroke-dasharray="3,3"/>
+
+          <!-- Combined Fragment ALT (x=120, y=208, w=760, h=224) -->
+          <rect x="120" y="208" width="760" height="224" rx="4" fill="rgba(25,60,53,0.02)" stroke="rgba(25,60,53,0.24)" stroke-width="1"/>
+          <rect x="120" y="208" width="44" height="16" rx="2" fill="#f7f5ee" stroke="rgba(25,60,53,0.24)" stroke-width="1"/>
+          <text x="142" y="220" fill="#4a645d" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle" letter-spacing="0.12em">ALT</text>
+          <text x="132" y="240" fill="#146c60" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600">[E_{t,b} = 1 : 域内且任务对齐 (正常搬运 / 因果五次斜坡)]</text>
+
+          <!-- ALT Divider -->
+          <line x1="128" y1="324" x2="872" y2="324" stroke="rgba(25,60,53,0.22)" stroke-width="1" stroke-dasharray="4,3"/>
+          <text x="132" y="344" fill="#8c6223" font-size="8.5" font-family="'IBM Plex Mono', monospace" font-weight="600">[else : stop_active (任意时刻在线切零自稳，脱离参考轨迹)]</text>
+
+          <!-- Activation Bars (w=8, all closed) -->
+          <rect x="136" y="92" width="8" height="36" fill="rgba(25,60,53,0.07)" stroke="#4a645d" stroke-width="0.8"/>
+          <rect x="376" y="132" width="8" height="60" fill="rgba(25,60,53,0.07)" stroke="#4a645d" stroke-width="0.8"/>
+          <rect x="616" y="96" width="8" height="320" fill="rgba(181,82,54,0.08)" stroke="#b55236" stroke-width="0.8"/>
+          <rect x="856" y="256" width="8" height="160" fill="rgba(20,108,96,0.08)" stroke="#146c60" stroke-width="0.8"/>
+
+          <!-- Messages (Time flows strictly top -> down) -->
+          <!-- Msg 1 (y=104): Z_t -> Student -->
+          <line x1="144" y1="104" x2="616" y2="104" stroke="#4a645d" stroke-width="1.2" marker-end="url(#seq-arrow)"/>
+          <rect x="232" y="88" width="296" height="16" fill="#fffefa"/>
+          <text x="380" y="98" fill="#112a25" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">1: Z_{t+1}=F(Z_t, o_t, u_t) → cmd_t, α_d (后置更新 cmd_norm)</text>
+
+          <!-- Msg 2 (y=144): SensorBuffer -> Student -->
+          <line x1="384" y1="144" x2="616" y2="144" stroke="#4a645d" stroke-width="1.2" marker-end="url(#seq-arrow)"/>
+          <rect x="396" y="128" width="208" height="16" fill="#fffefa"/>
+          <text x="500" y="138" fill="#112a25" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">2: 延迟本体 o_{t-δ} + 深度 d_{t-Δ} (无跳帧)</text>
+
+          <!-- Msg 3 (y=180): Student -> SensorBuffer/Sim (return dashed + filled) -->
+          <line x1="616" y1="180" x2="384" y2="180" stroke="#4a645d" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#seq-arrow)"/>
+          <rect x="404" y="164" width="192" height="16" fill="#fffefa"/>
+          <text x="500" y="174" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">3: 执行动作 a_t^B (同步 WM 积分下一物理态)</text>
+
+          <!-- Msg 4 (y=268, inside ALT region 1): Student -> Gate (Headline Focal Solid Terracotta) -->
+          <line x1="624" y1="268" x2="856" y2="268" stroke="#b55236" stroke-width="1.6" marker-end="url(#seq-arrow-focal)"/>
+          <rect x="632" y="252" width="216" height="16" fill="#fffefa"/>
+          <text x="740" y="262" fill="#b55236" font-size="8.8" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">4: stopgrad(live_Actor) 动作对齐 + DAgger</text>
+
+          <!-- Msg 5 (y=304, inside ALT region 1): Gate -> Student (return dashed + filled) -->
+          <line x1="856" y1="304" x2="624" y2="304" stroke="#4a645d" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#seq-arrow)"/>
+          <rect x="632" y="288" width="216" height="16" fill="#fffefa"/>
+          <text x="740" y="298" fill="#112a25" font-size="8.8" font-family="'IBM Plex Mono', monospace" text-anchor="middle">5: g = α g_fit + β g_RL · 几何对齐 t-Δ [Q8]</text>
+
+          <!-- Msg 6 (y=372, inside ALT region 2): Z_t -> Gate -->
+          <line x1="140" y1="372" x2="856" y2="372" stroke="#4a645d" stroke-width="1.2" marker-end="url(#seq-arrow)"/>
+          <rect x="336" y="356" width="328" height="16" fill="#fffefa"/>
+          <text x="500" y="366" fill="#8c6223" font-size="8.8" font-family="'IBM Plex Mono', monospace" text-anchor="middle">6: E_{t,b}=0 剔除 DAgger 分母 · 保持局部关键体安全 &amp; 腕 PD</text>
+
+          <!-- Msg 7 (y=408, inside ALT region 2): Gate -> Student (return dashed + filled) -->
+          <line x1="856" y1="408" x2="624" y2="408" stroke="#4a645d" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#seq-arrow)"/>
+          <rect x="636" y="392" width="208" height="16" fill="#fffefa"/>
+          <text x="740" y="402" fill="#112a25" font-size="8.8" font-family="'IBM Plex Mono', monospace" text-anchor="middle">7: 纯 RL 切零制动/双脚静站 + ok 门控提交</text>
+        </svg>
+        <figcaption>
+          <strong>图 5 · 学生端因果规划状态机、传感器延迟队列与监督资格分流闭环时序图</strong>：采集期与 <span class="m">H=32</span> 想象期严格复用同一套状态递推，通过 <code>ALT</code> 资格谓词 <span class="m">E<sub>t,b</sub></span> 彻底解耦“域内因果斜坡 DAgger 蒸馏”与“域外任意切零纯 RL 自稳”，消除分母稀释与安全约束旁路。
+        </figcaption>
+      </figure>
+
+      <h3>5.2 有记忆滞回因果航向、传感器双态队列、腕部 PD 迁移与雅可比对齐（修复 <code>Q6 / C5 / C9 / C10-rev / C11 / Q7 / C7-rev</code>）</h3>
+      <ol>
+        <li><strong>有记忆滞回因果航向估计器（<code>Q6</code>）</strong>：维护每世界上一拍单位航向向量 <span class="m">u<sub>t-1</sub> = (cos ψ<sub>t-1</sub>, sin ψ<sub>t-1</sub>)</span>（重置时由初始根旋转前轴或侧轴确定性初始化）。设当拍前轴水平投影模长 <span class="m">r<sub>x</sub> = √(R<sub>00</sub><sup>2</sup> + R<sub>10</sub><sup>2</sup>)</span>，滞回阈值 <span class="m">[r<sub>lo</sub>, r<sub>hi</sub>] = [0.15, 0.30]</span>：当 <span class="m">r<sub>x</sub> ≥ r<sub>hi</sub></span> 时采用前轴航向；当 <span class="m">r<sub>x</sub> ≤ r<sub>lo</sub></span> 时采用侧轴正交航向 <span class="m">(R<sub>11</sub>, -R<sub>01</sub>)/r<sub>y</sub></span> 并与 <span class="m">u<sub>t-1</sub></span> 做符号对齐（若内积 <span class="m">&lt;0</span> 则保持连续分支，彻底消灭 <span class="m">cos θ=-0.25</span> 处的 180° 翻转！）；过渡带内按置信度在单位圆最短弧 <span class="m">SO(2)</span> 上平滑插值（绝不做穿过零向量的笛卡尔线性平均）。</li>
+        <li><strong>同步物理态与延迟策略传感器环分离（<code>C5 / Q8</code>）</strong>：在回放缓冲保存 <code>(body_lag, prev_body, held_body, depth_lag, depth_ring_idx, img_age)</code>，想象展开中物理 WM 始终读取同步真值/预测态 <span class="m">S<sub>t</sub></span>，而策略读取递推的延迟环形缓冲（仅同一世界的原始图与镜像图共享延迟/保持抽样，独立采样行各自独立），修复 25% 世界 <span class="m">o<sub>-1</sub>→ o<sub>1</sub></span> 的 40 ms 跳帧；辅助头几何可见性目标按 <code>img_age</code> 对齐成像时刻 <span class="m">t-Δ</span>，接触目标保持当前时刻 <span class="m">t</span>。</li>
+        <li><strong>学生独立腕部 PD 护栏、局部安全终止与双脚联合概率（<code>C9 / C10-rev / C11</code>）</strong>：
+          <ul>
+            <li>新增学生可用参数 <code>--student_wrist_pd_scale 1.0 --student_wrist_pd_tail_cap 8.0</code>，按有效限幅 <span class="m">τ<sub>eff</sub> = min(τ<sub>nom</sub>·effort\<sub>s</sub>cale, τ<sub>nom</sub>)</span> 与 <span class="m">lag/4</span> 混合 <span class="m">(a<sub>t</sub>, a<sub>t-1</sub>)</span> 的源状态 PD 请求，并在预设中恢复 <code>loaded05</code> 持握/防滑/箱静止权重；</li>
+            <li>重构 <code>student_tracking</code>：对机器人与箱体施加共同水平平移 <span class="m">(p, p<sub>box</sub>) ↦ (p+Δ<sub>xy</sub>, p<sub>box</sub>+Δ<sub>xy</sub>)</span> 严格不变，<strong>完整保留</strong>相对根系关键体误差 <code>e_key_body_pos</code>、根高、倾角与相对箱位安全终止，且在 <code>stop_active / ramp_active</code> 时<strong>仅豁免全局参考跟随项、绝不清零局部安全项</strong>；</li>
+            <li><code>WorldModel.contact_probabilities</code> 新增输出完整 16 类 <code>joint_probs[..., 12:16].sum(-1)</code> 精确双脚同时触地概率，替换 <code>carry_task.py:220,233</code> 中的边缘乘积。</li>
+          </ul>
+        </li>
+        <li><strong>函数式停止参数梯度的实时 Actor 蒸馏与单/双优化器同点对照（<code>Q7 / C7-rev</code>）</strong>：
+          在 <code>command_alignment</code> 中，教师靶动作 <span class="m">a<sub>A</sub></span> 继续由 <code>frozen_teacher</code> 生成（防止目标漂移），学生预测动作 <span class="m">a<sub>B</sub></span> 改为通过 <code>torch.func.functional_call(policy.actor, detached_actor_params, (actor_in,))</code> 前向计算——既确保 <code>fit_cmd</code> 绝不篡改共享 Actor 权重，又使 <code>cmd_encoder</code> 与 <code>hat_rel</code> 始终对齐当前实时 Actor 的真实输入雅可比！在此基础上，于相同 <span class="m">θ</span> 点对 12 个共享张量执行单优化器合成梯度 <span class="m">g = α g<sub>fit</sub> + β g<sub>RL</sub></span>（统一梯度裁剪与有效步预算，<code>cmd_aux_head</code> 保持独立监督组）与双优化器的配对消融。</li>
+      </ol>
+    </section>
+
+    <!-- ==================== CHAPTER 6 ==================== -->
+    <section class="chapter" id="ch6">
+      <span class="eyebrow">Chapter 06 · File-by-File Code Modification Blueprint &amp; Migration Contracts</span>
+      <h2>六、逐文件代码级重构蓝图与迁移兼容性契约</h2>
+
+      <p>
+        本章给出可直接落地实施的逐文件代码修改蓝图。所有代码片段均严格遵守以下三条底层红线：<strong>① 固定张量形状与设备端零宿主同步（<code>--cuda_graph --no_sync --compile_more</code> 多次重放等价）；② <code>1::2</code> 奇数行镜像对称性不变；③ 既有检查点代数等价无损加载（首层预激活最大偏差 <span class="m">≤ 2.84× 10<sup>-14</sup></span>）。</strong>
+      </p>
+
+      <h3>6.1 <code>src/blinkmimic/carry_gate.py</code> —— 修复 <code>Q1</code> 长片段路由丢失与 <code>Q2</code> 双评分器并行</h3>
+      <div class="diff-pair">
+        <div class="diff-col">
+          <div class="diff-head before">BEFORE · carry_gate.py:320-324, 379-381（遗漏 dynamics_actions）</div>
+          <pre><code>if self.long_probe is None:
+    self.long_probe = CarryGateProbe(
+        self.robot, self.motion, self.mdp, self.device,
+        self.goal_frames, self.hist,
+        chunk_envs=LONG_CLIPS, use_graph=self.use_graph)
+    self.long_probe._initialize(policy)</code></pre>
+        </div>
+        <div class="diff-col">
+          <div class="diff-head after">AFTER · 强制透传 dynamics_actions 并同步累计统一五任务 P/Y</div>
+          <pre><code>if self.long_probe is None:
+    self.long_probe = CarryGateProbe(
+        self.robot, self.motion, self.mdp, self.device,
+        self.goal_frames, self.hist,
+        chunk_envs=LONG_CLIPS, use_graph=self.use_graph,
+        dynamics_actions=self.dynamics_actions)
+    self.long_probe._initialize(policy)
+# 注：run_loaded05_full 子探针同样补齐 dynamics_actions=self.dynamics_actions；
+# _run_chunks 中同步维护 UnifiedFiveTaskStats，且提前退出条件改为：
+# active = (~self.env.done_eval) | self.physical.active | unified_stats.active</code></pre>
+        </div>
+      </div>
+
+      <h3>6.2 <code>src/blinkmimic/objective.py</code> &amp; <code>train.py</code> —— 修复 <code>C3 / Q10</code> 固定形状变长边界 Bootstrap</h3>
+      <div class="diff-pair">
+        <div class="diff-col">
+          <div class="diff-head before">BEFORE · train.py:1920-1925 &amp; objective.py:24-28（终点置 d=1 与固定 γ^H）</div>
+          <pre><code># train.py:1920-1925
+terminal_step = (torch.arange(1, HZ + 1, device=dev)[:, None] >= remaining
+                 if ALTERNATING else torch.stack(Fs) >= last)
+d = torch.where(terminal_step, 1.0, d)  # Bug: 耗时终点清零价值!
+
+# objective.py:24-28
+J = (disc * c_t * r).sum(0)
+if v_boot is not None:
+    J = J + (gamma**H) * c * v_boot      # Bug: 始终乘 γ^32 且取 S_32</code></pre>
+        </div>
+        <div class="diff-col">
+          <div class="diff-head after">AFTER · 固定形状逐轨迹 X_L 边界递推（FP64 对照误差 ≤ 4.44e-16）</div>
+          <pre><code># 1. 绝不在 clip_end / timeout 处将 d_fail 置为 1.0；L_b = remaining.clamp(0, HZ)
+# m_t: (HZ, B) = arange(HZ)[:, None] &lt; L_b;  s_t = 1.0 - d_fail
+def actor_objective_varlen(r, d_fail, v_L, gamma, m_t):
+    H, B = r.shape
+    D = torch.ones_like(d_fail[0])
+    J = torch.zeros_like(D)
+    c_other = []
+    alive = torch.ones_like(D)
+    for t in range(H):
+        c_other.append(alive)
+        s_t = 1.0 - d_fail[t]
+        J = J + D * torch.where(m_t[t], r[t], 0.0)
+        D = D * torch.where(m_t[t], gamma * s_t, 1.0)
+        alive = alive * torch.where(m_t[t], s_t, 1.0)
+    if v_L is not None:
+        J = J + D * v_L  # D 已精确等于 γ^{L_b} ∏_{k&lt;L_b} s_k，且 v_L 在未 detach 的 X_{L_b} 上求值
+    return J, torch.stack(c_other), alive
+
+def gae_targets_varlen(V, rews, d_fail, m_t, gamma, lam):
+    R = V[-1]
+    out = []
+    for t in range(rews.shape[0] - 1, -1, -1):
+        boot = rews[t] + gamma * (1.0 - d_fail[t]) * ((1.0 - lam) * V[t + 1] + lam * R)
+        R = torch.where(m_t[t], boot, V[t])  # t >= L_b 回填 V[t]，令 t = L_b - 1 精确吃满 V[L_b]
+        out.append(R)
+    return torch.stack(out[::-1])</code></pre>
+        </div>
+      </div>
+
+      <h3>6.3 <code>src/blinkmimic/joint_replay.py</code> —— 修复 <code>C2</code> 正支撑集内单次重分配提案</h3>
+      <div class="diff-pair">
+        <div class="diff-col">
+          <div class="diff-head before">BEFORE · joint_replay.py:34-48（全池 cap/M 倒灌零事件窗口）</div>
+          <pre><code>def bounded_proposal(scores, cap=8.):
+    total = scores.sum()
+    n = scores.numel()
+    uniform = torch.full_like(scores, 1. / n)
+    p = torch.where(total > 0, scores / total.clamp_min(1e-12), uniform)
+    limit = cap / n
+    q = p.clamp_max(limit)
+    mass = q.sum()
+    free = (limit - q).clamp_min(0.)
+    ...</code></pre>
+        </div>
+        <div class="diff-col">
+          <div class="diff-head after">AFTER · 正支撑集 S={s_i &gt; 0} 内部 κ/max(n_pos,1) 单次重分配</div>
+          <pre><code>def bounded_proposal_support(scores, kappa=4.):
+    if kappa &lt; 1.:
+        raise ValueError("support cap kappa must be >= 1.0")
+    M = scores.numel()
+    active = scores &gt; 0
+    n_pos = active.sum()
+    total = torch.where(active, scores, 0.).sum()
+    p = torch.where(active, scores / total.clamp_min(1e-12), 0.)
+    limit = torch.where(active, kappa / n_pos.clamp_min(1).to(scores.dtype), 0.)
+    v = torch.minimum(p, limit)
+    rem_cap = (limit - v).clamp_min(0.)
+    rem_sum = rem_cap.sum()
+    q_pos = torch.where(rem_sum &gt; 1e-12, v + (1. - v.sum()).clamp_min(0.) * rem_cap / rem_sum.clamp_min(1e-12), v)
+    uniform = torch.full_like(scores, 1. / M)
+    return torch.where(n_pos &gt; 0, q_pos / q_pos.sum().clamp_min(1e-12), uniform)</code></pre>
+        </div>
+      </div>
+
+      <h3>6.4 <code>src/blinkmimic/networks.py</code> &amp; <code>train.py</code> —— 修复 <code>Q3 / Q9 / C6</code> Critic 29D <code>a_prev</code> 扩维与精确仿射迁移</h3>
+      <pre><code># 1. 输入特征布局契约（Q3 + Q9）：
+#    Teacher Head : [base_features (1279D), a_prev_normed (29D)]            -> 1308D
+#    Student Head : [base_features (1279D), a_prev_normed (29D), cmd (10D)] -> 1318D（严禁右补零在 cmd 右侧！）
+# 2. 旧检查点无损迁移函数（在 train.py:1230 legacy_dual_critic 判定之前按 critic_input_version 拦截执行）：
+def migrate_critic_v1_to_v2(ck_critic, live_critic, mask_unboxed_payload=False):
+    # (a) 若启用无箱 payload 清零（C6），仅在单一有效 presence 列 idx_p=373 补偿一次 [374:398] 与 [1129:1279]：
+    if mask_unboxed_payload:
+        mu, std = ck_critic["norm.mean"], (ck_critic["norm.var"] + 1e-5).sqrt()
+        mu_p, sig_p = mu[373], std[373]
+        for prefix, norm_p in (("net", (mu_p, sig_p)), ("student_net", None)):
+            if f"{prefix}.0.weight" not in ck_critic:
+                continue
+            W = ck_critic[f"{prefix}.0.weight"].clone()
+            b = ck_critic[f"{prefix}.0.bias"].clone()
+            m_u = ck_critic["student_norm.mean"] if prefix == "student_net" else mu
+            s_u = (ck_critic["student_norm.var"] + 1e-5).sqrt() if prefix == "student_net" else std
+            c = (W[:, 374:398] @ (-m_u[374:398] / s_u[374:398])
+                 + W[:, 1129:1279] @ (-m_u[1129:1279] / s_u[1129:1279]))
+            W[:, 373] -= s_u[373] * c
+            b += (1.0 - m_u[373]) * c
+            ck_critic[f"{prefix}.0.weight"], ck_critic[f"{prefix}.0.bias"] = W, b
+    # (b) 在索引 1279 处插入 29 列全零权重（同步扩展 opt_v 中对应 exp_avg / exp_avg_sq 张量，保留 step 计数）：
+    W_tea = ck_critic["net.0.weight"]
+    if W_tea.shape[1] == 1279:
+        z_tea = W_tea.new_zeros((W_tea.shape[0], 29))
+        ck_critic["net.0.weight"] = torch.cat((W_tea, z_tea), dim=1)
+    if "student_net.0.weight" in ck_critic and ck_critic["student_net.0.weight"].shape[1] == 1289:
+        W_stu = ck_critic["student_net.0.weight"]
+        z_stu = W_stu.new_zeros((W_stu.shape[0], 29))
+        ck_critic["student_net.0.weight"] = torch.cat((W_stu[:, :1279], z_stu, W_stu[:, 1279:]), dim=1)</code></pre>
+
+      <h3>6.5 <code>src/blinkmimic/tri_latent.py</code>、<code>train.py</code> (<code>Q4/Q5</code>) 与 CUDA Graph 静态图安全核查清单</h3>
+      <ul>
+        <li><strong><code>tri_latent.py:122-128</code>（修复 <code>Q7</code> 实时 Actor 函数式动作对齐）</strong>：将 <code>action_b = teacher.actor_from_student_latent(body_b, depth_b, z_b)</code> 替换为对 <code>policy</code>（实时共享 Actor）的参数做 <code>{k: v.detach() for k, v in policy.actor.named_parameters()}</code> + <code>functional_call</code>（<code>body_norm</code> 同样使用停止统计更新的读取路径），保持 <code>action_a</code> 来自 <code>frozen_teacher</code>。</li>
+        <li><strong><code>train.py:509-555</code> &amp; <code>scripts/train.sh</code>（修复 <code>Q4</code> 四源优先级恢复）</strong>：<code>train.sh</code> 通过分隔符或环境变量传入用户原始 <code>forward</code> 参数列表；Python 解析器按 <code>架构硬校验 &gt; 用户显式 CLI 覆盖（含 0 与 --no_*） &gt; checkpoint prior &gt; preset 默认值</code> 合并，在 <code>log_dir/effective_args_diff.json</code> 写出完整差异表。</li>
+        <li><strong><code>train.py</code> &amp; <code>tri_training.py</code>（修复 <code>Q5</code> 设备端事务更新与 CUDA Graph 兼容性）</strong>：
+          <ol>
+            <li><strong>前向预清洗</strong>：凡带 <code>valid</code> 掩码的输入在进 <code>RunningNorm / FK / MLP / square()</code> 前先执行 <code>x = torch.where(valid, x, sentinel)</code>（旋转矩阵哨兵取 <span class="m">I<sub>3</sub></span>，帧索引取 <code>0</code>）；</li>
+            <li><strong>统计量暂存提交</strong>：WM 的 <code>z_mean / z_std / dz_std</code> 与 Critic 的 <code>RunningNorm</code> 先算出候选更新值，与损失和梯度裁剪范数共同构造 0 维设备布尔张量 <code>ok = (n_valid &gt; 0) &amp; finite_all</code>，仅在 <code>ok</code> 为真时通过 <code>torch.where(ok, candidate, old)</code> 写回；</li>
+            <li><strong>优化器与 EMA 同步门控</strong>：梯度先执行 <code>g.copy_(torch.where(ok, g, 0.0))</code>，再调用 <code>MuonAdam.step(ok=ok)</code> 或 <code>masked_step(opt, ok)</code>；<code>pi_avg</code> 改用设备端 0 维计数器 <code>ema_steps.add_(ok.long())</code>，移除 <code>train.py:3395-3398</code> 宿主补计数逻辑。</li>
+          </ol>
+        </li>
+      </ul>
+    </section>
+
+    <!-- ==================== CHAPTER 7 ==================== -->
+    <section class="chapter" id="ch7">
+      <span class="eyebrow">Chapter 07 · 4-Turn Adversarial Trajectory &amp; Rejected Proposals Archive</span>
+      <h2>七、Antigravity × Codex（<code>gpt-6.3-astra</code> <code>max</code>）交替四轮对抗演进与否决方案录</h2>
+
+      <p>
+        本次联合审计严格执行 <strong>“我方 #1 → Codex #1 → 我方 #2 → Codex #2 → 我方最终收敛”</strong> 的交替四轮反附和证伪协议（累计只读源码/权重探针事件 295 次，总推理核验耗时 61 分 23 秒）。下表与流程图完整记录了被数学反例或权重探针推翻的错误直觉与过强提案——<strong>保留这份否决档案可防止团队在后续开发中重踩相同陷阱</strong>：
+      </p>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 376" role="img" aria-labelledby="collab-flow-title collab-flow-desc">
+          <title id="collab-flow-title">Antigravity 与 Codex 交替四轮交叉证伪与数学方案收敛演进流程图</title>
+          <desc id="collab-flow-desc">顶行自左向右展示第1轮我方初始12项定量简报、第2轮Codex首轮反例与Q1至Q8补猎、第3轮我方源码复核与撤回修正、第4轮Codex权重级代数终审与Q9至Q11闭环；底行汇总被证伪撤回档案、代数迁移不变量与最终收敛的4阶段21项修复规范。</desc>
+          <defs>
+            <marker id="cf-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#4a645d"/>
+            </marker>
+            <marker id="cf-arrow-focal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#b55236"/>
+            </marker>
+            <marker id="cf-arrow-green" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#146c60"/>
+            </marker>
+          </defs>
+
+          <rect x="0" y="0" width="1000" height="376" fill="#fffefa"/>
+
+          <!-- Connectors BEFORE rects (all exact 4px grid orthogonal paths with r=8) -->
+          <line x1="224" y1="96" x2="264" y2="96" stroke="#4a645d" stroke-width="1.3" marker-end="url(#cf-arrow)"/>
+          <line x1="472" y1="96" x2="512" y2="96" stroke="#4a645d" stroke-width="1.3" marker-end="url(#cf-arrow)"/>
+          <line x1="712" y1="96" x2="752" y2="96" stroke="#4a645d" stroke-width="1.3" marker-end="url(#cf-arrow)"/>
+
+          <!-- Turn 2 (368,144) -> Node 5 Retired Archive (200,232) -->
+          <path d="M 368,144 V 180 Q 368,188 360,188 H 208 Q 200,188 200,196 V 232" fill="none" stroke="#4a645d" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#cf-arrow)"/>
+          <!-- Turn 4 (820,144) -> Node 6 Algebraic Guards (512,232) -->
+          <path d="M 820,144 V 180 Q 820,188 812,188 H 520 Q 512,188 512,196 V 232" fill="none" stroke="#146c60" stroke-width="1.3" marker-end="url(#cf-arrow-green)"/>
+          <!-- Turn 4 (896,144) -> Node 7 Final Converged Spec (896,232) -->
+          <line x1="896" y1="144" x2="896" y2="232" stroke="#b55236" stroke-width="1.6" marker-end="url(#cf-arrow-focal)"/>
+          <!-- Node 6 (648,280) -> Node 7 (688,280) -->
+          <line x1="648" y1="280" x2="688" y2="280" stroke="#b55236" stroke-width="1.5" marker-end="url(#cf-arrow-focal)"/>
+
+          <!-- 7 Nodes (strictly on 4px grid) -->
+          <!-- N1: Turn 1 -->
+          <rect x="32" y="48" width="192" height="96" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="128" y="70" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">TURN 1 · ANTIGRAVITY #1</text>
+          <text x="128" y="90" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">全仓深读 + CPU 定量探针</text>
+          <text x="128" y="108" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">提出 C1–C12 初始主张</text>
+          <text x="128" y="126" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">检出04劫持/cap=8/d=1坍缩</text>
+
+          <!-- N2: Turn 2 -->
+          <rect x="264" y="48" width="208" height="96" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="368" y="70" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">TURN 2 · CODEX #1 (37m08s)</text>
+          <text x="368" y="90" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">184次核查 · 反例与深潜补猎</text>
+          <text x="368" y="108" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">证伪 C7-2/C10-1/朴素C3填充</text>
+          <text x="368" y="126" fill="#146c60" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">新增捕获 Q1–Q8 八项缺陷</text>
+
+          <!-- N3: Turn 3 -->
+          <rect x="512" y="48" width="200" height="96" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.2"/>
+          <text x="612" y="70" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">TURN 3 · ANTIGRAVITY #2</text>
+          <text x="612" y="90" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">零附和源码复核与数学重构</text>
+          <text x="612" y="108" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">撤回2伪项 · 核实接纳 Q1–Q8</text>
+          <text x="612" y="126" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">对齐变长 X_L 与 4阶段正交表</text>
+
+          <!-- N4: Turn 4 -->
+          <rect x="752" y="48" width="216" height="96" rx="6" fill="#fffefa" stroke="#146c60" stroke-width="1.4"/>
+          <text x="860" y="70" fill="#8c6223" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">TURN 4 · CODEX #2 (24m15s)</text>
+          <text x="860" y="90" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">111次核查 · 权重级迁移终审</text>
+          <text x="860" y="108" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">确认 C3/C5/C7/C9/C11/Q1..3/7/8</text>
+          <text x="860" y="126" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">补齐校准反例 &amp; Q9–Q11 迁移锁</text>
+
+          <!-- N5: Retired Archive -->
+          <rect x="64" y="232" width="272" height="104" rx="6" fill="#f7f5ee" stroke="#b5c3bc" stroke-width="1.2"/>
+          <text x="200" y="254" fill="#4a645d" font-size="11.5" font-weight="700" text-anchor="middle">被证伪撤回 / 否决的危险草案</text>
+          <text x="200" y="274" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">× C10-1 首拍深度门偏移 (不动点=0)</text>
+          <text x="200" y="292" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">× C7-2 hat_rel 断梯度 (一阶仍存)</text>
+          <text x="200" y="310" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">× 取消主CE的MIS / 仅置r=d=0填充</text>
+          <text x="200" y="326" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">× 学生Critic右补零(44.5) / 无记忆航向</text>
+
+          <!-- N6: Algebraic Guards -->
+          <rect x="376" y="232" width="272" height="104" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="512" y="254" fill="#112a25" font-size="11.5" font-weight="700" text-anchor="middle">第 4 轮补齐的代数与迁移硬约束</text>
+          <text x="512" y="274" fill="#146c60" font-size="9.2" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">✓ Q9 命令列前插29零列 (1.07e-14)</text>
+          <text x="512" y="292" fill="#146c60" font-size="9.2" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">✓ C6 含σ_p标准化仿射补偿 (2.84e-14)</text>
+          <text x="512" y="310" fill="#146c60" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">✓ Q11 辅助头入decoders护deploy_gate</text>
+          <text x="512" y="326" fill="#146c60" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">✓ C1 质量守恒 b_{t,k} &amp; 100ms/5ms口径</text>
+
+          <!-- N7: Final Converged Spec (Focal) -->
+          <rect x="688" y="232" width="280" height="104" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.8"/>
+          <text x="828" y="254" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">最终收敛方案 (Antigravity Synthesis)</text>
+          <text x="828" y="274" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">21 项确认缺陷 · 4 阶段正交路线</text>
+          <text x="828" y="292" fill="#112a25" font-size="9.5" font-family="'IBM Plex Mono', monospace" text-anchor="middle">25 组单变量最小证伪回归实验</text>
+          <text x="828" y="310" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">100% 兼容 CUDA Graph &amp; 旧权重迁移</text>
+          <text x="828" y="326" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">导出 -collab-v1.md 与本技术规范</text>
+        </svg>
+        <figcaption>
+          <strong>图 6 · Antigravity × Codex 交替四轮对抗演进与方案收敛轨迹</strong>：四轮交锋不仅将漏网的 <code>Q1–Q11</code>（长片段门控漏路由、评分器 35% 偏差、Critic 缺失 <code>a_prev</code>、双头扩维删头陷阱、<code>deploy_gate</code> 键校验崩溃等）一网打尽，还拦截了 6 个若直接写码会导致函数跳变或概率失准的初版修补草案。
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>被否决 / 修正的初版草案</th>
+              <th>证伪反例或物理机制</th>
+              <th>最终收敛的严谨替代方案</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>取消主 16 类 <code>contact_loss</code> 的 MIS 权重以放大稀有模态梯度</td>
+              <td>直接改变分类交叉熵的贝叶斯最优分布，破坏 <code>step_carry</code> 混合物理增量 <span class="m">δ=∑<sub>m</sub> p<sub>m</sub>δ<sub>m</sub></span> 依赖的真实接触概率语义。</td>
+              <td>主 <code>L_phys</code> 与主 <code>L_contact</code> 保留完整 MIS 权重 <span class="m">w<sub>i</sub></span>；事件强化置于独立 <code>decoders</code> 头并默认 <code>sg(h_t)</code>，强制在自然池验收 NLL/Brier。</td>
+            </tr>
+            <tr>
+              <td>在 <code>C3</code> 中仅将 <span class="m">t ≥ L<sub>b</sub></span> 填充步置 <span class="m">r<sub>t</sub>=0, d<sub>t</sub>=0</span></td>
+              <td><code>objective.py</code> 仍乘 <span class="m">γ<sup>32</sup></span> 且 <code>_gae_targets</code> 在填充步重复乘 <span class="m">γ</span>，<span class="m">L=1</span> 时 <span class="m">Y<sub>0</sub></span> 仅恢复到 <code>15.9259</code> 而非 <code>18.4000</code>。</td>
+              <td>采用 <span class="m">D<sub>t+1</sub> = D<sub>t</sub>where(m<sub>t</sub>, γ s<sub>t</sub>, 1) + D<sub>H</sub> V(X<sub>L<sub>b</sub></sub>)</span> 与 GAE 无效位回填 <span class="m">V<sub>t</sub></span>，双精度误差 <span class="m">≤ 4.44× 10<sup>-16</sup></span>。</td>
+            </tr>
+            <tr>
+              <td>学生双头 Critic 扩维时直接在输入末尾右补 29 个零列</td>
+              <td>学生首层末尾 10 列为已训练命令列（权重范数 <code>47.25</code>），右补零会将 <code>a_prev</code> 喂入命令列，首层误差高达 <strong>44.52</strong>，且触发 <code>legacy_dual_critic</code> 误删学生头。</td>
+              <td>引入显式 <code>critic_input_version=2</code>，按 <code>[base 1279D, a_prev 29D, cmd 10D]</code> 在命令列之前插零列，误差仅 <strong>1.07e-14</strong>。</td>
+            </tr>
+            <tr>
+              <td>清零 Critic 无箱特征时按原始二值 <span class="m">p ∈ {0,1}</span> 做首层偏置补偿</td>
+              <td><code>presence</code> 自身亦经过 <code>Critic.norm</code>（<span class="m">μ<sub>p</sub>=0.882, σ<sub>p</sub>=0.323</span>），未计入 <span class="m">σ<sub>p</sub></span> 导致教师首层预激活跳变高达 <strong>86.44</strong>。</td>
+              <td>按 <span class="m">p = σ<sub>p</sub> z<sub>p</sub> + μ<sub>p</sub></span> 推导 <span class="m">W'<sub>p</sub> = W<sub>p</sub> - σ<sub>p</sub> c,  b' = b + (1-μ<sub>p</sub>)c</span>（仅选单列 <code>idx=373</code> 补偿一次），误差 <strong>2.84e-14</strong>。</td>
+            </tr>
+            <tr>
+              <td>直接将学生速度奖励替换为无记忆单帧 <code>safe_yaw_mat</code></td>
+              <td>纯俯仰旋转越过 <span class="m">cos θ = -0.25</span> 时前轴与侧轴水平朝向相反，引发 <strong>180° 瞬时翻转跳变</strong>。</td>
+              <td>引入带上一拍航向状态 <span class="m">u<sub>t-1</sub></span>、符号连续分支选择与滞回带 <span class="m">[0.15, 0.30]</span> 的 <span class="m">SO(2)</span> 最短弧因果航向估计器。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== CHAPTER 8 ==================== -->
+    <section class="chapter" id="ch8">
+      <span class="eyebrow">Chapter 08 · Phased Rollout Roadmap &amp; Minimal Falsification Matrix</span>
+      <h2>八、四阶段正交实施路线图、单变量证伪矩阵与待人工拍板项</h2>
+
+      <p>
+        为彻底终结“一次改五处参数，涨了不知谁的功劳、崩了不知谁的锅”的耦合试错循环，所有 21 项技术修复被严格编排为 <strong>Phase 0 → Phase 3 四个门控阶段</strong>，每个算法假设赋予唯一实验编号与明确的淘汰阈值：
+      </p>
+
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 1000 356" role="img" aria-labelledby="roadmap-title roadmap-desc">
+          <title id="roadmap-title">Phase 0 至 Phase 3 四阶段正交推进与量化准入门控路线图</title>
+          <desc id="roadmap-desc">顶行为四个依序推进的研发阶段卡片（Phase 0 测量恢复与边界基座、Phase 1 马尔可夫价值与时空一致、Phase 2 教师 Joint16-v2 单变量消融、Phase 3 学生因果蒸馏与真机闭环），底行为对应的四个准入验收门控 Gate G0 至 Gate G3。</desc>
+          <defs>
+            <marker id="rm-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#4a645d"/>
+            </marker>
+            <marker id="rm-arrow-focal" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="#b55236"/>
+            </marker>
+          </defs>
+
+          <rect x="0" y="0" width="1000" height="356" fill="#fffefa"/>
+
+          <!-- Connectors BEFORE rects (all horizontal/vertical exact 4px grid lines) -->
+          <!-- Horizontal Phase progression -->
+          <line x1="248" y1="100" x2="272" y2="100" stroke="#4a645d" stroke-width="1.4" marker-end="url(#rm-arrow)"/>
+          <line x1="488" y1="100" x2="512" y2="100" stroke="#b55236" stroke-width="1.5" marker-end="url(#rm-arrow-focal)"/>
+          <line x1="728" y1="100" x2="752" y2="100" stroke="#b55236" stroke-width="1.5" marker-end="url(#rm-arrow-focal)"/>
+
+          <!-- Vertical Phase -> Gate verification -->
+          <line x1="140" y1="164" x2="140" y2="212" stroke="#4a645d" stroke-width="1.2" marker-end="url(#rm-arrow)"/>
+          <line x1="380" y1="164" x2="380" y2="212" stroke="#4a645d" stroke-width="1.2" marker-end="url(#rm-arrow)"/>
+          <line x1="620" y1="164" x2="620" y2="212" stroke="#b55236" stroke-width="1.4" marker-end="url(#rm-arrow-focal)"/>
+          <line x1="860" y1="164" x2="860" y2="212" stroke="#4a645d" stroke-width="1.2" marker-end="url(#rm-arrow)"/>
+
+          <!-- Horizontal Gate chain -->
+          <line x1="248" y1="268" x2="272" y2="268" stroke="#4a645d" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#rm-arrow)"/>
+          <line x1="488" y1="268" x2="512" y2="268" stroke="#4a645d" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#rm-arrow)"/>
+          <line x1="728" y1="268" x2="752" y2="268" stroke="#4a645d" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#rm-arrow)"/>
+
+          <!-- 8 Nodes (4 Phases + 4 Gates, all exact 4px grid) -->
+          <!-- Phase 0 -->
+          <rect x="32" y="36" width="216" height="128" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.3"/>
+          <text x="140" y="58" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">PHASE 0 · 确定性基座修复</text>
+          <text x="140" y="78" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">评测/恢复/边界/数值事务</text>
+          <text x="140" y="98" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Q1 long_probe 补齐路由</text>
+          <text x="140" y="114" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Q2 同轨双评 · Q4 四源恢复</text>
+          <text x="140" y="130" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Q5 NaN事务 · Q9/Q11 版本锁</text>
+          <text x="140" y="146" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• C3/Q10 变长 X_L 边界递推</text>
+
+          <!-- Phase 1 -->
+          <rect x="272" y="36" width="216" height="128" rx="6" fill="#fffefa" stroke="#4a645d" stroke-width="1.3"/>
+          <text x="380" y="58" fill="#4a645d" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">PHASE 1 · 状态与时空一致</text>
+          <text x="380" y="78" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">马尔可夫价值与因果坐标</text>
+          <text x="380" y="98" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Q3 Critic +29D a_prev 通道</text>
+          <text x="380" y="114" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• C5 想象传感器延迟/保持环</text>
+          <text x="380" y="130" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Q6 有记忆滞回因果航向</text>
+          <text x="380" y="146" fill="#4a645d" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• C6 含σ_p仿射补偿无箱掩码</text>
+
+          <!-- Phase 2 (Focal) -->
+          <rect x="512" y="36" width="216" height="128" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.8"/>
+          <text x="620" y="58" fill="#b55236" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="700" text-anchor="middle">PHASE 2 · 教师 JOINT16-V2</text>
+          <text x="620" y="78" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">单变量正交配对训练消融</text>
+          <text x="620" y="98" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E2.1 04≤0.12 · E2.2 soft_cap</text>
+          <text x="620" y="114" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E2.3 l05保底 · E2.4 PD切线尾</text>
+          <text x="620" y="130" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E2.5 三拍 F_t · E2.6 支撑封顶</text>
+          <text x="620" y="146" fill="#b55236" font-size="9.2" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• E2.7..9 先验π⁰ + L_mode + FK</text>
+
+          <!-- Phase 3 -->
+          <rect x="752" y="36" width="216" height="128" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.5"/>
+          <text x="860" y="58" fill="#146c60" font-size="9.5" font-family="'IBM Plex Mono', monospace" font-weight="700" text-anchor="middle">PHASE 3 · 学生因果闭环</text>
+          <text x="860" y="78" fill="#112a25" font-size="12" font-weight="700" text-anchor="middle">达标教师上的可部署蒸馏</text>
+          <text x="860" y="98" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E3.1 学生独立腕 PD + l05权重</text>
+          <text x="860" y="114" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E3.2 统一状态机 Z_t + E_{t,b}</text>
+          <text x="860" y="130" fill="#112a25" font-size="9.2" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• E3.3 平移不变局部安全 + 双脚</text>
+          <text x="860" y="146" fill="#146c60" font-size="9.2" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• E3.4 实时Actor对齐 + 单AdamW</text>
+
+          <!-- Gate G0 -->
+          <rect x="32" y="212" width="216" height="108" rx="6" fill="#f7f5ee" stroke="#b5c3bc" stroke-width="1.2"/>
+          <text x="140" y="234" fill="#112a25" font-size="11" font-weight="700" text-anchor="middle">准入门控 G0 (零GPUCPU单测)</text>
+          <text x="140" y="254" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 变长 J/GAE 误差 ≤ 4.44e-16</text>
+          <text x="140" y="270" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• Critic/WM 迁移 ≤ 2.84e-14</text>
+          <text x="140" y="286" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• NaN 注入回滚 &amp; Graph 重放全同</text>
+          <text x="140" y="302" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 父子探针 32 长片段零差异</text>
+
+          <!-- Gate G1 -->
+          <rect x="272" y="212" width="216" height="108" rx="6" fill="#f7f5ee" stroke="#b5c3bc" stroke-width="1.2"/>
+          <text x="380" y="234" fill="#112a25" font-size="11" font-weight="700" text-anchor="middle">准入门控 G1 (可观测性校验)</text>
+          <text x="380" y="254" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• lag=4 分层 Bellman 残差下降</text>
+          <text x="380" y="270" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 延迟时间戳序列 0 跳帧</text>
+          <text x="380" y="286" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 俯仰穿越 [-0.3, -0.2] 连续无翻</text>
+          <text x="380" y="302" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• T_A 不退化 (&lt; 0.5% 波动)</text>
+
+          <!-- Gate G2 -->
+          <rect x="512" y="212" width="216" height="108" rx="6" fill="#faf0ec" stroke="#b55236" stroke-width="1.4"/>
+          <text x="620" y="234" fill="#112a25" font-size="11" font-weight="700" text-anchor="middle">准入门控 G2 (教师物理达标)</text>
+          <text x="620" y="254" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• deploy_v1 全库统一 P ≥ 85%</text>
+          <text x="620" y="270" fill="#b55236" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• 02 P ≥ 80% · loaded05 P ≥ 70%</text>
+          <text x="620" y="286" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 自然池接触 NLL/Brier 不劣化</text>
+          <text x="620" y="302" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 100ms/5ms 两级腕饱和显著下降</text>
+
+          <!-- Gate G3 -->
+          <rect x="752" y="212" width="216" height="108" rx="6" fill="#eaf3ef" stroke="#146c60" stroke-width="1.4"/>
+          <text x="860" y="234" fill="#112a25" font-size="11" font-weight="700" text-anchor="middle">准入门控 G3 (真机部署就绪)</text>
+          <text x="860" y="254" fill="#146c60" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• 前缀不变性 Δcmd_t, Δa_t ≡ 0</text>
+          <text x="860" y="270" fill="#146c60" font-size="9" font-family="'IBM Plex Mono', monospace" font-weight="600" text-anchor="middle">• 任意时刻切零 6s 静站稳定达标</text>
+          <text x="860" y="286" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• 五任务最低组 Y 与安全裕度过线</text>
+          <text x="860" y="302" fill="#4a645d" font-size="9" font-family="'IBM Plex Mono', monospace" text-anchor="middle">• nonfinite_failed == 0</text>
+        </svg>
+        <figcaption>
+          <strong>图 7 · 四阶段正交实施与门控验收流水线</strong>：Phase 0 全部可在数分钟内通过 CPU/短程 GPU 确定性单元测试闭环；只有通过前序门控的单一有效机制才被合入下一阶段基线。
+        </figcaption>
+      </figure>
+
+      <h3>8.1 单变量最小证伪实验矩阵（摘录核心控制项）</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>实验编号</th>
+              <th>关联主张</th>
+              <th>唯一受控自变量（其余配置与随机流严格锁定）</th>
+              <th>核心观测指标与证伪/淘汰判据</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Exp-0.1..0.5</code></td>
+              <td><code>Q1/Q2/Q4/Q5/C3</code></td>
+              <td>依次合入 <code>long_probe</code> 路由、双评分器、四源恢复解析、NaN 事务回滚、变长 <span class="m">X<sub>L<sub>b</sub></sub></span> 递推</td>
+              <td>父子探针逐拍差 `=0`；15107 `02` 复现 `legacy=1366, P=838`；NaN 注入步参数/EMA/统计量零变化；eager 与 CUDA Graph 重放一致。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-1.1</code></td>
+              <td><code>Q3 + Q9</code></td>
+              <td>双头 Critic 命令列前插 29D <code>a_prev</code>（零初始化新列 + 独立 <code>RunningNorm(29)</code>）</td>
+              <td>迁移初态价值误差 <span class="m">≤ 10<sup>-13</sup></span>；训练后 <code>lag=4</code> 边界步分层 Bellman 残差与末拍腕冲击显著低于 1279D 对照组，否则回退。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-1.2 / 1.3</code></td>
+              <td><code>C5 / Q6</code></td>
+              <td>分别独立开启想象 <code>DeploySensorBuffer</code> 队列 / 有记忆滞回因果航向奖励</td>
+              <td>递增时间戳测试无 <span class="m">o<sub>-1</sub>→ o<sub>1</sub></span> 跳帧；纯俯仰穿越 <span class="m">cos θ∈[-0.3,-0.2]</span> 最大单拍航向角跳变 <span class="m">&lt;5^°</span>，<code>03</code> 速度跟踪误差下降。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-2.1..2.3</code></td>
+              <td><code>C1</code> 课程</td>
+              <td>分别独立开启：① <code>04 cap=0.12</code>；② <code>reset_soft_bin_cap=0.005</code>；③ <code>loaded05</code> 子组保底 6%</td>
+              <td>同时报告重置占比、采集帧占比、WM/Actor 有效步占比；若 <code>02 P</code> 或 <code>loaded05 P</code> 在配对种子上无净增益或 <code>04 T_B</code> 跌破门槛则淘汰。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-2.4 / 2.5</code></td>
+              <td><code>C1</code> 物理</td>
+              <td>分别独立开启：① <code>teacher_pd_tail_cap=8.0</code>（对比逐腕 sum vs LSE）；② 三拍首次违约 <span class="m">F<sub>t</sub></span></td>
+              <td>5 ms 与 100 ms 两级腕饱和率及 <span class="m">u≥ 8</span> 占比显著下降；<code>02</code> 3–5 拍双脱回合数（基线 551）显著减少且不引发提前摔倒逃避惩罚。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-2.6..2.9</code></td>
+              <td><code>C2 / C4</code></td>
+              <td>分别独立开启：① 支撑集内封顶 <span class="m">κ=4</span>；② 逆频模态评分；③ 先验 <span class="m">π<sup>0</sup>(h)</span> + <span class="m">ℒ<sub>mode</sub></span>；④ Actor 期 FK 梯度</td>
+              <td>保留自然池上接触 NLL、Brier 分数不得劣化，ESS 可控，稀有释放/单手模态单步物理误差与 `E8/E32` 改善；FK 雅可比与子步扰动同向。</td>
+            </tr>
+            <tr>
+              <td><code>Exp-3.1..3.4</code></td>
+              <td><code>C9/C8/C10/Q7/C7</code></td>
+              <td>在 G2 达标教师上依次开启：学生腕 PD + <code>l05</code> → 状态机 <span class="m">Z<sub>t</sub></span> + <span class="m">E<sub>t,b</sub></span> → 局部安全终止 → 函数式实时 Actor + 单 AdamW</td>
+              <td>前缀不变性测试 <span class="m">Δ c<sub>t</sub> ≡ 0</span>；任意切零 6 s 停稳达标；同 <span class="m">θ</span> 点合成更新余弦与五任务最差组 `Y` 优于双优化器/冻结 Actor 对照。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>8.2 待业务与真机接口拍板的四项外部决策（Human Decisions Needed）</h3>
+      <div class="card-grid">
+        <div class="card">
+          <h4>决策 1 · 子任务终点价值契约</h4>
+          <p><strong>默认基线</strong>：沿用 <code>env.py:930</code> 全部五任务在 <code>clip_end</code> 均为行政截断延续价值（<span class="m">e<sub>t</sub>=0</span>，防末帧松懈摔倒）。若未来某一次性子任务需严格有限时域终止（<span class="m">e<sub>t</sub>=1</span>），必须将归一化剩余时间 <span class="m">τ<sub>rem</sub></span> 同时喂入策略与 Critic。</p>
+        </div>
+        <div class="card">
+          <h4>决策 2 · 真机高层感知/指令接口</h4>
+          <p>需确认宇树 G1 板载导航/视觉栈在真机部署时能否稳定提供 <strong>任务模式触发 + 台面高度/距离 ROI 估计</strong>（对应主推因果 10D <code>SchemeBCausalPlanner</code>），还是仅提供纯平面速度摇杆（对应纯 7D 路线 B）。</p>
+        </div>
+        <div class="card">
+          <h4>决策 3 · Stage 2 晋级与安全硬门槛</h4>
+          <p>需确认 Stage 2→3 晋级是否将 <code>loaded05</code> 从“仅考核前 5 拍建握”升级为考核完整 299 拍持续抓持统一 <code>P</code>，以及桌体穿透（当前实心柱代理 695/3186 回合触发）在真机验收中是否定为硬失败（决定是否开启桌板物理碰撞位）。</p>
+        </div>
+        <div class="card">
+          <h4>决策 4 · 配对消融算力与种子预算</h4>
+          <p>单次 2h 训练 + 同库 3× 扰动评测仅能度量同检查点扰动方差，无法估计跨训练种子的优化方差。建议核心胜出机制（Phase 2/3）至少运行 <code>2–3</code> 个独立训练随机种子做配对显著性决策。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== CHAPTER 9 ==================== -->
+    <section class="chapter" id="ch9">
+      <span class="eyebrow">Chapter 09 · Complete Codebase Evidence Index &amp; Glossary</span>
+      <h2>九、全仓核心模块—类—函数证据索引与术语对照表</h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>源码文件路径</th>
+              <th>核心类 / 函数与行号锚点</th>
+              <th>职责摘要及关联审计编号</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><a href="../src/blinkmimic/networks.py"><code>src/blinkmimic/networks.py</code></a></td>
+              <td><code>RunningNorm (26-71)</code> · <code>dynamics_action_inputs (85-95)</code> · <code>WorldModel.step_carry (348-382)</code> · <code>wrist_geometry (383-401)</code> · <code>Critic (613-710)</code></td>
+              <td>结构性动作延迟路由、16模态专家与掌箱 FK 几何门控、双头价值网络与归一化器（关联 <code>C4, C6, C11, Q3, Q9, Q11</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/joint_replay.py"><code>src/blinkmimic/joint_replay.py</code></a></td>
+              <td><code>contact_mode_id (7-20)</code> · <code>bounded_proposal (34-48)</code> · <code>sample_joint_windows (64-78)</code></td>
+              <td>16模态手脚联合回放分层（50% 自然 + 25% 模态 + 25% 跳变）与无偏 MIS 权重计算（关联 <code>C2</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/teacher_route_a.py"><code>src/blinkmimic/teacher_route_a.py</code></a></td>
+              <td><code>teacher_hold_penalty (86-128)</code> · <code>consec_loss_proxy (131-149)</code> · <code>teacher_wrist_pd_penalty (171-209)</code></td>
+              <td>教师 M2 双手保持惩罚、三连拍代理与含切线尾的腕部 PD 力矩惩罚（关联 <code>C1, C9</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/tri_latent.py"><code>src/blinkmimic/tri_latent.py</code></a></td>
+              <td><code>init/step_depth_gate (81-90)</code> · <code>command_alignment (110-132)</code> · <code>TriLatentPolicy (243-415)</code></td>
+              <td>师生共享 1310D Actor、特权/深度/命令三编码器、<code>hat_rel</code> 相对根旋转残差与动作对齐（关联 <code>C7, C10-1, Q7, Q8</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/tri_training.py"><code>src/blinkmimic/tri_training.py</code></a></td>
+              <td><code>_command_supervision (574-601)</code> · <code>fit_cmd (657-712)</code> · <code>fit_wm (714-816)</code></td>
+              <td>世界模型多步展开训练、16模态接触交叉熵加权、影子/交替命令编码器监督更新（关联 <code>C2, C4, C5, C7, Q5, Q7, Q8</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/train.py"><code>src/blinkmimic/train.py</code></a></td>
+              <td><code>resume merge (509-555)</code> · <code>_wm_err (1360-1375)</code> · <code>_gae_targets (1498-1506)</code> · <code>actor_update (1715-2061)</code> · <code>critic_update (2068-2123)</code></td>
+              <td>主训练循环、CUDA Graph 捕获、SHAC <span class="m">H=32</span> 想象 BPTT、双优化器步进与门控调度（关联 <code>C1, C3, C5, C7, C8, C10, Q1–Q5, Q9, Q10</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/objective.py"><code>src/blinkmimic/objective.py</code></a></td>
+              <td><code>actor_objective (8-28)</code></td>
+              <td>可微存活乘积循环 `loop_cumprod` 与终端价值 Bootstrap 目标（关联 <code>C3</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/env.py"><code>src/blinkmimic/env.py</code></a> &amp; <a href="../src/blinkmimic/carry_reset.py"><code>carry_reset.py</code></a></td>
+              <td><code>reset_probabilities (484-535)</code> · <code>step_core (857-898)</code> · <code>project_stage_distribution (86-128)</code></td>
+              <td>200 Hz MuJoCo Warp 四子步物理推进、6,784 bin 难度课程分布与阶段上下限投影（关联 <code>C1, C3, Q10</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/mdp.py"><code>src/blinkmimic/mdp.py</code></a> &amp; <a href="../src/blinkmimic/carry_task.py"><code>carry_task.py</code></a></td>
+              <td><code>MDP.reward/termination/critic_features (210-335)</code> · <code>CarryStudentTask.reward (148-316)</code> · <code>UnifiedFiveTaskStats (855-870)</code></td>
+              <td>参考跟踪奖励、软硬终止、Critic 特征组装、学生五任务奖励与统一物理 <code>P / Y</code> 判定（关联 <code>C1, C6, C9, C10-rev, C11, Q2, Q3, Q6</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/cmd_gen.py"><code>src/blinkmimic/cmd_gen.py</code></a>, <a href="../src/blinkmimic/causal_planner.py"><code>causal_planner.py</code></a>, <a href="../src/blinkmimic/online_cmd.py"><code>online_cmd.py</code></a></td>
+              <td><code>lookahead_continuous (149-182)</code> · <code>SchemeBCausalPlanner (95-216)</code> · <code>OnlineCommands (23-123)</code></td>
+              <td>离线前视指令生成、五次多项式因果姿态斜坡规划器与在线切零停止增强（关联 <code>C8, Q6, Q10</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="../src/blinkmimic/carry_gate.py"><code>src/blinkmimic/carry_gate.py</code></a> &amp; <a href="../src/blinkmimic/deploy_gate.py"><code>deploy_gate.py</code></a></td>
+              <td><code>CarryGateProbe (271-475)</code> · <code>resolve_teacher_wm_ref (92-152)</code></td>
+              <td>Stage 1/1.5/2/3 晋级探针、长片段分块评估、内嵌教师参考 WM 强校验与选模门控（关联 <code>C10-1, Q1, Q2, Q11</code>）。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="doc-footer">
+      <strong>BlinkMimic · Latent DAgger 师生全栈深度审计与修复优化方案</strong> · 独立只读审计完成于 2026-12-22（未修改业务源码、未触发训练污染）。<br>
+      配套四轮原始交锋账本与完整论证见同仓库导出报告：<a href="../LatentDAgger师生全栈深度联合审计-collab-v1.md"><code>LatentDAgger师生全栈深度联合审计-collab-v1.md</code></a> · 终端无缝接管 Codex 线程命令：<code>cd . &amp;&amp; ../bin/codex -C . resume --all 01a29e0f-651f-7e32-85a5-b7920738d84f</code>
+    </footer>
+
+  </main>
+</div>
+</body>
+</html>

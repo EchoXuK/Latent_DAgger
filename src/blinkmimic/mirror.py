@@ -8,6 +8,8 @@ with a sign change for roll and yaw.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from .robot import RobotSpec
@@ -16,7 +18,7 @@ _FLIP_TYPES = ("roll", "yaw")
 
 
 class Mirror:
-    def __init__(self, robot: RobotSpec, xi_slices: dict, device: str):
+    def __init__(self, robot: RobotSpec, xi_slices: dict, device: str, link_bodies: Sequence[str] = ()):
         names = list(robot.joint_names)
         perm, sign = [], []
         for n in names:
@@ -34,8 +36,19 @@ class Mirror:
         self.rotation6 = (self.polar[:, None] * self.polar[None, :2]).reshape(6)
         self.box_rotation6 = (self.polar[:, None] * box_reflection[None, :2]).reshape(6)
         self.xi_slices = xi_slices
-        unknown = set(xi_slices) - {"friction", "joint_offset", "com"}
-        assert not unknown, f"mirror of sim-context entries {unknown} not defined"
+        self.joint_scales = ("kp", "kd", "armature", "damping", "effort_scale")
+        if "link_mass" in xi_slices:
+            sl = xi_slices["link_mass"]
+            if len(link_bodies) != sl.stop - sl.start:
+                raise ValueError("link_mass needs the ordered XiLayout.link_bodies")
+            partners = [n.replace("left_", "@").replace("right_", "left_").replace("@", "right_") for n in link_bodies]
+            self.link_perm = torch.tensor([link_bodies.index(n) for n in partners], device=device)
+        unknown = set(xi_slices) - {
+            "friction", "joint_offset", "com", "com_mass", "link_mass", "solref", *self.joint_scales,
+            "box_mass", "box_friction", "table_friction", "box_com", "action_lag", "imu_tilt", "gyro_bias", "qd_tau_scale",
+        }
+        if unknown:
+            raise ValueError(f"mirror of sim-context entries {unknown} not defined")
 
     def joints(self, x: torch.Tensor) -> torch.Tensor:
         return x[..., self.perm] * self.sign
@@ -85,8 +98,19 @@ class Mirror:
         out = xi.clone()
         sl = self.xi_slices["joint_offset"]
         out[..., sl] = self.joints(xi[..., sl])
-        c = self.xi_slices["com"]
-        out[..., c.start + 1] = -xi[..., c.start + 1]  # lateral COM offset
+        for name in self.joint_scales:
+            if name in self.xi_slices:
+                sl = self.xi_slices[name]
+                out[..., sl] = xi[..., sl][..., self.perm]
+        if "link_mass" in self.xi_slices:
+            sl = self.xi_slices["link_mass"]
+            out[..., sl] = xi[..., sl][..., self.link_perm]
+        # Robot translation uses M, box-local translation N, axial vectors -M.
+        for name, axes in (("com", (1,)), ("box_com", (2,)), ("imu_tilt", (0,)), ("gyro_bias", (0, 2))):
+            if name in self.xi_slices:
+                for axis in axes:
+                    col = self.xi_slices[name].start + axis
+                    out[..., col] = -xi[..., col]
         return out
 
     def goal(self, g):

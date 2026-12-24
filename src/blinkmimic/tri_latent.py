@@ -29,6 +29,27 @@ LATENT_DIMS = {"original": (64, DEPTH_DIM, 128), "expanded": (128, 64, 256),
 SHADOW_VERSION = 2
 
 
+def p2_contact_options(weights):
+    """Recover P2 contact heads from tensors, including pre-LayerNorm checkpoints."""
+    keys = [k for k in ("wrist_head.2.weight", "wrist_head.3.weight") if k in weights]
+    if len(keys) != 1 or weights[keys[0]].ndim != 2:
+        raise ValueError("P2 WM requires exactly one wrist output layer")
+    key = keys[0]
+    n = weights[key].shape[0]
+    residual = "wrist_dynamics_head.weight" in weights
+    if n not in (2, 4, 16) or (residual and n != 4):
+        raise ValueError("incompatible P2 WM wrist and dynamics heads")
+    # G1 has 70 robot increments plus 12 box increments per contact mode.
+    out = 16 * 82 if n == 16 else 4 * 82 + 2
+    for prefix, width in ((key[:-len(".weight")], n), ("dynamics_head", out)):
+        weight, bias = weights.get(prefix + ".weight"), weights.get(prefix + ".bias")
+        if weight is None or weight.ndim != 2 or weight.shape[0] != width or bias is None or bias.shape != (width,):
+            raise ValueError(f"incompatible P2 WM {prefix}, expected {width} outputs")
+    return dict(legacy_wrist_geometry=key == "wrist_head.2.weight",
+                joint_wrist_contact=n != 2, wrist_contact_modes=residual, joint_contact_modes=n == 16,
+                joint_prior_head="prior_head.weight" in weights)
+
+
 def tri_world_kwargs(variant, kin=None, *, wm_weights=None):
     if variant in CAUSAL_VARIANTS:
         options = dict(causal_visual_dim=LATENT_DIMS[variant][0], contact_modes=True)
@@ -36,7 +57,8 @@ def tri_world_kwargs(variant, kin=None, *, wm_weights=None):
             if kin is None:
                 raise ValueError("The P2 wrist contact head requires G1 carry kinematics")
             options["wrist_kin"] = kin
-            options["legacy_wrist_geometry"] = wm_weights is not None and "wrist_head.2.weight" in wm_weights
+            if wm_weights is not None:
+                options.update(p2_contact_options(wm_weights))
         return options
     if variant == "direct_body":
         depth, priv = LATENT_DIMS[variant]
@@ -86,21 +108,30 @@ def depth_latent_cosine(student, teacher):
     return torch.where(identical, 1.0, F.cosine_similarity(student, teacher))
 
 
-def command_alignment(policy, teacher, body, depth, cmd, priv, scale, *, shared_depth=False, alpha_d=None):
-    """Align both observation paths through the frozen teacher's Actor."""
+def command_alignment(policy, teacher, body, depth, cmd, priv, scale, *, shared_depth=False, alpha_d=None,
+                      live_actor_policy=None, live_actor_target=False):
+    """Compare the student action to a frozen target, retaining input gradients only."""
     body = body.detach()
     with torch.no_grad():
         z_a = teacher.encode_priv(priv)
         depth_a = teacher.encode_depth(depth)
         depth_b = depth_a if shared_depth else policy.encode_depth(depth)
         depth_cosine = depth_latent_cosine(depth_b, depth_a)
-        action_a = teacher.actor_from_priv(body, teacher.actor_depth(depth_a, priv), z_a)
+        target_actor = (live_actor_policy if live_actor_target and live_actor_policy is not None and policy.causal_carry
+                        else teacher)
+        action_a = target_actor.actor_from_priv(body, teacher.actor_depth(depth_a, priv), z_a)
         if policy.causal_carry:
             depth_b = student_depth(depth_b, cmd, alpha_d)
     z_b = policy.encode_cmd(body, depth_b, cmd)
     if policy.causal_carry:
-        body_b = policy.student_actor_body(body, z_b.detach())
-        action_b = teacher.actor_from_student_latent(body_b, depth_b, z_b)
+        body_b = policy.student_actor_body(body, z_b)
+        if live_actor_policy is None:
+            action_b = teacher.actor_from_student_latent(body_b, depth_b, z_b)
+        else:
+            live = live_actor_policy
+            features = torch.cat((live.body_norm(body_b).flatten(1), depth_b, z_b), -1)
+            weights = {k: v.detach() for k, v in live.actor.named_parameters()}
+            action_b = run_mlp(lambda x: torch.func.functional_call(live.actor, weights, (x,)), features)
     else:
         features = torch.cat((policy.body_norm(body).flatten(1), depth_b, z_b), -1)
         action_b = teacher.command(features, body[:, -1]).clamp(-20, 20)
@@ -343,10 +374,10 @@ class TriLatentPolicy(nn.Module):
         residual = run_mlp(self.hat_rel, torch.cat((latest, z_b), -1))
         return self.rel_root_identity6 + residual.view(-1, REL_ROOT_FRAMES, 6)
 
-    def student_actor_body(self, body, z_b):
+    def student_actor_body(self, body, z_b, *, detach_latent=True):
         history = self.student_body_with_identity(body)
         if self.predict_rel_root:
-            history[:, -REL_ROOT_FRAMES:, BODY:] = self.student_relative_root(body, z_b.detach())
+            history[:, -REL_ROOT_FRAMES:, BODY:] = self.student_relative_root(body, z_b.detach() if detach_latent else z_b)
         return history
 
     def actor_from_priv(self, body, z_d_tea, z_a):
@@ -373,8 +404,12 @@ class TriLatentPolicy(nn.Module):
         body = self.student_actor_body(body_hist, z_b) if self.causal_carry else body_hist
         return self.actor_from_student_latent(body, depth_b, z_b)
 
-    def forward_deploy(self, body_hist, depth, cmd, alpha_d=None):
-        return self.command_encoded(body_hist, self.encode_depth(depth), cmd, alpha_d).clamp(-20, 20)
+    def forward_deploy(self, body_hist, depth, cmd, alpha_d=None, *, return_raw_finite: bool = False):
+        raw = self.command_encoded(body_hist, self.encode_depth(depth), cmd, alpha_d)
+        if return_raw_finite:
+            raw_finite = torch.isfinite(raw).all(-1)
+            return raw.clamp(-20, 20), raw_finite
+        return raw.clamp(-20, 20)
 
     def vectors(self, body, priv):
         history = self.body_norm(body).flatten(1)
@@ -411,20 +446,24 @@ class TriLatentPolicy(nn.Module):
     def forward(self, body, depth, priv, *, depth_dropout=False):
         return self.act_encoded(body, self.encode_depth(depth), priv, depth_dropout=depth_dropout)
 
-    def eval_action(self, body, depth, priv, alive, stats, worlds, check_swap):
+    def eval_action(self, body, depth, priv, alive, stats, worlds, check_swap, *, return_raw_finite: bool = False):
         p, x = self.vectors(body, priv)
         def action(z):
             return self.command(torch.cat((p, self.actor_depth(z, priv), x), -1), body[:, -1])
-        return self._eval_depth_action(self.encode_depth(depth), action, alive, stats, worlds, check_swap)
+        return self._eval_depth_action(self.encode_depth(depth), action, alive, stats, worlds, check_swap,
+                                       return_raw_finite=return_raw_finite)
 
-    def eval_command_action(self, body, depth, cmd, alive, stats, worlds, check_swap, alpha_d=None):
+    def eval_command_action(self, body, depth, cmd, alive, stats, worlds, check_swap, alpha_d=None, *,
+                            return_raw_finite: bool = False):
         def action(z):
             return self.command_encoded(body, z, cmd, alpha_d)
-        return self._eval_depth_action(self.encode_depth(depth), action, alive, stats, worlds, check_swap)
+        return self._eval_depth_action(self.encode_depth(depth), action, alive, stats, worlds, check_swap,
+                                       return_raw_finite=return_raw_finite)
 
     @staticmethod
-    def _eval_depth_action(z, predict, alive, stats, worlds, check_swap):
+    def _eval_depth_action(z, predict, alive, stats, worlds, check_swap, *, return_raw_finite: bool = False):
         raw = predict(z)
+        raw_finite = torch.isfinite(raw).all(-1)
         if getattr(stats, "commands", None) is not None:
             stats.add_commands(worlds, raw, alive)
         action = raw.clamp(-20, 20)
@@ -434,9 +473,10 @@ class TriLatentPolicy(nn.Module):
             count = rank[-1]
             donor_rank = (rank - 1 + (count // 3).clamp_min(1)) % count.clamp_min(1)
             donor = torch.searchsorted(rank, donor_rank, right=True).clamp_max(len(rank) - 1)
-            swapped = predict(z[donor]).clamp(-20, 20)
-            stats.add_depth_swap(worlds, (swapped - action).square().mean(-1), alive & (count > 1))
-        return action
+            swapped = predict(z[donor])
+            valid = alive & (count > 1) & raw_finite & torch.isfinite(swapped).all(-1)
+            stats.add_depth_swap(worlds, (swapped.clamp(-20, 20) - action).square().mean(-1), valid)
+        return (action, raw_finite) if return_raw_finite else action
 
     @torch.no_grad()
     def update_norms(self, body, depth, priv):
@@ -446,8 +486,12 @@ class TriLatentPolicy(nn.Module):
 
 
 class ReconstructionHeads(nn.Module):
-    def __init__(self, hist, variant="original", *, with_commands=False, cmd_dim: int = 7):
+    def __init__(self, hist, variant="original", *, with_commands=False, cmd_dim: int = 7,
+                 with_event_head=False, event_hidden_dim=2048):
         super().__init__()
+        if with_event_head:
+            with torch.random.fork_rng(devices=[]):
+                self.contact_event_head = nn.Linear(event_hidden_dim, 3)
         dims = LATENT_DIMS[variant]
         depth_dim, priv_dim = dims[-2:]
         self.geometry_supervision = variant in GEOMETRY_VARIANTS

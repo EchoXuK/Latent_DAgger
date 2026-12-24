@@ -26,3 +26,39 @@ def actor_objective(r: torch.Tensor, d: torch.Tensor, v_boot: torch.Tensor | Non
     if v_boot is not None:
         J = J + (gamma**H) * c * v_boot
     return J, c_t, c
+
+
+def actor_objective_varlen(r, d_fail, v_L, gamma, m_t):
+    """Discount once per valid transition, retaining bootstrap at administrative cuts."""
+    D = torch.ones_like(d_fail[0])
+    J = torch.zeros_like(D)
+    alive = torch.ones_like(D)
+    survival = []
+    for t in range(len(r)):
+        survival.append(alive)
+        s = 1. - d_fail[t]
+        J = J + D * torch.where(m_t[t], r[t], 0.)
+        D = D * torch.where(m_t[t], gamma * s, 1.)
+        alive = alive * torch.where(m_t[t], s, 1.)
+    if v_L is not None:
+        J = J + D * v_L
+    return J, torch.stack(survival), alive
+
+
+def boundary(x, length):
+    index = length.long().view(1, -1, *([1] * (x.ndim - 2)))
+    return x.gather(0, index.expand_as(x[:1])).squeeze(0)
+
+
+def rollout_frames(start, last, horizon):
+    """Return H+1 source states and H scoring destinations, matching Env.step_core."""
+    t = torch.arange(horizon + 1, device=last.device)[:, None]
+    f = start["f"]
+    remaining = last - f
+    frames = (f + t).minimum(last)
+    if "stop_active" in start:
+        stop = start["stop_active"]
+        budget = start["stop_remaining"].long()
+        remaining = torch.where(stop, budget, remaining)
+        frames = torch.where(stop & (budget - t > 0), frames.minimum(last - 1), frames)
+    return frames, (frames[:-1] + 1).minimum(last), remaining

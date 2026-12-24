@@ -126,6 +126,40 @@ def yaw_mat(R: torch.Tensor) -> torch.Tensor:
     return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(R.shape[:-2] + (3, 3))
 
 
+def safe_yaw_mat(R: torch.Tensor, proj_thresh: float = .25) -> torch.Tensor:
+    """Single-frame heading using the lateral axis near vertical forward pitch."""
+    fx, fy = R[..., 0, 0], R[..., 1, 0]
+    ly_c, ly_s = R[..., 1, 1], -R[..., 0, 1]
+    nx = torch.sqrt(fx * fx + fy * fy + 1e-9)
+    ny = torch.sqrt(ly_c * ly_c + ly_s * ly_s + 1e-9)
+    c = torch.where(nx >= proj_thresh, fx / nx, ly_c / ny)
+    s = torch.where(nx >= proj_thresh, fy / nx, ly_s / ny)
+    o, one = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(R.shape[:-2] + (3, 3))
+
+
+def continuous_clip_yaw_mat(R_seq: torch.Tensor, proj_thresh: float = 0.15) -> torch.Tensor:
+    """Offline heading for one (T, 3, 3) clip, bridging short projections along the shortest arc."""
+    fx, fy = R_seq[:, 0, 0], R_seq[:, 1, 0]
+    ok = (R_seq[:, 2, 2] >= proj_thresh) & (torch.hypot(fx, fy) >= proj_thresh)
+    psi = torch.atan2(fy, fx)
+    t = torch.arange(len(psi), device=psi.device)
+    # Nearest reliable frame on each side. Collapse missing endpoints onto the available anchor.
+    left = torch.where(ok, t, -1).cummax(0).values
+    right = torch.where(ok, t, len(t)).flip(0).cummin(0).values.flip(0)
+    anchored = (left >= 0) | (right < len(t))
+    l = torch.where(left >= 0, left, right).clamp_max(len(t) - 1)
+    r = torch.where(right < len(t), right, l)
+    delta = psi[r] - psi[l]
+    arc = torch.atan2(delta.sin(), delta.cos())
+    u = (t - l).to(psi.dtype) / (r - l).clamp_min(1)
+    fallback = torch.atan2(-R_seq[:, 0, 1], R_seq[:, 1, 1])
+    psi = torch.where(ok, psi, torch.where(anchored, psi[l] + u * arc, fallback))
+    c, s = psi.cos(), psi.sin()
+    o, one = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(-1, 3, 3)
+
+
 def mat_to_6d(R: torch.Tensor) -> torch.Tensor:
     """First two columns, flattened (6D continuous rotation representation)."""
     return R[..., :, :2].reshape(R.shape[:-2] + (6,))
@@ -141,3 +175,43 @@ def quat_slerp(q0: torch.Tensor, q1: torch.Tensor, t: torch.Tensor) -> torch.Ten
     w0 = torch.where(s < 1e-6, 1 - t, torch.sin((1 - t) * theta) / (s + 1e-12))
     w1 = torch.where(s < 1e-6, t, torch.sin(t * theta) / (s + 1e-12))
     return F.normalize(w0 * q0 + w1 * q1, dim=-1)
+
+
+def init_causal_yaw_u(R, r_lo=.15):
+    """Prefer the forward axis whenever it contributes to the interpolated heading."""
+    x = R[..., :2, 0]
+    y = torch.stack((R[..., 1, 1], -R[..., 0, 1]), -1)
+    rx, ry = [(v.square().sum(-1, keepdim=True) + 1e-12).sqrt() for v in (x, y)]
+    prefer_x = ((R[..., 2, 2, None] >= r_lo) & (rx >= r_lo)) | (ry < r_lo)
+    return F.normalize(torch.where(prefer_x, x, y), dim=-1, eps=1e-12)
+
+
+def causal_safe_yaw_step(R, prev_u, r_lo=.15, r_hi=.30):
+    x = R[..., :2, 0]
+    y = torch.stack((R[..., 1, 1], -R[..., 0, 1]), -1)
+    rx, ry = [(v.square().sum(-1, keepdim=True) + 1e-12).sqrt() for v in (x, y)]
+    y_aligned = torch.where((y * prev_u).sum(-1, keepdim=True) < 0, -y, y)
+    y_u = torch.where(ry > r_lo, y_aligned / ry, prev_u)
+    # A backward-pointing projection must never interpolate across the atan2 branch cut.
+    proj_x = (x * y_u).sum(-1)
+    w = ((proj_x - r_lo) / (r_hi - r_lo)).clamp(0., 1.)
+    x_u = torch.where(proj_x.unsqueeze(-1) > r_lo, x / rx, y_u)
+    cross = y_u[..., 0] * x_u[..., 1] - y_u[..., 1] * x_u[..., 0]
+    delta = torch.atan2(cross, (y_u * x_u).sum(-1))
+    psi = torch.atan2(y_u[..., 1], y_u[..., 0]) + w * delta
+    c, s = psi.cos(), psi.sin()
+    z, one = torch.zeros_like(c), torch.ones_like(c)
+    H = torch.stack((c, -s, z, s, c, z, z, z, one), -1).reshape_as(R)
+    return H, torch.stack((c, s), -1)
+
+
+def causal_clip_yaw_mat(R_seq: torch.Tensor, r_lo: float = 0.15, r_hi: float = 0.30) -> torch.Tensor:
+    """Scan time first, optionally batching independent clips on the remaining axes."""
+    if len(R_seq) == 0:
+        return R_seq.clone()
+    u = init_causal_yaw_u(R_seq[0], r_lo=r_lo)
+    headings = []
+    for R in R_seq:
+        H, u = causal_safe_yaw_step(R, u, r_lo=r_lo, r_hi=r_hi)
+        headings.append(H)
+    return torch.stack(headings)

@@ -3,18 +3,25 @@
 import argparse
 import ast
 import contextlib
+import copy
+import csv
 import gc
 import io
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
+from collections import defaultdict
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import warp as wp
 from mjlab.scene import Scene
 
 from blinkmimic import networks
@@ -22,17 +29,24 @@ from blinkmimic.alternating import (
     RUNGS, RUNG_STEPS, GateController, action_mse, cmd_domain_exit, command_lr, imagined_dagger,
     legacy_imagined_dagger, m3_result, passes_m3, soft_cmd_domain_exit, teacher_domain_after_step, track_survival,
 )
-from blinkmimic.box_carry import STAGES, box_features, task_robot
+from blinkmimic.box_carry import (
+    BOX_FEATURE_DIM, BOX_MASS, DEFAULT_MOTIONS, DR_PROFILES, STAGES, TABLE_HALF_SIZE, ZERO_STAND_STAGE, box_features, stage_index,
+    task_motion, task_robot,
+)
 from blinkmimic.buffer import ReplayBuffer
+from blinkmimic.carry_camera import (
+    CarryCamera, HEIGHT, WIDTH, MOUNT_POS, SENSOR_NEAR, _binomial_cdf, _crop_resize, camera_rays, clean_depth, noisy_depth,
+)
 from blinkmimic.carry_gate import CarryGateProbe, stratified_gate_clips
+from blinkmimic.carry_metrics import CarryStageStats
 from blinkmimic.carry_reset import (
     CarryResetNoise, _box_gap, apply_stage_reset_floor, cap_stage_focus, clamp_stage_reset_probs,
     inverse_sweep_weights, manipulation_bin_prior, stage_floor_targets, student_stage_bounds,
 )
 from blinkmimic.carry_task import CarryPhysicalStats, CarryStudentTask
 from blinkmimic.cmd_gen import CommandMode, CommandState, mirror_cmd
-from blinkmimic.dr import XiLayout
-from blinkmimic.env import TrackingSim, make_scene_cfg
+from blinkmimic.dr import DeploySensorBuffer, XiLayout
+from blinkmimic.env import TrackingSim, make_scene_cfg, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, flatten_state, unflatten_state
 from blinkmimic.mirror import Mirror
@@ -42,13 +56,14 @@ from blinkmimic.objective import actor_objective
 from blinkmimic.optim import MuonAdam, adam_state_with_added_params, cosine_lr, slow_adam_group
 from blinkmimic.rotations import mat_to_6d, mv3, so3_exp, yaw_mat
 from blinkmimic.tri_latent import (
-    BODY, BODY_WITH_ROOT, DEPTH_GEOMETRY_METRICS, P0_VARIANT, P1_VARIANT, P2_VARIANT, PRESENCE, PRIV,
+    BODY, BODY_WITH_ROOT, DEPTH_GEOMETRY_METRICS, GOAL_DIM, P0_VARIANT, P1_VARIANT, P2_VARIANT, PRESENCE, PRIV,
     ReconstructionHeads, TriLatentPolicy, active_support_table, command_alignment, command_aux_loss, command_aux_target,
     depth_geometry_errors, expand_rel_root_rows, init_depth_gate, masked_mean, privileged, step_depth_gate, strip_rel_root,
     student_depth, tri_world_kwargs,
 )
 from blinkmimic.tri_training import (
-    COMMAND_METRICS, TriLatentUpdates, command_parameters, frozen_command_modules, load_shadow_teacher,
+    COMMAND_METRICS, TriLatentUpdates, checkpoint_xi_slices, command_parameters, frozen_command_modules,
+    load_shadow_teacher, load_warm_start_teacher,
     scaled_latent_losses, validate_command_optimizers, wm8_batch_stats,
 )
 
@@ -1115,6 +1130,328 @@ def check_gate_controller():
     print("OK: two-window entry, rung thresholds, regression, specialization and resume")
 
 
+def _deploy_fixture():
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
+    layout = XiLayout(robot, "cpu")
+    model = WorldModel(29, layout.dim, use_prev_action=True, hidden=(16,), structured=True, object_state=True,
+                       **tri_world_kwargs(P2_VARIANT, Kinematics(robot, "cpu")))
+    floor = torch.tensor([.003] * 3 + [.005] * 3 + [.02] * 3 + [.05] * 3 + [.003] * 29 + [.05] * 29)
+    return robot, layout, model, floor
+
+
+@torch.no_grad()
+def check_p2_deploy_gate_v1_negative_controls():
+    from blinkmimic import deploy_gate as dg
+
+    torch.manual_seed(17)
+    _, layout, student, floor = _deploy_fixture()
+    # Opposite feature pairs isolate current wrist command and previous motor target through LayerNorm.
+    first = student.net[0]
+    first.weight.zero_()
+    first.bias.zero_()
+    first.weight[:2, 71] = torch.tensor([1., -1.])
+    first.weight[2:4, 101] = torch.tensor([1., -1.])
+    wrist = student.wrist_head
+    for layer in (wrist[0], wrist[-1]):
+        layer.weight.zero_()
+        layer.bias.zero_()
+        layer.weight[:2, :2] = torch.tensor([[1., -1.], [-1., 1.]])
+    wrist[-1].weight[1].copy_(wrist[-1].weight[0])
+    student.out_norm.var.fill_(1.e-4)
+    student.inc_norm.var.fill_(1.e-4)
+    student.box_inc_norm.var.fill_(1.e-5)
+    # A fixed offset in the output normalization makes small *relative* perturbations measurable.
+    student.out_norm.mean[12:41] = -25 * student.out_norm.std()[12:41]
+    for offset in range(0, 4 * 82, 82):
+        joints = slice(offset + 12, offset + 41)
+        student.dynamics_head.weight[joints, 2:4] = torch.tensor([.27, -.27])
+        student.dynamics_head.bias[joints] = 25.
+    teacher = copy.deepcopy(student)
+    for offset in range(0, 4 * 82, 82):
+        teacher.dynamics_head.bias[offset + 12:offset + 41] += .08
+    ref = dict(wm=copy.deepcopy(teacher.state_dict()), inc_std=teacher.inc_norm.std(),
+               box_inc_std=teacher.box_inc_norm.std(), err_floor=floor)
+    n = 320
+    ids = torch.arange(n)
+    lag, stage = ids % 5, ids // 5 % 5
+    xi = layout.center.expand(n, -1).clone()
+    xi[:, 216] = lag.float()
+    scene = torch.zeros(n, 10)
+    scene[:, 0] = (stage != 3).float()
+    scene[:, 1:4] = .12
+    start = torch.zeros(n, 84)
+    start[:, [3, 74]] = 1
+    start[:, 2] = .8
+    start[:, 73] = .9
+    a = torch.zeros(32, n, 29)
+    grip = ((torch.arange(32)[:, None] + ids) % 8) < (5 + (ids % 12 == 0))
+    a[:, :, 0] = 2 * grip.float() - 1
+    a[:, :, 1] = 1.
+    ap = a.roll(1, 0)
+    ap[0, :, 1] = -1.
+    alive = torch.ones(32, n, dtype=torch.bool)
+    cut, force = ~alive, ~alive
+    cut[7, 0], force[7, 1], cut[6, 2], cut[31, 3], force[31, 4] = True, True, True, True, True
+    cut |= force
+    assert dg.valid_window_mask(alive[0], cut, force, 8)[:3].tolist() == [True, False, False]
+    assert dg.valid_window_mask(alive[0], cut, force, 32)[:5].tolist() == [False, False, False, True, False]
+    truth = torch.zeros(32, n, 4, dtype=torch.bool)
+    truth[:, :, 2:] = grip[..., None]
+    data = dict(s=start, scene=scene, xi_n=layout.normalize(xi), lag=lag, stage=stage, ep_step=ids % 2,
+                cluster=ids, clip=ids // 2, a=a, a_prev=ap, cut=cut, force_active=force, alive=alive, contact=truth)
+    state = unflatten_state(start, object_state=True)
+    frames = []
+    for action, prev in zip(a, ap):
+        state = student.step(state, action, prev, data["xi_n"], scene)
+        frames.append(flatten_state(state))
+    data["s1"] = torch.stack(frames)
+
+    def evaluate(model, source="student"):
+        return dg.evaluate_wm_paired_cohort(model, teacher, data, ref["inc_std"], ref["box_inc_std"], floor,
+                                            source_name=source)
+
+    real = (torch.arange(10000) >= 414).float()
+    good = dict(dg.paired_survival_scores(real, real * .9 + .05), nonfinite_failed=0)
+    base, fixed = evaluate(student), evaluate(student, "teacher")
+
+    def summary(online=base, clean=good, deploy=good):
+        return dg.summarize_deploy_eval("test", fixed, online, clean, deploy)
+
+    assert summary()["status"] == "pass", summary()["reasons"]
+    assert base["groups"]["all"]["q99_checked"] and not base["groups"]["lag_4"]["q99_checked"]
+    assert base["groups"]["all"]["physical_32"]["n_windows"] == n - 4
+    assert all(base["wrist"][k]["n_pos"] >= 20 for k in ("establish", "release"))
+    # NC1. Misroute only full-delay rows. The global improvement must not hide the endpoint failure.
+    step = student.step_carry
+
+    def wrong_lag(s, action, prev, xi_n, scene):
+        return step(s, action, torch.where(xi_n[:, 216:217] == 1., action, prev), xi_n, scene)
+
+    with patch.object(student, "step_carry", wrong_lag):
+        bad = evaluate(student)
+    assert bad["groups"]["all"]["delta_mean"] < 0
+    assert bad["groups"]["lag_4"]["delta_ucb975"] > .20
+    assert "student.lag_4.delta_ucb975" in summary(bad)["reasons"] and summary(bad)["status"] == "hard_fail"
+    # NC2/NC3. Multiplicative noise on every parameter vs. just the dynamics output.
+    for scope, scale in (("", .02), ("dynamics_head", .05)):
+        noisy = copy.deepcopy(student)
+        for key, param in noisy.named_parameters():
+            if key.startswith(scope):
+                param.mul_(1 + scale * torch.randn_like(param))
+        rejected = summary(evaluate(noisy))
+        assert rejected["status"] == "hard_fail" and "student.all.delta_mean" in rejected["reasons"], rejected["reasons"]
+    # NC4. Dead wrist logits leave every physical endpoint intact.
+    dead = copy.deepcopy(student)
+    dead.wrist_head[-1].weight.zero_()
+    dead.wrist_head[-1].bias.fill_(-80.)
+    state = unflatten_state(start, object_state=True)
+    for tick in range(32):
+        state, _ = dead.step_carry(state, a[tick], ap[tick], data["xi_n"], scene)
+        assert torch.equal(flatten_state(state), frames[tick])
+    bad = evaluate(dead)
+    assert bad["groups"] == base["groups"]
+    assert abs(bad["wrist"]["wrist"]["stu_brier"] - .6347) < .01
+    assert "student.wrist_brier" in summary(bad)["reasons"] and "student.establish_pos_pred_mean" in summary(bad)["reasons"]
+    # NC5/NC6. A small raw Brier loss does not imply skill. No failures means no estimable BSS.
+    ones = torch.ones_like(real)
+    constant = dict(dg.paired_survival_scores(real, ones), nonfinite_failed=0)
+    assert math.isclose(constant["paired_brier"], .0414) and constant["paired_bss"] < 0
+    assert "deploy.paired_bss" in summary(deploy=constant)["reasons"]
+    zero = dict(dg.paired_survival_scores(ones, ones), nonfinite_failed=0)
+    assert zero["paired_bss"] is None and zero["paired_bss_status"] == "INSUFFICIENT_FAILURES"
+    assert summary(clean=zero)["status"] == "pass"
+    insufficient = summary(clean=zero, deploy=zero)
+    assert insufficient["status"] == "marginal" and "INSUFFICIENT_FAILURES" in insufficient["reasons"]
+    json.dumps(insufficient, allow_nan=False)
+    # Execute the snapshot entry point with deterministic stand-ins for physical collection.
+    args = SimpleNamespace(seed=5, wm_lag_mode="layer1_stopgrad", deploy_teacher_tapes=None,
+                           deploy_gate_only=False, deploy_eval_envs=n, deploy_eval_steps=32)
+    aligned = dict(cosine=.82, action_rms=.19)
+    probe = SimpleNamespace(device="cpu", run=lambda _, branch, **kw: aligned if branch == "teacher" else good)
+    gate = GateController(deploy_gate=True)
+    rng = torch.random.get_rng_state()
+    with patch.object(dg, "collect_deploy_block", return_value=(data, good)) as collect:
+        def snapshot():
+            return dg.evaluate_deploy_snapshot(args, gate, probe, None, student, None, student, ref, layout)
+
+        with patch.dict(aligned, cosine=.819):
+            assert snapshot()["status"] == "cmd_regressed"
+            collect.assert_not_called()
+        first = snapshot()
+        assert first["status"] == "pass", first["reasons"]
+        args.deploy_gate_only = True
+        assert snapshot()["block_id"] != first["block_id"]
+        args.deploy_gate_only = False
+        assert torch.equal(torch.random.get_rng_state(), rng)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(aligned, action_rms=float("nan")):
+            args.log_dir = tmp
+            error = snapshot()
+            assert error["status"] == "hard_fail" and error["block_id"] is None
+            provenance = dict(wm_tensor_sha256="a"*64, teacher_iteration=1, teacher_file_sha256="b"*64)
+            info = dg.write_deploy_evidence(args, 123, provenance, error)
+            assert json.loads((Path(tmp) / info["evidence"]).read_text())["metrics"]["alignment"]["action_rms"] is None
+    print("OK: deploy_gate_v1 paired E8/32, wrist risks, survival skills, valid windows and NC1-NC6")
+
+
+def check_p2_deploy_gate_controller_budgets_and_migration():
+    from blinkmimic import deploy_gate as dg
+
+    def rejects(message, call):
+        try:
+            call()
+        except ValueError as exc:
+            assert message in str(exc), str(exc)
+        else:
+            raise AssertionError(f"accepted invalid {message}")
+
+    def evidence(status, block=None):
+        return dict(deploy_eval=dict(status=status, block_id=block, reasons=["test reason"], metrics={}),
+                    loaded05_task_failed=16, physical_success=0.)
+
+    def restore(gate):
+        state = gate.state_dict()
+        restored = GateController(**state)
+        restored.enable_deploy_gate(state, 6)
+        assert restored == gate
+        return restored
+
+    g = GateController(stage=1.5, deploy_gate=True)
+    for i in range(2):
+        g.stage1_5_step = 100
+        assert g.observe(i, evidence("cmd_regressed", "unused")) == "deploy_cmd_regressed"
+        assert g.stage == 1 and g.deploy_cmd_bounces_used == i + 1 and not g.deploy_consumed_eval_blocks
+        g._move(1.5, 0, i, "test")
+        g = restore(g)
+    g.stage1_5_step = 100
+    exhausted = restore(g)
+    assert exhausted.observe(2, evidence("cmd_regressed")) == "deploy_halt"
+    assert exhausted.deploy_stop_reason == "deploy_cmd_bounces_exhausted"
+    failed = restore(g)
+    assert failed.observe(2, evidence("hard_fail", "a")) == "deploy_halt"
+    assert restore(failed).deploy_stop_reason == "deploy_hard_fail / test reason"
+    assert g.observe(3, evidence("marginal", "a")) == "deploy_warmup_extended"
+    assert g.stage == 1.5 and g.stage1_5_extra_iters == 50 and g.stage1_5_step == 100
+    g = restore(g)
+    for i in range(50):
+        assert not g.due(4 + i, 100)
+        g.advance()
+    rejects("duplicate", lambda: g.observe(54, evidence("pass", "a")))
+    passed = restore(g)
+    assert passed.observe(54, evidence("pass", "b")) == "deploy_warmup_passed" and passed.stage == 2
+    assert g.observe(54, evidence("marginal", "b")) == "deploy_halt"
+    g._move(1.5, 0, 55, "test")
+    g = restore(g)
+    assert (g.deploy_formal_evals_used, g.deploy_cmd_bounces_used, g.deploy_extension_used) == (2, 2, 1)
+    assert g.deploy_consumed_eval_blocks == ["a", "b"] and "test reason" in g.deploy_stop_reason
+    g.stage1_5_step = 100
+    assert g.observe(56, evidence("pass", "c")) == "deploy_halt" and g.deploy_formal_evals_used == 2
+    rejects("budget", lambda: g.enable_deploy_gate({}, 6))
+    ready = dict(a_drop=.01, real_vs_imag_gap=.1, b_survival_50=.90, imag_survival_b=.90, physical_success=.85,
+                 physical_survival=.92, student_tracking_success=.70, safety_survival=.90, nonfinite_failed=0,
+                 stage_3_rollouts=30, stage_3_task_failed=2, stage_3_safety_failed=0,
+                 loaded05_rollouts=16, loaded05_acquire_failed=0, loaded05_nonfinite_failed=0,
+                 unified_loaded05_rollouts=16, unified_loaded05_pass_rate=.75,
+                 **{"05_empty_rollouts": 16, "05_empty_task_failed": 0})
+    final = GateController(deploy_gate=True, stage=2, rung=len(RUNGS)-1, stage2_pass_windows=1, tracking_gate_min=.70)
+    assert restore(final).observe(500, ready | {"nonfinite_failed": 1}) == "regression"
+    for key, bad in (("stage_3_task_failed", 3), ("stage_3_safety_failed", 1),
+                     ("loaded05_acquire_failed", 1), ("loaded05_nonfinite_failed", 1),
+                     ("05_empty_task_failed", 1), ("safety_survival", .89), ("loaded05_rollouts", 15)):
+        assert restore(final).observe(500, ready | {key: bad}) == "hold", key
+    assert final.observe(500, ready) == "specialization_passed"
+
+    robot, layout, wm, floor = _deploy_fixture()
+    pi = TriLatentPolicy(10, P2_VARIANT).state_dict()
+    config = dict(dr_profile="deploy_v1", tri_variant=P2_VARIANT, wm_hidden="16", wm_structured=True,
+                  task="box_carry", policy_mode="tri_latent")
+    teacher = dict(wm=wm.state_dict(), pi=pi, args=config, iteration=8000,
+                   xi_slices={k: [s.start, s.stop] for k, s in layout.slices.items()})
+    gate = GateController(stage=1.5)
+    gate.enable_deploy_gate({}, 5)
+    assert gate.deploy_gate and gate.deploy_formal_evals_used == 0
+    legacy = dict(teacher, teacher_pi=copy.deepcopy(pi), iteration=5200, alternating_gate_version=5,
+                  args=dict(config, student_mode="alternating"), joint_decay_end=8500)
+    endpoint = load_entrypoint_functions("train", ("resolve_joint_decay_end",))["resolve_joint_decay_end"]
+    assert endpoint(None, 12000, legacy) == 8500 and endpoint(9500, 12000, legacy) == 9500
+    assert endpoint(None, 12000, None) == 12000
+    with tempfile.TemporaryDirectory() as tmp:
+        # A legacy tape may omit force flags only through control tick 299 inclusive.
+        tape = Path(tmp) / "tape.pt"
+        (Path(tmp) / "manifest.csv").write_text("stage,clip_npz,split\n01,test.npz,train\n")
+        motion = SimpleNamespace(clip_id=torch.zeros(1, dtype=torch.long), clip_stage=torch.zeros(1),
+                                 scenes=torch.zeros(1, 10), names=["01/test"])
+        segment = dict(f=motion.clip_id, stage=motion.clip_stage, scene=motion.scenes, xi=layout.center[None],
+                       s=torch.zeros(1, 84), s1=torch.zeros(32, 1, 84), a=torch.zeros(32, 1, 29),
+                       a_prev=torch.zeros(32, 1, 29), cut=torch.zeros(32, 1, dtype=torch.bool),
+                       alive=torch.ones(32, 1, dtype=torch.bool), contact=torch.zeros(32, 1, 4, dtype=torch.bool))
+        torch.save(dict(segment, t0=268), tape)
+        assert not dg.teacher_tape_cohort([tape], tmp, motion, layout, "legacy")["force_active"].any()
+        torch.save(dict(segment, t0=269), tape)
+        rejects("force_active", lambda: dg.teacher_tape_cohort([tape], tmp, motion, layout, "legacy"))
+        t, s = Path(tmp) / "teacher.pt", Path(tmp) / "student.pt"
+        torch.save(teacher, t)
+        torch.save(legacy, s)
+        args = SimpleNamespace(**config, resume=str(s), migrate_deploy_gate_teacher=str(t), teacher_ckpt=str(t),
+                               expected_teacher_sha256=dg.file_sha256(t), expected_student_sha256=dg.file_sha256(s))
+
+        def migrate():
+            return dg.resolve_teacher_wm_ref(args, legacy, robot, layout, wm, floor)
+
+        ref = migrate()
+        assert ref["wm_in_dim"] == 351 and ref["wm_first_width"] == 376
+        assert ref["wm_tensor_sha256"] == dg.wm_tensor_sha256(wm.state_dict())
+        with patch.object(args, "expected_student_sha256", None):
+            def fresh():
+                return dg.resolve_teacher_wm_ref(args, None, robot, layout, wm, floor, fresh_teacher=teacher)
+            rejects("legacy", fresh)
+            with patch.object(args, "migrate_deploy_gate_teacher", None):
+                assert fresh()["wm_tensor_sha256"] == ref["wm_tensor_sha256"]
+        flags = preset_flags(Path(__file__).resolve().parents[1], tmp)
+        assert flags("--preset", "alternating_p2_deploy")["teacher_ckpt"] == "logs/teacher_joint16_2h_s0/last.pt"
+        assert flags("--preset", "alternating_p2")["teacher_ckpt"] == "logs/direct_body_p2_2h_s0/last.pt"
+        forwarded = flags("--preset", "alternating_p2_deploy", "--resume", str(s), "--migrate_deploy_gate_teacher",
+                          str(t), "--expected_teacher_sha256", args.expected_teacher_sha256, "--joint_decay_end", "9123",
+                          "--expected_student_sha256", args.expected_student_sha256, "--deploy_teacher_tapes", "a b", "c")
+        assert "teacher_ckpt" not in forwarded and forwarded["joint_decay_end"] == "9123"
+        assert forwarded["deploy_teacher_tapes"] == "a b"
+        for key in ("migrate_deploy_gate_teacher", "expected_teacher_sha256", "expected_student_sha256"):
+            assert forwarded[key] == getattr(args, key)
+        for key in ("expected_teacher_sha256", "expected_student_sha256"):
+            with patch.object(args, key, "0"*64):
+                rejects("SHA-256", migrate)
+        with patch.object(args, "migrate_deploy_gate_teacher", None):
+            rejects("one-time", migrate)
+        with patch.dict(legacy, alternating_gate_version=6):
+            rejects("missing teacher_wm_ref", migrate)
+        first = next(iter(legacy["teacher_pi"].values()))
+        original = first.clone()
+        first.view(-1)[0] += 1
+        rejects("teacher_pi", migrate)
+        first.copy_(original)
+        with patch.dict(legacy, xi_slices={}):
+            rejects("xi_slices", migrate)
+        with patch.dict(legacy["wm"], {"net.0.weight": wm.net[0].weight[:, :-1]}):
+            rejects("net.0.weight", migrate)
+        with patch.dict(legacy["args"], dr_profile="base"):
+            rejects("dr_profile", migrate)
+        legacy.update(alternating_gate_version=6, teacher_wm_ref=ref, gate=gate.state_dict())
+        torch.save(legacy, s)
+        args.expected_student_sha256 = dg.file_sha256(s)
+        legacy = torch.load(s, map_location="cpu", weights_only=True)
+        rejects("already embedded", migrate)
+        args.migrate_deploy_gate_teacher = None
+        t.rename(t.with_suffix(".moved"))
+        assert migrate()["wm_tensor_sha256"] == ref["wm_tensor_sha256"]
+        for key, changed in (("wm_tensor_sha256", "0"*64), ("xi_slices", {}), ("inc_std", floor),
+                             ("box_inc_std", floor[:12]), ("err_floor", floor + 1), ("wm_input_semantics", "other"),
+                             ("wm_in_dim", 350), ("wm_first_width", 375), ("deploy_gate_version", 2)):
+            with patch.dict(legacy["teacher_wm_ref"], {key: changed}):
+                rejects("", migrate)
+        legacy["teacher_wm_ref"]["wm"]["net.0.weight"][0, 0] += 1
+        rejects("wm_tensor_sha256", migrate)
+    print("OK: deploy gate budgets, rare groups, script forwarding and one-time v5 migration")
+
+
 def check_p2_gate_controller():
     alignment = dict(cosine=.82, action_rms=.19, survival_50=.80, physical_survival=.92)
     migrated = GateController()
@@ -1306,6 +1643,124 @@ def check_p2_imagined_dagger(device):
     print("OK: detached reference survival, 29-joint mean, independent masked losses and monotone teacher-domain latch")
 
 
+def check_p2_wm_lag_layer1_jacobian(device):
+    resolve = load_entrypoint_functions("train", ("resolve_wm_lag_mode",))["resolve_wm_lag_mode"]
+    deploy = dict(model_b_alternating=True, dr_profile="deploy_v1", m3_test=False)
+    assert resolve("auto", {}, **deploy) == "layer1_stopgrad"
+    for other in (dict(model_b_alternating=False), dict(dr_profile="base"), dict(m3_test=True)):
+        assert resolve("auto", {}, **(deploy | other)) == "legacy"
+    for mode in ("legacy", "layer1_stopgrad", "layer2_structural"):
+        assert resolve("auto", dict(wm_lag_mode=mode), **deploy) == mode
+        assert resolve(mode, dict(wm_lag_mode="layer2_structural"), **deploy) == mode
+
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
+    layout, kin = XiLayout(robot, device), Kinematics(robot, device)
+    n = robot.dr.action_delay_substeps + 1
+    xi = layout.center.repeat(n, 1)
+    xi[:, layout.slices["action_lag"]] = torch.arange(n, device=device)[:, None]
+    xi_n = layout.normalize(xi)
+    assert layout.get(xi_n, "action_lag").flatten().tolist() == [-1., -.5, 0., .5, 1.]
+    p = xi.new_zeros(n, 3)
+    R = torch.eye(3, device=device).expand(n, -1, -1)
+    q = xi.new_tensor(robot.default_joint_pos_list()).expand(n, -1)
+    state = (p, R, p, p, q, torch.zeros_like(q), p + p.new_tensor([.3, 0., .1]), R, p, p)
+    scene = xi.new_zeros(n, 10)
+    scene[:, 0], scene[:, 1:4] = 1., .15
+    with torch.random.fork_rng(devices=[] if torch.device(device).type == "cpu" else [device]):
+        torch.manual_seed(11)
+        pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True).to(device)
+        heads = ReconstructionHeads(10, P2_VARIANT, with_commands=True).to(device)
+        world = WorldModel(29, layout.dim, use_prev_action=True, hidden=(32, 32), structured=True,
+                           object_state=True, **tri_world_kwargs(P2_VARIANT, kin)).to(device).requires_grad_(False)
+        # Both output heads start at zero. Make both input paths observable.
+        torch.nn.init.normal_(world.dynamics_head.weight, std=.02)
+        torch.nn.init.normal_(world.wrist_head[-1].weight, std=.02)
+        action = torch.randn_like(q, requires_grad=True)
+        previous = torch.randn_like(q, requires_grad=True)
+    depth = xi.new_zeros(n, world.visual_dim)
+    args = SimpleNamespace(tri_actor_input="residual", student_mode="alternating", wm_lag_mode="layer1_stopgrad",
+                           wm_batch=n, wm_window=1, depth_chunk=n)
+    motion = SimpleNamespace(scene=lambda _: scene)
+
+    def updates(layout):
+        return TriLatentUpdates(pi, world, heads, None, None, motion, layout.normalize, args,
+                                command_scale=xi.new_ones(29), xi_layout=layout)
+
+    tri = updates(layout)
+    assert tri.action_lag_zero == -1. and tri.action_lag_full == 1.
+
+    def jacobians():
+        # Observe the real logits before _causal_transition applies sigmoid.
+        wrist = []
+        with world.wrist_head.register_forward_hook(lambda module, inputs, out: wrist.append(out)):
+            s1, returned, d1, contact = tri._causal_transition(state, action, previous, xi_n, scene, depth)
+        assert returned is action
+        values = torch.cat((s1[5], wrist[0]), -1)
+        basis = torch.eye(values.numel(), device=device).view(-1, *values.shape)
+        grads = torch.autograd.grad(values, (action, previous), basis, is_grads_batched=True)
+        return (*s1, d1, contact, wrist[0]), [g.view(n, 31, n, 29) for g in grads]
+
+    guarded, jac = jacobians()
+    tri.wm_lag_mode = "legacy"
+    legacy, baseline = jacobians()
+    for actual, expected in zip(guarded, legacy):
+        assert torch.equal(actual, expected)
+    for actual, expected, blocked in zip(jac, baseline, (4, 0)):
+        for lag in range(n):
+            ref = expected[lag, :, lag]
+            assert ref[:29].norm() > 0 and ref[29:].norm() > 0
+            if lag == blocked:
+                assert not actual[:, :, lag].any()
+            else:
+                assert torch.equal(actual[:, :, lag], expected[:, :, lag])
+
+    tri.wm_lag_mode = "layer1_stopgrad"
+    s1, a0, d1, _ = tri._causal_transition(state, action, previous, xi_n, scene, depth)
+    s2, *_ = tri._causal_transition(s1, torch.zeros_like(action), a0, xi_n, scene, d1)
+    assert torch.autograd.grad(s2[5][4].sum(), action)[0][4].norm() > 0
+
+    tri.wm_lag_mode = "layer2_structural"
+    a, ap = tri._dynamics_actions(action, previous, xi_n)
+    assert torch.equal(a[:4], action[:4]) and torch.equal(a[4], previous[4])
+    assert torch.equal(ap[1:], previous[1:]) and torch.equal(ap[0], action[0])
+    da, dap = torch.autograd.grad((a + ap).sum(), (action, previous))
+    assert (da[0] == 2).all() and (dap[4] == 2).all() and not da[4].any() and not dap[0].any()
+
+    # Only structural routing changes the action slots supplied to WM fitting.
+    mask = torch.ones(n, 1, device=device, dtype=torch.bool)
+    frames = torch.zeros_like(mask, dtype=torch.long)
+    images = xi.new_zeros(n, 1, 18, 32)
+    flat = flatten_state(state)[:, None]
+    window = dict(f=frames, mask=mask, xi=xi[:, None], a=action.detach()[:, None], a_prev=previous.detach()[:, None],
+                  s=flat, s1=flat, depth0=images, depth1=images[:, None], contact=xi.new_zeros(n, 1, 4),
+                  is_student=mask, in_teacher_domain=mask)
+    replay = SimpleNamespace(sample_windows=lambda *args, **kwargs: window)
+    world.wrist_head[-1].requires_grad_(True)
+    opt = torch.optim.SGD(world.parameters(), lr=0.)
+    for mode in ("legacy", "layer1_stopgrad", "layer2_structural"):
+        tri.wm_lag_mode = mode
+        with patch.object(tri, "world_step", wraps=world.step_latent) as step:
+            tri.fit(replay, lambda *_: (xi.new_zeros(()), xi.new_zeros(n)), opt, tri.world_params, None)
+        actual = step.call_args.args[1:3]
+        expected = (a, ap) if mode == "layer2_structural" else (action, previous)
+        assert all(torch.equal(x, y) for x, y in zip(actual, expected))
+
+    short = XiLayout(replace(robot, dr=replace(robot.dr, action_delay_substeps=2)), device)
+    tri = updates(short)
+    partial_lag = short.normalize(xi[2:3])
+    assert short.get(partial_lag, "action_lag") == 1. and tri.action_lag_full == 3.
+    a, ap = tri._dynamics_actions(action[2:3], previous[2:3], partial_lag)
+    da, dap = torch.autograd.grad((a + ap).sum(), (action, previous))
+    assert (da[2] == 1).all() and (dap[2] == 1).all()
+    base = XiLayout(task_robot("g1", "box_carry"), device)
+    tri = updates(base)
+    for mode in ("layer1_stopgrad", "layer2_structural"):
+        tri.wm_lag_mode = mode
+        a, ap = tri._dynamics_actions(action, previous, base.normalize(base.center.repeat(n, 1)))
+        assert a is action and ap is previous
+    print("OK: normalized 0..4 lag, exact qd/wrist Jacobians, delayed second step, structural and base routing")
+
+
 def check_p2_causal_alternation(device):
     class TestWorld:
         def step_carry(self, state, action, previous, xi, scene, *, detach_wrist_state=True):
@@ -1319,6 +1774,7 @@ def check_p2_causal_alternation(device):
 
     tri = TriLatentUpdates.__new__(TriLatentUpdates)
     tri.world = TestWorld()
+    tri.wm_lag_mode = "legacy"
     pi = tri.policy = TriLatentPolicy(10, P2_VARIANT, with_commands=True).to(device)
     teacher = tri.teacher = TriLatentPolicy(10, P2_VARIANT).to(device).requires_grad_(False)
     for module in (pi.cmd_encoder, pi.cmd_ln, pi.priv_encoder, pi.priv_ln):
@@ -1375,7 +1831,7 @@ def check_p2_actor_update_rel_root(device):
                  cmd=cmd, cmd_state=f[:, None].expand(n, 4), a_prev=torch.zeros(n, 29, device=device),
                  depth=torch.rand(n, 1, 18, 32, device=device))
     history = dict(body=torch.rand(n, 10, BODY, device=device), relative=torch.zeros(n, 10, 6, device=device))
-    replay = SimpleNamespace(size_t=1, N=n, _randint=lambda _, n: torch.zeros(n, device=device, dtype=torch.long),
+    replay = SimpleNamespace(start_indices=lambda batch, hist: (f, torch.arange(batch, device=device)),
                              _row=lambda age: age, starts_at=lambda *_: (start, history),
                              data=dict(depth_gate=torch.ones(1, n, device=device),
                                        in_teacher_domain=torch.ones(1, n, device=device, dtype=torch.bool)))
@@ -1387,7 +1843,9 @@ def check_p2_actor_update_rel_root(device):
     for param in pi.hat_rel.parameters():
         param.grad = torch.ones_like(param)
 
-    def alternating_step(state, depth, body, priv, cmd, previous, xi, scene, use_b, alpha, *, with_oracle):
+    def alternating_step(state, depth, body, priv, cmd, previous, xi, scene, use_b, alpha, *, with_oracle,
+                         encoder_grad=False):
+        assert all(p.requires_grad == encoder_grad for p in pi.cmd_encoder.parameters())
         assert all(not p.requires_grad and p.grad is None for p in pi.hat_rel.parameters())
         action = pi.act_dual(body, depth, priv, cmd, use_b, alpha)
         return (state[0] + action[:, :1],), action, depth, action[:, :4], torch.zeros_like(action)
@@ -1407,7 +1865,9 @@ def check_p2_actor_update_rel_root(device):
                                  pi_clip_value=0., contact_reward=0., no_sync=False),
             vector_encoders=(pi.priv_encoder, pi.priv_ln),
             gate_actor_losses=torch.zeros(4, device=device), CONTROL_DT=CONTROL_DT,
-            tri=SimpleNamespace(alternating_step=alternating_step), motion=motion,
+            tri=SimpleNamespace(alternating_step=alternating_step,
+                                alternating_step_stage2_bptt=partial(alternating_step, encoder_grad=True),
+                                alternating_step_stage3=alternating_step), motion=motion,
             mdp=SimpleNamespace(with_box_features=lambda ob, *_: ob, soft_termination=lambda s, f: f.float(),
                                 step_reward_limit=lambda f: torch.ones_like(f, dtype=torch.float32)),
             env=SimpleNamespace(max_episode_steps=20), decode_state=lambda s: (s,), normalize_xi=lambda xi: xi,
@@ -1419,6 +1879,21 @@ def check_p2_actor_update_rel_root(device):
         assert all(p.requires_grad and p.grad is None for p in pi.hat_rel.parameters())
         assert any(p.grad is not None for p in pi.actor.parameters())
 
+        # Rung 1 already enables encoder gradients even though the RL optimizer starts at rung 2.
+        scope["gate"].rung = 1
+        scope["args"].stage2_cmd_bptt_lr = 1.5e-5
+        encoder = (*pi.cmd_encoder.parameters(), *pi.cmd_ln.parameters())
+        bptt = (*encoder, *pi.hat_rel.parameters())
+        opt_cmd_rl = torch.optim.AdamW(bptt, weight_decay=0., fused=False)
+        scope.update(opt_cmd_rl=opt_cmd_rl, cmd_stage2_bptt_params=encoder, cmd_bptt_params=bptt)
+        scope["actor_update"]()
+        assert all(p.grad is not None for p in encoder) and not opt_cmd_rl.state
+        scope["gate"].rung = 2
+        scope["actor_update"]()
+        assert all(opt_cmd_rl.state[p]["step"] == 1 for p in encoder)
+        assert all(p.grad is None and p not in opt_cmd_rl.state for p in pi.hat_rel.parameters())
+        opt_cmd_rl.state.clear()
+
         def student_step(state, depth, body, cmd, previous, xi, scene, alpha):
             action = pi.command_encoded(body, depth, cmd, alpha)
             return (state[0] + action[:, :1],), action, depth, action[:, :4]
@@ -1427,14 +1902,192 @@ def check_p2_actor_update_rel_root(device):
         scope["gate"].stage = 3
         scope["args"].stage3_unfreeze_depth = False
         scope["args"].no_sync = True
-        cmd_params = [*pi.cmd_encoder.parameters(), *pi.cmd_ln.parameters(), *pi.hat_rel.parameters()]
-        opt_cmd = torch.optim.AdamW(cmd_params, lr=1e-4, fused=False)
-        scope.update(cmd_params=cmd_params, opt_cmd=opt_cmd, NONFINITE=f.new_zeros(()))
+        opt_cmd = torch.optim.AdamW(bptt, lr=1e-4, fused=False)
+        scope.update(opt_cmd=opt_cmd, NONFINITE=f.new_zeros(()))
         # A Python bool on the gradient norm would synchronize a CUDA training stream.
         with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
             scope["actor_update"]()
-        assert opt_cmd.state[cmd_params[0]]["step"] == 1 and scope["NONFINITE"] == 0
-    print("OK: Stage 2 freezes the relative head and Stage 3 steps unfused commands without a host read")
+        assert not opt_cmd.state and scope["NONFINITE"] == 0
+        assert all(opt_cmd_rl.state[p]["step"] == 1 for p in bptt)
+        scope["opt_cmd_rl"] = None
+        try:
+            scope["actor_update"]()
+        except ValueError as exc:
+            assert "requires opt_cmd_rl" in str(exc)
+        else:
+            raise AssertionError("Stage 3 silently reused the supervision optimizer")
+    print("OK: Stage 2 freezes the relative head and Stage 3 gates initially unfused AdamW without a host read")
+
+
+def check_p2_atomic_train_rollback_and_cmd_aux_head():
+    helpers = load_entrypoint_functions(
+        "train", ("cpu_snapshot", "capture_deploy_policy_snapshot", "capture_train_anchor", "restore_train_anchor",
+                  "_save_atomic"), torch=torch, copy=copy, os=os)
+    capture = helpers["capture_deploy_policy_snapshot"]
+    restore = helpers["restore_train_anchor"]
+
+    def exact(actual, expected):
+        if torch.is_tensor(expected):
+            assert actual.dtype == expected.dtype and actual.device == expected.device and actual.shape == expected.shape
+            assert torch.equal(actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8))
+        elif isinstance(expected, dict):
+            assert actual.keys() == expected.keys()
+            for key in expected:
+                exact(actual[key], expected[key])
+        elif isinstance(expected, (tuple, list)):
+            for x, y in zip(actual, expected, strict=True):
+                exact(x, y)
+        else:
+            assert actual == expected
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(313)
+        pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10)
+        heads = ReconstructionHeads(10, P2_VARIANT, with_commands=True, cmd_dim=10)
+        teacher = TriLatentPolicy(10, P2_VARIANT).eval().requires_grad_(False)
+        for module in frozen_command_modules(pi, heads):
+            module.requires_grad_(False)
+        avg = torch.optim.swa_utils.AveragedModel(
+            pi, use_buffers=True, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(.9))
+        body, depth = torch.randn(2, 10, BODY_WITH_ROOT), torch.rand(2, 1, 18, 32)
+        cmd = torch.tensor([[.1, .2, .0, 0., 1., 0., 0., .75, .05, -.1],
+                            [.2, .0, .1, 0., 0., 1., 0., .72, .01, .1]])
+        scene = torch.zeros(2, 10)
+        scene[:, :4] = torch.tensor([1., .15, .2, .18])
+        # Real TriLatentUpdates.fit_cmd with fixed samples, mirrored labels, 0.25 * auxiliary and relative root.
+        scope, fit_cmd = stage3_update_fixture("cpu", pi, teacher, heads, body, depth, cmd, scene)
+        opt_cmd, cmd_rl = scope["opt_cmd"], scope["opt_cmd_rl"]
+        opt_pi = MuonAdam(pi.actor, [pi.actor], lr=8e-5, capturable=True)
+        slow_adam_group(opt_pi.adam, pi.actor[-1].parameters(), .5)
+        parts = (pi, avg, heads, opt_pi, opt_cmd, cmd_rl)
+        meta = dict(iteration=100, stage=1.5, rung=0, a_success=None, b_score=None)
+        live = capture(pi, avg, safety_survival=.96, **meta)
+        assert live["weight_source"] == "live" and "cmd_norm.mean" in live["weights"]
+        exact(live["weights"], pi.state_dict())
+        pi.cmd_norm.mean.add_(.01)
+        assert live["weights"]["cmd_norm.mean"].eq(0).all()
+        meta.update(iteration=400, stage=2, a_success=.99)
+
+        def policy_step(with_rl):
+            opt_pi.zero_grad(set_to_none=True)
+            cmd_rl.zero_grad(set_to_none=True)
+            (pi.forward_deploy(body[..., :BODY], depth, cmd) - .1).square().mean().backward()
+            opt_pi.step()
+            if with_rl:
+                cmd_rl.step()
+            avg.update_parameters(pi)
+
+        def lr_tensors():
+            return [g["lr"] for opt in parts[3:] for g in opt.param_groups]
+
+        for _ in range(2):
+            fit_cmd()
+            policy_step(False)
+        assert opt_pi.muon.state and opt_pi.adam.state and not cmd_rl.state
+        assert len(opt_cmd.state) == len(command_parameters(pi, heads))
+        assert all(st["step"] == 2 for st in opt_cmd.state.values())
+        for mod in (pi.cmd_encoder, pi.cmd_ln, pi.hat_rel, heads.cmd_aux_head):
+            assert any(opt_cmd.state[p]["exp_avg"].abs().sum() > 0 for p in mod.parameters())
+
+        for with_rl in (False, True):
+            if with_rl:
+                policy_step(True)
+            assert bool(cmd_rl.state) == with_rl
+            deploy = capture(avg.module, avg, safety_survival=.96, **meta)
+            assert deploy["weight_source"] == "ema" and "n_averaged" not in deploy["weights"]
+            exact(deploy["weights"], avg.module.state_dict())
+            anchor = helpers["capture_train_anchor"](*parts, weight_source=deploy["weight_source"], **meta)
+            assert anchor["meta"] == dict(meta, weight_source="ema")
+            assert set(anchor) == {"meta", "pi_live", "pi_avg", "cmd_aux_head", "opt_pi", "opt_cmd", "opt_cmd_rl"}
+            assert anchor["pi_avg"]["n_averaged"] == avg.n_averaged
+            assert anchor["pi_avg"]["module.cmd_norm.mean"].data_ptr() != deploy["weights"]["cmd_norm.mean"].data_ptr()
+            if with_rl:
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "last.pt")
+                    helpers["_save_atomic"](dict(best_deploy_policy=deploy, best_train_anchor=anchor), path)
+                    saved = torch.load(path, map_location="cpu", weights_only=True)
+                    exact(saved["best_train_anchor"], anchor)
+                    exact(saved["best_deploy_policy"], deploy)
+                    anchor = saved["best_train_anchor"]
+                    del saved
+            ref = copy.deepcopy((*parts, fit_cmd))
+            original_lrs = lr_tensors()
+            rng = torch.get_rng_state()
+            # C13 negative control. Only the auxiliary head is changed, with identical data, moments and RNG.
+            with torch.no_grad():
+                heads.cmd_aux_head[-1].weight[0].zero_()
+            restore(dict(anchor, cmd_aux_head=None), *parts)
+            torch.set_rng_state(rng)
+            fit_cmd()
+            broken = pi.cmd_encoder[0].weight.detach().clone()
+            restore(anchor, *parts)
+            exact(heads.cmd_aux_head.state_dict(), ref[2].cmd_aux_head.state_dict())
+            if not with_rl:
+                # A previously empty RL optimizer may have been stepped since the snapshot.
+                policy_step(True)
+                assert cmd_rl.state
+                restore(anchor, *parts)
+                assert not cmd_rl.state
+            with torch.no_grad():
+                heads.cmd_aux_head[-1].weight[0].zero_()
+                if with_rl:
+                    pi.actor[0].weight.add_(1.)
+                    pi.cmd_encoder[0].weight.zero_()
+                    pi.cmd_norm.var.fill_(4.)
+                    avg.n_averaged.add_(20)
+                    avg.module.cmd_norm.mean.add_(2.)
+                    for opt in (opt_cmd, cmd_rl, opt_pi.muon, opt_pi.adam):
+                        for state in opt.state.values():
+                            for value in state.values():
+                                value.zero_()
+                    for lr in original_lrs:
+                        lr.fill_(.123)
+            gate = GateController(stage=2, rung=1, deploy_gate=True, deploy_formal_evals_used=2,
+                                  deploy_extension_used=1, deploy_cmd_bounces_used=2,
+                                  deploy_consumed_eval_blocks=["first", "second"])
+            ledger = {k: v for k, v in gate.state_dict().items() if k.startswith("deploy_")}
+            assert gate.observe(150, dict(nonfinite_failed=1)) == "regression"
+            events = []
+
+            class Graph:
+                def __init__(self, fn, ready=None):
+                    self.fn = fn
+
+                def close(self):
+                    events.append(self.fn)
+
+            def restore_after_close(*args):
+                assert events == ["sync", "actor", "critic", "cmd"]
+                restore(*args)
+                events.append("restored")
+
+            scope.update(gate=gate, pi_avg=avg, opt_pi=opt_pi, best_train_anchor=anchor, restore_train_anchor=restore_after_close,
+                         GRAPH=True, Graphed=Graph, full=lambda: True, cmd_update=fit_cmd,
+                         actor_update_g=Graph("actor"), critic_update_g=Graph("critic"), cmd_update_g=Graph("cmd"),
+                         actor_graphs=lambda: (Graph("new_actor"), Graph("new_critic")))
+            with patch.object(torch.cuda, "synchronize", side_effect=lambda: events.append("sync")), \
+                    patch.object(torch.cuda, "empty_cache"):
+                scope["p2_stage_transition"](2, 1, "regression")
+            assert events[-1] == "restored" and scope["cmd_update_g"].fn is fit_cmd
+            assert scope["actor_update_g"].fn == "new_actor" and scope["critic_update_g"].fn == "new_critic"
+            assert ledger == {k: v for k, v in gate.state_dict().items() if k.startswith("deploy_")}
+            assert all(p.grad is None for opt in parts[3:] for group in opt.param_groups for p in group["params"])
+            for current, expected in zip(parts, ref[:6], strict=True):
+                exact(current.state_dict(), expected.state_dict())
+            exact(deploy["weights"], ref[1].module.state_dict())
+            torch.set_rng_state(rng)
+            fit_cmd()
+            torch.set_rng_state(rng)
+            ref[-1]()
+            assert not torch.equal(broken, ref[0].cmd_encoder[0].weight)
+            for current, expected in zip(parts, ref[:6], strict=True):
+                exact(current.state_dict(), expected.state_dict())
+            assert all(torch.is_tensor(lr) and lr is original for lr, original in zip(lr_tensors(), original_lrs, strict=True))
+            # Another update must not mutate the saved Adam moments or step tensors on CPU.
+            assert all(st["step"] + 1 == opt_cmd.state[p]["step"] for st, p in
+                       zip(anchor["opt_cmd"]["state"].values(), scope["cmd_params"], strict=True))
+            del ref
+    print("OK: bitwise P2 rollback including auxiliary gradients, EMA, MuonAdam, empty/populated command RL and LR identity")
 
 
 def check_p2_stage_transition(device):
@@ -1463,7 +2116,7 @@ def check_p2_stage_transition(device):
     reset = []
     scope = load_entrypoint_functions(
         "train", ("p2_stage_transition", "add_specialization_params", "retire_command_auxiliary", "load_opt_states"),
-        torch=torch, gc=gc, pi=pi, teacher=teacher, pi_avg=avg, best_actor={"weights": best_weights},
+        torch=torch, gc=gc, pi=pi, teacher=teacher, pi_avg=avg, best_actor={"weights": best_weights}, best_train_anchor=None,
         gate=gate, args=SimpleNamespace(stage3_unfreeze_depth=True), tri=tri, decoders=heads,
         wm=wm, critic=critic, opt_pi=opt_pi, opt_wm=opt_wm, opt_v=opt_v, opt_cmd=opt_cmd, opt_fail=opt_fail,
         optimizers=[opt_wm, opt_pi, opt_v, opt_cmd, opt_fail], cmd_params=cmd_params,
@@ -1547,7 +2200,7 @@ def check_p2_clip_end(device):
     probe.env = SimpleNamespace(f=f, state=lambda: (), xi=None, a_prev=None)
     probe.mdp = SimpleNamespace(obs=obs)
     probe.camera = SimpleNamespace(eval_depth=lambda: None)
-    probe.physical = SimpleNamespace(stages=f)
+    probe.physical = SimpleNamespace(stages=f, recovery=f == 4)
     probe.task = SimpleNamespace(failure=lambda *args, **kwargs: torch.zeros_like(f))
     probe.history = torch.zeros(2, 10, 93, device=device)
     probe.alpha = torch.zeros(2, 1, device=device)
@@ -1556,6 +2209,208 @@ def check_p2_clip_end(device):
     assert probe._imagined_survival(policy, world, 32, lambda x: x).eq(1).all()
     assert torch.stack(seen[1:]).eq(probe.ends - 1).all()
     print("OK: imagined action frames stay inside adjacent clips through the last clip")
+
+
+def p2_gate_fixture(tmp, gate, scores):
+    """Exercise the trainer's admission, snapshots and JSONL without a simulator."""
+    pi = torch.nn.Module()
+    pi.actor = torch.nn.Linear(2, 1)
+    pi.cmd_encoder = torch.nn.Linear(1, 2)
+    return load_entrypoint_functions(
+        "train", ("check_alternating_gate", "record_p2_pass", "log_alternating_gate", "training_weights",
+                  "cpu_snapshot", "capture_deploy_policy_snapshot", "capture_train_anchor", "restore_train_anchor",
+                  "stage3_safety_due", "check_stage3_safety", "resolve_stage3_safety_every"),
+        gate=gate, MODEL_B_ALTERNATING=True, ALTERNATING=True, os=os, json=json, math=math, torch=torch, copy=copy,
+        gc=gc, args=SimpleNamespace(log_dir=tmp, seed=17, gate_chunk_envs=512), dev="cpu", K=10, Hh=10,
+        RUNGS=RUNGS, motion=SimpleNamespace(names=range(1036)), robot=None, mdp=None, p2_gate_scores=scores,
+        pi=pi, pi_avg=None, decoders=None, opt_pi=torch.optim.Adam(pi.actor.parameters()),
+        opt_cmd=torch.optim.AdamW(pi.cmd_encoder.parameters()), opt_cmd_rl=torch.optim.AdamW(pi.cmd_encoder.parameters()),
+        best_actor=None, best_train_anchor=None, best_deploy_policy=None, p2_stage_transition=lambda *args: None,
+        p_imag=torch.zeros(()), p_collect=torch.zeros(()), dagger_weight=torch.zeros(()), alternating_window=torch.zeros(4))
+
+
+def check_p2_stage2_midrung_safety_and_stage3_periodic():
+    calls, injected = [], {}
+
+    def scores(stage, *, full_student, fast_subset):
+        calls.append((stage, full_student, fast_subset))
+        return dict(fast_subset=fast_subset, a_rollouts=512 if fast_subset else 1036, a_success=.99,
+                    a_drop=0., real_vs_imag_gap=.01, b_survival_50=.92, imag_survival_b=.91,
+                    safety_survival=.95, nonfinite_failed=0) | injected
+
+    gate = GateController(model_b=True, deploy_gate=True, stage=1.5, stage1_5_step=100,
+                          rung_steps=300, gate_interval=150, stage2_pass_windows=1)
+    root = Path(__file__).resolve().parents[1]
+    output = io.StringIO()
+    with tempfile.TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]), contextlib.redirect_stdout(output):
+        torch.random.default_generator.manual_seed(73)
+        scope = p2_gate_fixture(tmp, gate, scores)
+        scope.update(gate_probe=None, teacher=None, command_scale=None, wm=None, teacher_wm_ref=None, layout=None,
+                     finite_evidence=lambda stats: stats, write_deploy_evidence=lambda *args: args[-1],
+                     evaluate_deploy_snapshot=lambda *args, **kw: dict(
+                         status="pass", block_id="block1", metrics=dict(deploy=dict(safety_survival=.97))))
+        check = scope["check_alternating_gate"]
+        assert check(117)[0] == "deploy_warmup_passed" and (gate.stage, gate.rung) == (2, 0)
+        anchor, deploy, actor = (scope[k] for k in ("best_train_anchor", "best_deploy_policy", "best_actor"))
+        assert anchor["meta"]["iteration"] == deploy["iteration"] == 117 and deploy["safety_survival"] == .97
+        assert gate.deploy_formal_evals_used == 1 and gate.deploy_consumed_eval_blocks == ["block1"]
+        assert not any(gate.due(117 + i, 50) for i in range(150)) and gate.due(267, 50)
+        for elapsed in (150, 300):
+            for bad in (dict(safety_survival=.80), dict(safety_survival=float("nan")),
+                        dict(safety_survival=float("inf")), dict(nonfinite_failed=1)):
+                scope["gate"] = trial = GateController(**gate.state_dict())
+                injected.clear()
+                injected.update(bad)
+                assert check(117 + elapsed)[0] == "regression" and trial.stage == 1
+                assert calls[-1] == (2, False, elapsed == 150)
+                assert trial.deploy_formal_evals_used == 1 and trial.deploy_consumed_eval_blocks == ["block1"]
+                assert scope["best_train_anchor"] is anchor and scope["best_deploy_policy"] is deploy
+                assert scope["best_actor"] is actor
+                base = replace(gate, deploy_gate=False)
+                assert base.observe(117 + elapsed, scores(2, full_student=False, fast_subset=elapsed == 150)) == (
+                    "hold" if elapsed == 150 else "rung_passed")
+        scope["gate"] = gate
+        injected.clear()
+        assert check(267)[0] == "hold" and calls[-1] == (2, False, True)
+        assert scope["best_train_anchor"] is anchor and scope["best_deploy_policy"] is deploy
+        scope["gate"] = GateController(**gate.state_dict())
+        injected["b_survival_50"] = .84
+        assert check(417)[0] == "hold" and scope["best_train_anchor"] is anchor and scope["best_actor"] is actor
+        scope["gate"] = gate
+        injected.clear()
+        assert gate.due(417, 50) and check(417)[0] == "rung_passed" and calls[-1] == (2, False, False)
+        assert gate.rung == 1 and gate.deploy_formal_evals_used == 1
+        assert scope["best_train_anchor"]["meta"]["rung"] == 0 and scope["best_deploy_policy"]["iteration"] == 417
+        assert scope["best_train_anchor"] is not anchor and scope["best_actor"] is not actor
+        # A successful full final window is recorded before Stage 3 changes the trainable modules.
+        assert check(717)[0] == "rung_passed" and check(1017)[0] == "rung_passed"
+        injected.update(physical_success=.90, physical_survival=.96, student_tracking_success=.71,
+                        stage_3_rollouts=30, stage_3_tracking_failed=25, stage_3_task_failed=0, stage_3_safety_failed=0,
+                        loaded05_rollouts=16, loaded05_task_failed=14,
+                        loaded05_acquire_failed=0, loaded05_nonfinite_failed=0,
+                        unified_loaded05_rollouts=16, unified_loaded05_pass_rate=.75,
+                        **{"05_empty_rollouts": 16, "05_empty_task_failed": 0})
+        legacy = p2_gate_fixture(tmp, GateController(**gate.state_dict()), scores)
+        legacy["best_actor"] = dict(rung=3, b_score=1.99)  # pre-fix actor could be from a rejected window
+        assert legacy["check_alternating_gate"](1317)[0] == "specialization_passed"
+        assert legacy["best_train_anchor"]["meta"]["iteration"] == legacy["best_deploy_policy"]["iteration"] == 1317
+        assert check(1317)[0] == "specialization_passed" and calls[-1] == (2, True, False)
+        anchor = scope["best_train_anchor"]
+        assert anchor["meta"]["stage"] == 2 and anchor["meta"]["rung"] == 3 and gate.stage == 3
+        due = scope["stage3_safety_due"]
+        assert [i for i in range(1317, 2318) if due(gate, i, 500)] == [1817, 2317]
+        assert not due(gate, 1817, 0) and not due(replace(gate, stage=2), 1817, 500)
+
+        counts = dict(physical_survival=.93, safety_failed=2, loaded05_acquire_failed=1, stage_3_tracking_failed=1,
+                      **{"05_empty_safety_failed": 0})
+        closed = []
+
+        class Probe:
+            def __init__(self, *args, chunk_envs, use_graph, dynamics_actions):
+                assert chunk_envs == 512 and not use_graph
+                assert dynamics_actions is scope["_wm_actions"]
+
+            def run(self, weights, branch, *, steps, fast_subset):
+                assert weights is scope["pi"] and branch == "student" and steps == 50 and fast_subset
+                torch.rand(1)
+                return counts | injected
+
+            def run_loaded05_full(self, weights):
+                assert weights is scope["pi"]
+                torch.rand(1)
+                return dict(n_clips=16, full_rollout=True, completed=0, task_failed_union=16)
+
+            def close(self):
+                closed.append(True)
+
+        scope["CarryGateProbe"] = Probe
+        scope["_wm_actions"] = object()
+        rng = torch.get_rng_state()
+        ledger = gate.state_dict()
+        with patch.object(gc, "collect") as collect, patch.object(torch.cuda, "empty_cache") as empty:
+            for i, (safety, survival, nonfinite, refresh) in enumerate((
+                    (.89, .95, 0, False), (.95, .84, 0, False), (.95, .93, 1, False),
+                    (.90, .85, 0, True), (.95, .94, 0, True), (.98, .90, 0, False), (.95, .94, 0, True))):
+                injected.clear()
+                injected.update(safety_survival=safety, survival_50=survival, nonfinite_failed=nonfinite)
+                previous = scope["best_deploy_policy"]
+                it = 1817 + i * 500
+                assert scope["check_stage3_safety"](it) is refresh
+                best = scope["best_deploy_policy"]
+                if refresh:
+                    assert best["stage"] == 3 and best["iteration"] == it and best["b_score"] == survival
+                else:
+                    assert best is previous
+                assert scope["best_train_anchor"] is anchor and gate.state_dict() == ledger
+                assert len(closed) == collect.call_count == empty.call_count == i + 1
+        assert torch.equal(rng, torch.get_rng_state()) and output.getvalue().count("WARNING Stage 3") == 4
+        rows = [json.loads(line) for line in (Path(tmp) / "alternating_gate.jsonl").read_text().splitlines()]
+        json.dumps(rows, allow_nan=False)
+        periodic = [row for row in rows if row["reason"] == "stage3_safety_check"]
+        assert len(periodic) == 7 and all(counts.items() <= row["metrics"].items() for row in periodic)
+        assert all(row["metrics"]["loaded05_full_299"]["task_failed_union"] == 16 for row in periodic)
+        assert periodic[-1]["metrics"].items() >= injected.items()
+        injected.clear()
+        trial = GateController(stage=1.5, stage1_5_step=100, rung_steps=300)
+        base = p2_gate_fixture(tmp, trial, scores)
+        check = base["check_alternating_gate"]
+        warmup = dict(v_loss=.1, wm_err8_in_domain=.45, wm_err8=.6)
+        assert check(120, update_metrics=warmup)[0] == "critic_warmup_passed"
+        assert base["best_train_anchor"]["meta"]["iteration"] == base["best_deploy_policy"]["iteration"] == 120
+        assert check(420)[0] == "rung_passed" and check(720)[0] == "rung_passed"
+        deploy = base["best_deploy_policy"]
+        assert (deploy["stage"], deploy["rung"]) == (2, 1)
+        # Regress twice from Rung 2, then twice from Rung 1. Only the recovery snapshots move back.
+        for start, stage in ((720, 2), (1220, 1.5)):
+            injected.update(a_drop=.02)
+            assert check(start + 100)[0] == check(start + 200)[0] == "regression"
+            injected.clear()
+            if stage == 1.5:
+                injected.update(cosine=.95, action_rms=.1, physical_survival=.95, survival_50=.9)
+                assert check(1520)[0] == "hold" and check(1620)[0] == "shadow_alignment_passed"
+                trial.stage1_5_step = 100
+            it = start + 500
+            assert check(it, update_metrics=warmup)[0] == ("rung_passed" if stage == 2 else "critic_warmup_passed")
+            meta = base["best_train_anchor"]["meta"]
+            assert (meta["stage"], meta["rung"], meta["iteration"]) == (stage, 0, it)
+            assert base["best_actor"]["iteration"] == it and base["best_deploy_policy"] is deploy
+
+        parts = (base["pi"], None, None, base["opt_pi"], base["opt_cmd"])
+        no_rl = base["capture_train_anchor"](*parts, None, **meta)
+        assert no_rl["opt_cmd_rl"] is None
+        base["restore_train_anchor"](base["best_train_anchor"], *parts, None)
+        base["restore_train_anchor"](no_rl, *parts, base["opt_cmd_rl"])
+
+        flags = preset_flags(root, tmp)
+        deploy_flags = flags("--preset", "alternating_p2_deploy")
+        fast_flags = flags("--preset", "alternating_p2_fast")
+        base_flags = flags("--preset", "alternating_p2")
+        assert (deploy_flags["gate_interval"], deploy_flags["rung_steps"]) == ("150", "300")
+        assert (fast_flags["gate_interval"], fast_flags["rung_steps"]) == ("300", "300")
+        assert "gate_interval" not in base_flags and "rung_steps" not in base_flags
+        # Use the actual parser and activation conditions, without importing the CUDA training entry point.
+        path = root / "src/blinkmimic/train.py"
+        nodes = ast.parse(path.read_text()).body
+        cli = nodes[:next(i for i, n in enumerate(nodes)
+                          if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "args") + 1]
+        cli.extend(n for n in nodes if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) in
+                   ("M3_TEST", "DEPLOY_GATE_ACTIVE", "args.stage3_safety_every"))
+        program = compile(ast.Module(body=cli, type_ignores=[]), str(path), "exec")
+        for profile, options, expected in (("base", [], 0), ("deploy_v1", [], 500),
+                                           ("deploy_v1", ["--alternating_test", "m3"], 0),
+                                           ("deploy_v1", ["--alternating_test", "m3_smoke"], 0),
+                                           ("deploy_v1", ["--stage3_safety_every", "0"], 0),
+                                           ("base", ["--stage3_safety_every=7"], 7)):
+            namespace = dict(__file__=str(path), MODEL_B_ALTERNATING=True,
+                             resolve_stage3_safety_every=scope["resolve_stage3_safety_every"])
+            with patch.object(sys, "argv", ["train", "--dr_profile", profile, *options]):
+                exec(program, namespace)
+            assert namespace["args"].stage3_safety_every == expected
+        saved = Path(tmp) / "deploy.pt"
+        torch.save(dict(args=dict(deploy_flags, stage3_safety_every=73)), saved)
+        assert flags("--resume", str(saved))["stage3_safety_every"] == "73"
+        assert flags("--resume", str(saved), "--stage3_safety_every", "0")["stage3_safety_every"] == "0"
+    print("OK: P2 warmup and full-pass anchors, deploy mid-rung safety, periodic Stage 3 checks and presets")
 
 
 def check_p2_fast_probe():
@@ -1574,14 +2429,9 @@ def check_p2_fast_probe():
         return dict(a_success=.990, a_drop=.01, real_vs_imag_gap=-.05, b_survival_50=.87,
                     imag_survival_b=.92, a_rollouts=512 if fast_subset else 1036)
     with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-        actor = torch.nn.Linear(2, 1)
-        scope = load_entrypoint_functions("train", ("check_alternating_gate",),
-            gate=gate, MODEL_B_ALTERNATING=True, os=os, json=json, math=math, args=SimpleNamespace(log_dir=tmp),
-            RUNGS=RUNGS, RUNG_STEPS=RUNG_STEPS, motion=SimpleNamespace(names=range(1036)),
-            p2_gate_scores=probe, training_weights=lambda: SimpleNamespace(actor=actor),
-            best_actor=dict(success=.992, rung=0), p2_stage_transition=lambda *args: None,
-            p_imag=torch.zeros(()), p_collect=torch.zeros(()), dagger_weight=torch.zeros(()),
-            alternating_window=torch.zeros(4))
+        scope = p2_gate_fixture(tmp, gate, probe)
+        actor = scope["pi"].actor
+        scope["best_actor"] = dict(success=.992, rung=0)
         check = scope["check_alternating_gate"]
         check(100)
         assert calls[-1] == (False, True) and scope["best_actor"]["success"] == .992
@@ -1610,12 +2460,234 @@ def check_p2_fast_probe():
     print("OK: single-chunk deterministic gate sample covers both no-box stages and spans carry clip lengths")
 
 
+def _loaded05_fixture(device, n, steps):
+    ids = torch.arange(n, device=device)
+    scenes = torch.zeros(n, 10, device=device)
+    scenes[:, :4] = scenes.new_tensor([1., .15, .15, .15])
+    task = object.__new__(CarryStudentTask)
+    task.stages = torch.full_like(ids, 4)
+    task.recovery_clips = ids < 0
+    task.mdp = SimpleNamespace(motion=SimpleNamespace(scenes=scenes, clip_end=torch.full_like(ids, steps),
+                                                     recovery_complete=ids < 0))
+    root = scenes.new_zeros(n, 3)
+    root[:, 2] = .8
+    box = root + root.new_tensor([.25, 0., .1])
+    R = torch.eye(3, device=device).expand(n, -1, -1)
+    v = torch.zeros_like(root)
+    q = scenes.new_zeros(n, 29)
+    state = (root, R, v, v, q, q, box, R, v, v)
+    contacts = torch.ones(n, 4, dtype=torch.bool, device=device)
+    cmd = scenes.new_zeros(n, 10)
+    cmd[:, 3 + CommandMode.CARRY_MOVE] = 1.
+    return CarryPhysicalStats(task, ids), state, contacts, cmd
+
+
+@torch.no_grad()
+def _check_raw_action_and_probe(device):
+    n, steps = 5, 6
+    ids = torch.arange(n, device=device)
+    physical, state, contacts, cmd = _loaded05_fixture(device, n, steps)
+    raw = cmd.new_ones(n, 29)
+    raw[:, 7] = cmd.new_tensor([21., float("inf"), -float("inf"), float("nan"), 0.])
+    finite = ids.eq(0) | ids.eq(4)
+    alive = torch.ones_like(finite)
+    pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, cmd_dim=10).to(device).eval()
+    hist, image = raw.new_zeros(n, 10, pi.body_dim), raw.new_zeros(n, 1, 18, 32)
+    obs, goal = raw.new_zeros(n, 124), raw.new_zeros(n, GOAL_DIM)
+    args = (alive, None, slice(None), False)
+    with patch.object(pi, "command", return_value=raw):
+        for predict in (partial(pi.forward_deploy, hist, image, cmd),
+                        partial(pi.eval_command_action, hist, image, cmd, *args),
+                        partial(pi.eval_action, hist, image, pi.privileged(obs, goal), *args)):
+            action, valid = predict(return_raw_finite=True)
+            assert torch.equal(valid, finite) and action[0, 7] == 20. and action[4, 7] == 0.
+            torch.testing.assert_close(action, raw.clamp(-20, 20), equal_nan=True)
+            torch.testing.assert_close(predict(), action, equal_nan=True)
+
+    # Exercise both policy branches, the fixed-address buffers and the actual chunk reducer.
+    probe = object.__new__(CarryGateProbe)
+    probe.physical, probe.task, probe.motion = physical, physical.task, physical.task.mdp.motion
+    motion = probe.motion
+    motion.clip_start, motion.clip_len, motion.clip_id = ids * 0, motion.clip_end + 1, torch.zeros(steps, device=device, dtype=torch.long)
+    motion.commands = SimpleNamespace(sample_cmd=lambda *_args, **_kwargs: cmd)
+    probe.goal, probe.goal_frames = lambda *_: goal, 10
+    probe.worlds, probe.ends, probe.valid = ids, ids.clone(), alive.clone()
+    probe.history, probe.actions, probe.commands = hist, torch.zeros_like(raw), torch.zeros_like(cmd)
+    probe.raw_action_finite, probe.alpha = alive.clone(), cmd.new_zeros(n, 1)
+    probe.tracking_failed, probe.physical_failed = ids.clone(), ids.clone()
+    probe.camera = SimpleNamespace(eval_depth=lambda: image, contacts=lambda: contacts)
+    probe.use_graph = False
+    env = probe.env = SimpleNamespace(done_eval=~alive, failed_eval=~alive, ep_ret=cmd.new_zeros(n),
+                                      ep_disc_ret=cmd.new_zeros(n), f=ids * 0, ep_step=ids * 0,
+                                      a_prev=torch.zeros_like(raw), observe=lambda: obs)
+    probe.live_state = env.f, env.ep_step, env.a_prev
+    executed = []
+
+    def reset(worlds, frames):
+        env.f.copy_(frames)
+        env.ep_step.zero_()
+
+    def step(action, score):
+        executed.append(action.clone())
+        frame = env.f.clone()
+        env.f, env.ep_step, env.a_prev = frame + 1, env.ep_step + 1, action
+        contacts[0, 2:] = frame[0] != 2
+        contacts[1, 2:] = False
+        return dict(s1=flatten_state(state), f=frame, done=env.f >= probe.ends, term=~alive)
+
+    env.reset, env.step_core = reset, step
+    env.state = lambda rows: tuple(x[rows] for x in state)
+    motion.stage_names = ("01_approach_lift", "02_carry_move", "03_lower_place", "04_locomotion", "05_zero_stand")
+    motion.root_p, motion.box_pos = (x[:1].expand(steps + 1, -1) for x in (state[0], state[6]))
+    motion.root_R = motion.box_rot = state[1][:1].expand(steps + 1, -1, -1)
+    ptr = probe.raw_action_finite.data_ptr()
+    with patch.object(pi, "command", return_value=raw):
+        for deploy in (False, True):
+            probe._reset(ids, deploy)
+            assert probe.raw_action_finite.all() and probe.raw_action_finite.data_ptr() == ptr
+            probe._predict(pi, deploy=deploy, alignment=False)
+            assert torch.equal(probe.raw_action_finite, finite)
+            probe._simulate()
+            assert torch.equal(executed[-1], torch.where(finite[:, None], raw.clamp(-20, 20), 0.))
+            assert torch.equal(env.failed_eval, ~finite)
+            assert torch.equal(physical.nonfinite_failed, ~finite & deploy)
+
+    # Two loaded failures in each chunk. Only the first chunk has a third loaded clip and two empty clips.
+    motion.scenes[2:4, 0] = 0.
+    probe.task.stages[2] = 3
+    probe._imagined_survival = lambda *_: cmd.new_full((n,), .75)
+    counts = defaultdict(float)
+    with patch.object(pi, "command", return_value=torch.zeros_like(raw)):
+        probe._run_chunks([(ids, steps), (ids[:2], steps)], counts, pi, True, False, None, object(), 4, None)
+    scores = probe._scores(7, counts, True, False, None, object())
+    assert scores["physical_survival"] == scores["real_survival_b"] == 1. and scores["imag_survival_b"] == .75
+    assert scores["paired_bss_status"] == "INSUFFICIENT_FAILURES" and scores["paired_failed_count"] == 0
+    assert scores["paired_brier"] == .0625 and scores["paired_failed_mae"] is scores["paired_bss"] is None
+    assert scores["safety_failed"] == 2 and scores["safety_survival"] == 1. - 2 / 7
+    assert scores["physical_completed_legacy_strict"] == 3 and scores["physical_success"] == 3 / 7
+    assert scores["loaded05_rollouts"] == 5 and scores["loaded05_task_failed"] == 4
+    assert scores["loaded05_acquire_failed"] == scores["loaded05_safety_failed"] == 2
+    assert scores["loaded05_completed"] == 1 and scores["nonfinite_failed"] == 0
+    for group in ("stage_3", "05_empty"):
+        assert scores[f"{group}_rollouts"] == scores[f"{group}_completed"] == 1
+        assert scores[f"{group}_task_failed"] == scores[f"{group}_tracking_failed"] == 0
+    assert physical.loaded05_summary()["n_clips"] == 2
+    assert "loaded05_task_failed" not in probe._physical_counts(full_rollout=False)
+
+
+def check_p2_raw_action_finite_and_loaded05_safety(device):
+    _check_raw_action_and_probe(device)
+    n, steps = 16, 8
+    p, state, contacts, cmd = _loaded05_fixture(device, n, steps)
+    assert (p.GRASP_ACQUIRE_WINDOW, p.GRASP_ACQUIRE_CONSEC, p.SUSTAINED_LOST_GRIP_STREAK) == (5, 2, 3)
+    assert (p.MAX_RELATIVE_BOX_DROP_M, p.MAX_RELATIVE_BOX_FALL_VEL_MPS) == (.04, .35)
+    initial = {k: (v.data_ptr(), v.clone()) for k, v in vars(p).items() if isinstance(v, torch.Tensor)}
+
+    def add(t, current=state, finite=None):
+        p.add(current, contacts, cmd, torch.full_like(p.ends, t), action_finite=finite)
+
+    # Even a plausible final pose on all 16 clips cannot recover a missed deadline.
+    for t in range(steps):
+        contacts[:, 2:] = t in (0, 2) or t >= 5
+        add(t)
+    assert p.acquire_failed.all() and not (p.grasp_established | p.completed | p.safety_failed).any()
+    assert p.task_failed_loaded05().all() and (p.step_count == 5).all() and not p.post_grasp_steps.any()
+    summary = p.loaded05_summary()
+    assert summary["n_clips"] == summary["acquire_failed"] == summary["task_failed_union"] == 16
+    assert summary["completed"] == summary["safety_failed"] == 0
+
+    p.reset_inplace()
+    for t in range(steps):
+        contacts[:, 2:] = True
+        contacts[0, 2:] = t > 0                 # confirms on step 3
+        contacts[1, 2:] = t >= 3                # confirms on step 5
+        contacts[2, 2] = t not in (2, 3)
+        contacts[3, 2] = t not in (2, 3, 4)
+        contacts[4, 2:] = t != 2
+        contacts[8, 2:] = t >= 4                # steps 5 and 6 are too late
+        contacts[9, 2:] = t != steps - 1
+        box, box_v = state[6].clone(), state[8].clone()
+        if t == 2:
+            box[5, 2] -= .041
+            box_v[6, 2] = -.351
+            box[7, 2] -= .039
+            box_v[7, 2] = -.35
+        if t == steps - 1:
+            box[10, 2] -= .05                   # would pass the old completion test
+        add(t, (*state[:6], box, state[7], box_v, state[9]))
+        if t == 2:
+            assert p.safety_failed[4:7].all() and not p.failed.any() and p.active.all()
+        if t == 3:
+            assert not p.sustained_lost_grip.any() and not p.safety_failed[2:4].any()
+        if t == 4:
+            assert p.sustained_lost_grip[3] and p.safety_failed[3] and p.grasp_established[1]
+    assert p.step_count[:2].tolist() == [3, 5] and p.post_grasp_steps[:2].tolist() == [5, 3]
+    assert p.completed[:11].tolist() == [True, True, True, False, False, False, False, True, False, False, False]
+    assert not p.completed_legacy_strict[:3].any() and p.completed_legacy_strict[10]
+    assert p.single_hand_loss_steps[2:4].tolist() == p.max_non_both_streak[2:4].tolist() == [2, 3]
+    assert p.dual_hand_detach_steps[4] == 1 and p.re_grasp_count[2:5].tolist() == [1, 1, 1]
+    assert p.safety_failed[3:7].all() and p.box_slip_drop_failed[5:7].all() and p.acquire_failed[8]
+    assert p.loaded05_summary().items() >= dict(n_clips=16, completed=9, completed_legacy_strict=9, task_failed_union=7,
+                                        acquire_failed=1, safety_failed=6, sustained_lost_grip=1,
+                                        dual_hand_detach_failed=2, box_slip_drop_failed=3, nonfinite_failed=0,
+                                        legacy_lost_grip=7, phys_failed=0, cmd_comp_slip_failed=2,
+                                        vel_slip_failed=1).items()
+
+    # Inject both failure sources on the first, post-grasp and final steps. Inactive rows must freeze.
+    p.reset_inplace()
+    for t in range(steps):
+        contacts[:, 2:] = True
+        contacts[6, 2:] = False
+        contacts[7, 2:] = t < 2
+        valid = torch.ones_like(p.active)
+        joints, omega, box = state[4].clone(), state[9].clone(), state[6].clone()
+        if t in (0, 2, steps - 1):
+            row = (0, 2, steps - 1).index(t)
+            valid[row] = False
+            (joints if row == 1 else omega)[row + 3, 0] = float("nan")
+        if t == 3:
+            box[7, 2] -= .05
+        add(t, (*state[:4], joints, state[5], box, state[7], state[8], omega), valid)
+    assert p.nonfinite_failed[:6].all() and p.failed[:6].all() and p.safety_failed[:6].all()
+    assert not p.completed[:8].any() and not p.active.any() and p.step_count[0] == p.step_count[3] == 1
+    assert p.acquire_failed[6] and p.sustained_lost_grip[7] and p.dual_hand_detach_failed[7] and p.box_slip_drop_failed[7]
+    assert p.task_failed_loaded05().sum() == 8
+    add(steps, finite=torch.zeros_like(p.active))
+    assert p.nonfinite_failed.sum() == 6
+    p.reset_inplace()
+    for name, (ptr, value) in initial.items():
+        actual = getattr(p, name)
+        assert ptr == actual.data_ptr() and torch.equal(actual, value), name
+    contacts[:, 2:] = True
+    for t in range(steps):
+        add(t)
+    assert p.completed.all() and p.completed_legacy_strict.all() and not p.task_failed_loaded05().any()
+
+    # Empty stand, locomotion and a settled floor placement all finish without ever grasping.
+    p, state, contacts, cmd = _loaded05_fixture(device, 3, 1)
+    p.stages[:] = p.stages.new_tensor([4, 3, 2])
+    p.scenes[:2, 0] = 0.
+    state[6][2, 2] = .15
+    cmd[2, 3:] = 0.
+    cmd[2, 3 + CommandMode.LOWER_PLACE] = 1.
+    contacts[:, 2:] = False
+    p.add(state, contacts, cmd, p.ends - 1)
+    assert p.completed.all() and p.completed_legacy_strict.all() and not p.step_count.any()
+    assert p.loaded05_summary()["n_clips"] == 0
+    p, state, contacts, cmd = _loaded05_fixture(device, 1, 1)
+    p.recovery.fill_(True)
+    p.add(state, contacts, cmd, p.ends - 1)
+    assert p.completed.all() and not p.step_count.any() and p.loaded05_summary()["n_clips"] == 0
+    print("OK: raw action safety, acquisition deadline, contact and slip latches, chunk reset and gate counts")
+
+
 def check_p2_student_evaluation(device):
     pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True).to(device)
     checkpoint = dict(args=dict(goal_frames=10, hist=10, student_mode="alternating", tri_variant=P2_VARIANT,
                                 predict_rel_root=True), pi=pi.state_dict(), iteration=5000)
     branches = SimpleNamespace(eval_branch="student", eval_steps=11, online=False, pair_details=False,
-                               eval_hold=False, repeats=1)
+                               eval_hold=False, eval_clutter=False, repeats=1,
+                               eval_sensor_profile="default", eval_hand_box_friction=None)
     parser = argparse.ArgumentParser()
     stages = (STAGES[2], STAGES[3])
     clips = torch.arange(2, device=device)
@@ -1640,24 +2712,43 @@ def check_p2_student_evaluation(device):
         actions.append(action[:, 0].clone())
         frame = env.f
         env.f = frame + 1
-        return dict(s1=None, r=torch.ones(2, device=device), f=frame)
+        env.done_eval |= env.f >= motion.clip_end
+        terms = {key: action.new_zeros(2) for key in ("box_track", "e_root_pos", "e_key_body_pos",
+                                                       *CarryStageStats.errors.values())}
+        return dict(s1=flatten_state(state), r=torch.ones(2, device=device), f=frame, terms=terms,
+                    term=torch.zeros_like(done))
 
     env.reset, env.step = reset, step
     env.observe = lambda: torch.zeros(2, pi.body_dim, device=device)
-    stage_stats = SimpleNamespace(add=lambda *_: None, add_depth_swap=lambda *_: None,
-                                  summary=lambda **_: {stage: {} for stage in stages})
-    physical = SimpleNamespace(add=lambda *_: None, active=~done, failed=done)
-    camera = SimpleNamespace(images=lambda **_: (torch.zeros(2, 1, 18, 32, device=device),), contacts=lambda: None)
+    physical, state, contacts, _ = _loaded05_fixture(device, 2, 20)
+    env.state = lambda: state
+    motion.root_p, motion.root_R = state[0][:1].expand(121, -1), state[1][:1].expand(121, -1, -1)
+    motion.q = state[4][:1].expand(121, -1)
+    motion.scene = lambda _: physical.scenes
+    physical.ends.copy_(motion.clip_end)
+    physical.stages.copy_(clips + 2)
+    physical.scenes[:, 0] = 0.
+    physical.audit_safety = True
+    physical._audit_frame = lambda *_: None
+    physical.safety_summary = lambda: {"carry_clips": 0}
+
+    def physical_factory(*_, audit_safety=False):
+        assert audit_safety
+        return physical
+
+    camera = SimpleNamespace(reset_extrinsics=lambda ids: None, images=lambda **_: (torch.zeros(2, 1, 18, 32, device=device),),
+                             contacts=lambda: contacts)
     policy_factory = lambda *_, **kw: pi if kw["with_commands"] and kw["predict_rel_root"] else None  # noqa: E731
     scope = load_entrypoint_functions(
         "evaluate", ("validate_eval_branch", "evaluate"),
         torch=torch, TrackingSim=TrackingSim, args=branches, parser=parser, networks=networks,
         TriLatentPolicy=policy_factory, device=device, dev=device, evaluation_weights=lambda ck, online: ck["pi"],
-        student_branch=True, camera=camera, motion=motion, mdp=SimpleNamespace(step_reward_limit=lambda f: f.new_ones(2)),
-        robot=SimpleNamespace(joint_names=()), CarryStudentTask=lambda *_: None, CarryPhysicalStats=lambda *_: physical,
-        CarryStageStats=lambda *_, **__: stage_stats, CommandMode=CommandMode, STAGES=STAGES, N=2, C=2,
+        student_branch=True, camera=camera, motion=motion, sensor_calibration={},
+        mdp=SimpleNamespace(step_reward_limit=lambda f: f.new_ones(2), cfg=RewardCfg()),
+        robot=SimpleNamespace(joint_names=()), CarryStudentTask=lambda *_: None, CarryPhysicalStats=physical_factory,
+        CarryStageStats=CarryStageStats, CommandMode=CommandMode, STAGES=STAGES, N=2, C=2,
         clip_of=clips, selected_clips=clips, clip_names=list(stages), init_depth_gate=init_depth_gate,
-        step_depth_gate=step_depth_gate, unflatten_state=lambda *_, **__: None,
+        step_depth_gate=step_depth_gate, unflatten_state=lambda *_, **__: state,
     )
     for branch in ("teacher", "live_a"):
         branches.eval_branch = branch
@@ -1673,10 +2764,26 @@ def check_p2_student_evaluation(device):
     with patch.object(pi, "command_encoded", side_effect=lambda body, z, cmd, alpha: alpha.expand(-1, 29)):
         result = scope["evaluate"](env, checkpoint)
     assert result["eval_branch"] == "student" and result["n_rollouts"] == 2
+    assert result["safety_audit"] == {"carry_clips": 0}
     assert result["reward_cfg"] == "eval_default"
     ramp = torch.stack(actions)
     torch.testing.assert_close(ramp[:, 0], torch.linspace(1., 0., 11, device=device))
     assert not ramp[:, 1].any()
+    assert result["safety_survival"] == 1. and "task_failed_union" not in result["loaded05"]
+    branches.eval_steps, branches.pair_details, branches.seed = None, True, 7
+    checkpoint["wall_time"] = 0.
+    actions.clear()
+    raw = env.a_prev.new_tensor([float("-inf"), 21.])[:, None].expand(-1, 29)
+    with patch.object(pi, "command_encoded", return_value=raw):
+        result = scope["evaluate"](env, checkpoint)
+    assert torch.equal(torch.stack(actions), raw.new_tensor([0., 20.]).expand(20, -1))
+    assert env.failed_eval.tolist() == [True, False] and result["n_failed"] == 1
+    assert result["first_failure_frames"] == {stages[0]: [1], stages[1]: [-1]}
+    assert result["first_failure_bits"] == {stages[0]: [64], stages[1]: [0]}
+    assert [result["per_stage"][stage]["n_failed"] for stage in stages] == [1, 0]
+    assert result["safety_failed"] == result["nonfinite_failed"] == result["physical_completed_legacy_strict"] == 1
+    assert result["physical_survival_rate"] == result["safety_survival"] == result["physical_success_rate"] == .5
+    assert result["loaded05"]["n_clips"] == result["loaded05"]["task_failed_union"] == 0
     print("OK: pure student checkpoint runs the ten-tick evaluation ramp and rejects teacher/live_a")
 
 
@@ -1793,6 +2900,7 @@ def check_alternating_reward_and_replay(device):
     stage = torch.tensor([0, 0, 2, 2], device=device)
     evaluations = torch.arange(4, device=device)
     student_task.stages = stage
+    student_task.recovery_clips = stage == 4
     student_task.mdp.motion = SimpleNamespace(scenes=scene, clip_end=evaluations * 3 + 2,
                                               recovery_complete=stage.new_tensor([0, 0, 0, 1]).bool())
     physical = CarryPhysicalStats(student_task, evaluations)
@@ -2425,6 +3533,166 @@ def check_p2_rung3_fixes(device):
     print("OK: differentiable wrist FK, 5-stage student bounds, anti-cheat place/lift rewards, tight domain and dual Critic")
 
 
+def check_p2_stage3_compile_gradients(device, *, joint16=False):
+    args = SimpleNamespace(student_mode="alternating", tri_actor_input="residual",
+                           stage3_dagger_weight=.15, stage3_unfreeze_depth=True)
+    scope = load_entrypoint_functions(
+        "train", ("actor_update", "set_command_bptt_grad"), MODEL_B_ALTERNATING=True, ALTERNATING=True,
+        gate=GateController(stage=3), args=args,
+    )
+    try:
+        scope["actor_update"]()
+    except ValueError as exc:
+        assert "--stage3_unfreeze_depth" in str(exc) and "--stage3_dagger_weight" in str(exc)
+    else:
+        raise AssertionError("Stage 3 DAgger must reject unfrozen depth before sampling replay")
+    args.stage3_unfreeze_depth = False
+
+    n, horizon = 4, 3
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1" if joint16 else "base")
+    kin, layout = Kinematics(robot, device), XiLayout(robot, device)
+    pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10).to(device)
+    scope["pi"] = pi
+    set_command_bptt_grad = scope["set_command_bptt_grad"]
+    teacher = TriLatentPolicy(10, P2_VARIANT).to(device).eval().requires_grad_(False)
+    heads = ReconstructionHeads(10, P2_VARIANT, with_commands=True, cmd_dim=10).to(device)
+    for module in frozen_command_modules(pi, heads):
+        module.requires_grad_(False)
+    world = WorldModel(29, layout.dim, hidden=(32, 32), object_state=True, joint_contact_modes=joint16,
+                       use_prev_action=joint16, structured=joint16,
+                       **tri_world_kwargs(P2_VARIANT, kin)).to(device).requires_grad_(False)
+    torch.nn.init.normal_(world.dynamics_head.weight, std=.02)
+    if joint16:
+        args.wm_lag_mode = "layer2_structural"
+        torch.nn.init.normal_(world.wrist_head[-1].weight, std=.02)
+
+    p = torch.zeros(n, 3, device=device)
+    R = torch.eye(3, device=device).expand(n, -1, -1)
+    q = p.new_tensor(robot.default_joint_pos_list())
+    scene = p.new_zeros(n, 10)
+    scene[:, 0], scene[:, 1:4] = 1., .15
+    motion = SimpleNamespace(object_state=True, root_R=R, scene=lambda f: scene[f])
+    mdp = MDP(kin, motion, q, layout.dim)
+    mdp.obs_noise.zero_()
+    cuda = torch.device(device).type == "cuda"
+    # Keep the production compiler on CUDA. Only override the backend on CPU.
+    compiler = contextlib.nullcontext() if cuda else patch.object(
+        torch, "compile", partial(torch.compile, backend="aot_eager"))
+    with compiler:
+        tri = TriLatentUpdates(pi, world, heads, None, mdp, motion, None, args,
+                               teacher=teacher, command_scale=p.new_ones(29), xi_layout=layout)
+    assert len({tri._causal_alternating_step.__code__, tri._causal_alternating_step_stage2_bptt.__code__,
+                tri._causal_alternating_step_stage3.__code__}) == 3
+
+    # Replay inputs at t=0 must be gradient-free. Artificial leaf gradients can force a different
+    # compiler specialization and hide the bug. Only later states and histories carry BPTT gradients.
+    S0 = (p, R, p, p, q.expand(n, -1), p.new_zeros(n, 29), p + p.new_tensor([.35, 0., .1]), R, p, p)
+    xi, frame = p.new_zeros(n, layout.dim), torch.arange(n, device=device)
+    if joint16:
+        lag = layout.slices["action_lag"]
+        xi[:, lag] = (p.new_tensor([0., 1., 2., 4.])[:, None] - layout.center[lag]) / layout.scale[lag]
+    hist0 = torch.randn(n, 10, BODY_WITH_ROOT, device=device)
+    goal = torch.randn(n, 881, device=device)
+    goal[:, 730] = 1.
+    priv0 = pi.privileged(mdp.with_box_features(hist0[:, -1], S0, frame), goal)
+    z0 = pi.encode_depth(torch.rand(n, 1, 18, 32, device=device))
+    cmd0 = p.new_tensor([.3, -.1, .2, 0., 0., 1., 0., .76, .05, .08]).repeat(n, 1)
+    a_prev0, alpha = p.new_zeros(n, 29), init_depth_gate(cmd0)
+    assert not any(x.requires_grad for x in (*S0, z0, hist0, priv0, cmd0, a_prev0, xi, scene, alpha))
+    # All-student selection masks teacher-branch depth dropout in both Eager and Inductor.
+    student = torch.ones(n, dtype=torch.bool, device=device)
+    valid = student.expand(horizon, -1)
+
+    encoder = [*pi.cmd_encoder.parameters(), *pi.cmd_ln.parameters()]
+    relative, auxiliary = list(pi.hat_rel.parameters()), list(heads.cmd_aux_head.parameters())
+    assert (len(encoder), len(relative), len(auxiliary)) == (8, 4, 4)
+    command = encoder + relative
+    opt_cmd = torch.optim.AdamW(command_parameters(pi, heads), lr=3e-4, weight_decay=0.)
+    # Simulate a prior fit_cmd update so AdamW has state and the zero-initialized hat_rel output
+    # weights can transmit gradients to the first layer.
+    latent = pi.encode_cmd(hist0, z0, cmd0)
+    (run_mlp(heads.cmd_aux_head, latent).square().mean()
+     + pi.student_relative_root(hist0, latent.detach()).square().mean()).backward()
+    opt_cmd.step()
+    opt_cmd.zero_grad(set_to_none=True)
+
+    def steps():
+        return [int(opt_cmd.state[param]["step"]) for param in command + auxiliary]
+
+    def rollout(step_fn, *, with_oracle=True):
+        state, depth, hist, priv, previous = S0, z0, hist0, priv0, a_prev0
+        actions, targets = [], []
+        for t in range(horizon):
+            state, previous, depth, contact, oracle = step_fn(
+                state, depth, hist, priv, cmd0, previous, xi, scene, student, alpha, with_oracle=with_oracle,
+            )
+            actions.append(previous)
+            if with_oracle:
+                assert not oracle.requires_grad
+                targets.append(oracle)
+            if t + 1 < horizon:
+                hist, priv = tri._alternating_observation(state, hist, previous, xi, frame, goal)
+                assert hist.requires_grad == torch.is_grad_enabled()
+        if with_oracle:
+            dagger = imagined_dagger(torch.stack(actions), torch.stack(targets), valid,
+                                     torch.zeros_like(valid), student, initial_in_domain=student)
+            if joint16:
+                marginal, wrist = contact
+                assert marginal.shape == wrist.shape == (n, 4) and wrist.requires_grad
+                torch.testing.assert_close(marginal[:, 2:], wrist[:, [2, 1]] + wrist[:, 3:])
+                contact = wrist[:, 3]
+            return state[5].square().mean() + contact.mean() + args.stage3_dagger_weight * dagger
+
+    before = steps()
+    with torch.no_grad():
+        set_command_bptt_grad(False)
+        rollout(tri.alternating_step, with_oracle=False)
+    set_command_bptt_grad(False)
+    rollout(tri.alternating_step).backward()
+    assert all(param.grad is None for param in command + auxiliary)
+    assert any(param.grad is not None for param in pi.actor.parameters())
+    opt_cmd.step()
+    assert steps() == before
+
+    pi.zero_grad(set_to_none=True)
+    set_command_bptt_grad(False, keep_encoder_grad=True)
+    rollout(tri.alternating_step_stage2_bptt).backward()
+    for param in encoder:
+        assert param.grad is not None and torch.isfinite(param.grad).all() and param.grad.norm() > 0
+    assert all(param.grad is None for param in relative + auxiliary)
+
+    # Compare both passes before changing any parameter or optimizer state.
+    set_command_bptt_grad(True)
+    compared = {name: param for name, param in pi.named_parameters()
+                if name.startswith(("cmd_encoder.", "cmd_ln.", "hat_rel.", "actor."))}
+    assert set(compared.values()) == set(command) | set(pi.actor.parameters())
+    pi.zero_grad(set_to_none=True)
+    rollout(tri._causal_alternating_step).backward()
+    eager = {name: param.grad.detach().clone() for name, param in compared.items()}
+    pi.zero_grad(set_to_none=True)
+    rollout(tri.alternating_step_stage3).backward()
+    min_cos, max_err = (.995, 1e-2) if cuda and networks.AMP_DTYPE == torch.bfloat16 else (.999, 1e-4)
+    cosines, errors = [], []
+    for name, param in compared.items():
+        grad, ref = param.grad, eager[name]
+        assert grad is not None and torch.isfinite(grad).all() and grad.norm() > 0, name
+        cosine = torch.nn.functional.cosine_similarity(grad.flatten(), ref.flatten(), dim=0, eps=1e-30)
+        error = (grad - ref).abs().max()
+        assert cosine > min_cos and error < max_err, (name, cosine, error)
+        cosines.append(cosine)
+        errors.append(error)
+    assert all(param.grad is None for param in auxiliary)
+    for module in (world, teacher, *frozen_command_modules(pi, heads)):
+        assert all(param.grad is None for param in module.parameters())
+    weights = [param.detach().clone() for param in command]
+    opt_cmd.step()
+    assert steps() == [step + 1 for step in before[:12]] + before[12:]
+    assert all((param.detach() - old).abs().max() > 0 for param, old in zip(command, weights))
+    print(f"OK: P2 Stage 1.5/2/2 BPTT/3 compiled gradients, AdamW steps and DAgger depth guard "
+          f"({len(compared)} tensors vs Eager, min cosine={torch.stack(cosines).min():.7f}, "
+          f"max abs error={torch.stack(errors).max():.3g})")
+
+
 def check_p2_10d_scheme_b(device):
     n = 4
     pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10).to(device)
@@ -2534,12 +3802,60 @@ def check_p2_10d_scheme_b(device):
     assert gate.observe(1500, dict(base_m, student_tracking_success=.75)) == "specialization_passed"
     assert gate.stage == 3 and gate.schedule == (1., 1., .15)
 
-    # Verify Stage 3 retention of teacher & cmd_aux_head + Stage 3 imagined_dagger joint BPTT.
+    scope, fit_cmd = stage3_update_fixture(device, pi, teacher, heads, body, depth_img, cmd10, scene)
+    check_stage3_optimizer_steps(scope, fit_cmd)
+    print("OK: 10D policy, 18D active-table mirror & loss, posture reward, dual gate and separate Stage 3 optimizers")
+
+
+def check_stage3_optimizer_steps(scope, fit_cmd):
+    pi, heads, device = scope["pi"], scope["decoders"], scope["dev"]
+    opt_cmd, cmd_rl = scope["opt_cmd"], scope["opt_cmd_rl"]
+    cuda = torch.device(device).type == "cuda"
+    if cuda:
+        with torch.cuda.device(device):
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    fit_cmd()
+                    scope["actor_update"]()
+            torch.cuda.current_stream().wait_stream(side)
+            g_cmd, g_actor = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_cmd):
+                fit_cmd()
+            with torch.cuda.graph(g_actor):
+                metrics, _ = scope["actor_update"]()
+            # Both captured steps must read the current device LR, including a zero-LR replay.
+            shared = pi.cmd_ln.bias
+            before = shared.detach().clone()
+            opt_cmd.param_groups[0]["lr"].zero_()
+            cmd_rl.param_groups[0]["lr"].zero_()
+            g_cmd.replay()
+            torch.testing.assert_close(shared, before, rtol=0, atol=0)
+            g_actor.replay()
+            torch.testing.assert_close(shared, before, rtol=0, atol=0)
+    else:
+        fit_cmd()
+        metrics, _ = scope["actor_update"]()
+    assert float(metrics[5]) > 0.01 and int(scope["NONFINITE"]) == 0
+    steps = 4 if cuda else 1
+    assert len(opt_cmd.state) == 16 and len(cmd_rl.state) == 12
+    assert all(opt_cmd.state[p]["step"] == steps for p in scope["cmd_params"])
+    assert all(cmd_rl.state[p]["step"] == steps for p in scope["cmd_bptt_params"])
+    assert all(p not in cmd_rl.state for p in heads.cmd_aux_head.parameters())
+
+
+def stage3_update_fixture(device, pi, teacher, heads, body, depth_img, cmd10, scene):
     heads.zero_grad(set_to_none=True)
     cmd_params = command_parameters(pi, heads)
-    fused = torch.device(device).type == "cuda"
-    opt_cmd = torch.optim.AdamW(cmd_params, lr=2e-5, weight_decay=0., fused=fused, capturable=fused)
-    opt_pi = torch.optim.AdamW(pi.actor.parameters(), lr=2e-5, weight_decay=0., fused=fused, capturable=fused)
+    encoder = (*pi.cmd_encoder.parameters(), *pi.cmd_ln.parameters())
+    bptt = (*encoder, *pi.hat_rel.parameters())
+    cuda = torch.device(device).type == "cuda"
+
+    def adam(params):
+        return torch.optim.AdamW(params, lr=body.new_tensor(2e-5), weight_decay=0., fused=True, capturable=cuda)
+
+    opt_cmd, opt_cmd_rl, opt_pi = adam(cmd_params), adam(bptt), adam(pi.actor.parameters())
     wm_lin = torch.nn.Linear(1, 1).to(device)
     critic10 = Critic(1, conditional=True, student_in_dim=11).to(device)
     f = torch.zeros(2, device=device, dtype=torch.long)
@@ -2547,13 +3863,13 @@ def check_p2_10d_scheme_b(device):
                  cmd=cmd10[:2], cmd_state=f[:, None].expand(2, 4), a_prev=torch.zeros(2, 29, device=device),
                  depth=depth_img[:2])
     history = dict(body=body[:2, :, :BODY].clone(), relative=body[:2, :, BODY:].clone())
-    replay = SimpleNamespace(size_t=1, N=2, _randint=lambda _, k: torch.zeros(k, device=device, dtype=torch.long),
+    replay = SimpleNamespace(start_indices=lambda batch, hist: (f, torch.arange(batch, device=device)),
                              _row=lambda age: age, starts_at=lambda *_: (start, history),
                              data=dict(depth_gate=torch.ones(1, 2, device=device),
                                        in_teacher_domain=torch.ones(1, 2, device=device, dtype=torch.bool)))
     motion_stub = SimpleNamespace(clip_id=f, clip_end=torch.full_like(f, 10),
                                   goal=lambda frames, _: torch.zeros(len(frames), 881, device=device),
-                                  scene=lambda f_: scene[:len(f_)],
+                                  scene=lambda f_: scene[:len(f_)].clone(),
                                   commands=SimpleNamespace(sample_cmd=lambda f_, *_: cmd10[:len(f_)].clone()))
 
     def alt_step(st, z, h_in, pr, cm, prev, xi, sc, use_b, alpha, *, with_oracle):
@@ -2567,8 +3883,12 @@ def check_p2_10d_scheme_b(device):
         d = torch.full((len(f_),), 0.1, device=device)
         return -act.square().mean(-1), d, d.detach()
 
+    def wrong_stage(*args, **kwargs):
+        raise AssertionError("Stage 3 DAgger selected a Stage 2 entry")
+
     tri_stub = SimpleNamespace(
-        teacher=teacher, alternating_step=alt_step,
+        teacher=teacher, alternating_step=wrong_stage, alternating_step_stage2_bptt=wrong_stage,
+        alternating_step_stage3=alt_step,
         alternating_observation=lambda st, h_in, act, xi, f_, g_: (h_in, torch.zeros(len(f_), 905, device=device)),
     )
     t_args = SimpleNamespace(pi_batch=2, compile_more=False, full_at_updates=False, gamma=.99,
@@ -2582,6 +3902,7 @@ def check_p2_10d_scheme_b(device):
         tri=tri_stub, decoders=heads, wm=wm_lin, critic=critic10,
         opt_pi=opt_pi, opt_wm=torch.optim.Adam(wm_lin.parameters()), opt_v=torch.optim.Adam(critic10.parameters()),
         opt_cmd=opt_cmd, cmd_params=cmd_params, actor_params=list(pi.actor.parameters()),
+        opt_cmd_rl=opt_cmd_rl, cmd_bptt_params=bptt, cmd_stage2_bptt_params=encoder,
         specialization_params=[], specialization_depth_modules=(pi.depth_encoder, pi.depth_ln),
         GRAPH=False, MODEL_B_ALTERNATING=True, ALTERNATING=True, WITH_COMMANDS=True, TRI=True,
         DIRECT=True, EXPANDED=True, OBJECT_STATE=True, Hh=10, HZ=2, K=10, dev=device,
@@ -2604,44 +3925,964 @@ def check_p2_10d_scheme_b(device):
     with patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "empty_cache"):
         t_scope["p2_stage_transition"](2, 3, "specialization_passed")
     assert tri_stub.teacher is teacher and heads.cmd_aux_head is not None
-    # Initialize all cmd_params states (as Stage 1-2 fit_cmd does), then run Stage 3 actor_update (+ CUDA Graph on GPU).
-    def aux_cmd_step():
-        z_cmd = pi.encode_cmd(body[:2], torch.zeros(2, 64, device=device), cmd10[:2])
-        step_loss = run_mlp(heads.cmd_aux_head, z_cmd).square().mean()
-        step_loss = step_loss + pi.student_relative_root(body[:2], z_cmd.detach()).square().mean()
-        opt_cmd.zero_grad(set_to_none=True)
-        step_loss.backward()
-        opt_cmd.step()
+    # Run the real supervised update with a fixed two-row replay batch, including mirroring.
+    flat = body.new_zeros(2, 84)
+    flat[:, 3] = flat[:, -10] = 1.
+    batch = dict(s=flat, f=f, body=body[:2], depth=depth_img[:2], cmd=cmd10[:2], ep_step=f + 1,
+                 contact0=cmd10[:2, 3:7].bool(), visible=f == 0, mirror_depth=depth_img[:2], mirror_visible=f == 0)
+    replay.sample_commands = lambda *_, **kw: {key: value.clone() for key, value in batch.items()}
+    tri = TriLatentUpdates.__new__(TriLatentUpdates)
+    tri.policy, tri.teacher, tri.decoders, tri.motion = pi, teacher, heads, motion_stub
+    tri.args = SimpleNamespace(wm_batch=2, hist=10, goal_frames=10, cmd_action_weight=8.)
+    tri.mirror = Mirror(task_robot("g1", "box_carry"), {}, device)
+    tri.command_supervision = tri._command_supervision
+    tri.command_scale = body.new_ones(pi.latent_dims[-1])
+    tri.command_metrics, tri.command_nonfinite = body.new_zeros(len(COMMAND_METRICS)), f.new_zeros(())
+    return t_scope, partial(tri.fit_cmd, replay, opt_cmd, cmd_params)
 
-    if fused:
+
+def check_p2_command_resume(scope):
+    pi, cmd_rl = scope["pi"], scope["opt_cmd_rl"]
+    encoder, bptt = scope["cmd_stage2_bptt_params"], scope["cmd_bptt_params"]
+    lr = cmd_rl.param_groups[0]["lr"]
+    opts = {key: scope[key] for key in ("opt_pi", "opt_wm", "opt_v", "opt_cmd")}
+    load = load_entrypoint_functions(
+        "train", ("load_opt_states",), torch=torch, MODEL_B_ALTERNATING=True, ALTERNATING=True, TRI=False,
+        WITH_COMMANDS=True, gate=scope["gate"], specialization_params=[], pi=pi, opt_cmd_rl=cmd_rl,
+        optimizers=[*opts.values(), cmd_rl], adam_state_with_added_params=adam_state_with_added_params,
+        expand_rel_root_rows=expand_rel_root_rows, **opts,
+    )["load_opt_states"]
+    saved = {key: opt.state_dict() for key, opt in opts.items()}
+
+    def migrate(old, populated):
+        load(dict(saved, opt_cmd_rl=old))
+        group = cmd_rl.param_groups[0]
+        assert group["lr"] is lr and len(group["params"]) == 12
+        assert len(old["param_groups"][0]["params"]) == 8
+        assert set(cmd_rl.state) == (set(encoder) if populated else set())
+        if populated:
+            for i, p in enumerate(encoder):
+                torch.testing.assert_close(cmd_rl.state[p]["exp_avg"], torch.full_like(p, (i + 1) * .1))
+        lr.fill_(2e-5)
+        for p in bptt:
+            p.grad = torch.ones_like(p)
+        cmd_rl.step()
+        assert all(cmd_rl.state[p]["step"] == (2 if populated else 1) for p in encoder)
+        assert all(cmd_rl.state[p]["step"] == 1 for p in pi.hat_rel.parameters())
+
+    legacy = torch.optim.AdamW(encoder, lr=lr.clone(), fused=True, capturable=lr.is_cuda)
+    migrate(legacy.state_dict(), False)
+    for i, p in enumerate(encoder):
+        p.grad = torch.full_like(p, i + 1.)
+    legacy.step()
+    migrate(legacy.state_dict(), True)
+
+    # Earlier relative-root projections predicted only the current frame.
+    packed = cmd_rl.state_dict()
+    for i in (-2, -1):
+        moments = packed["state"][packed["param_groups"][0]["params"][i]]
+        for key in ("exp_avg", "exp_avg_sq"):
+            moments[key] = moments[key][-6:].clone()
+    load(dict(saved, opt_cmd_rl=packed))
+    for p in pi.hat_rel[-1].parameters():
+        for key in ("exp_avg", "exp_avg_sq"):
+            value = cmd_rl.state[p][key]
+            assert value.shape == p.shape and not value[:-6].any() and value[-6:].all()
+
+    path = Path(__file__).resolve().parents[1] / "logs/model_b_alternating_10d_fix_2h_s0_20261218/last.pt"
+    if path.is_file():
+        ck = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        assert ck["iteration"] == 7071 and ck["gate"]["stage"] == 3 and not ck["opt_cmd_rl"]["state"]
+        saved["opt_cmd"] = ck["opt_cmd"]
+        migrate(ck["opt_cmd_rl"], False)
+        assert len(opts["opt_cmd"].state) == 16
+        print("OK: iteration 7071 checkpoint retained 16 supervised states and migrated empty 8 -> 12 BPTT parameters")
+    else:
+        print("SKIP: local iteration 7071 checkpoint unavailable")
+
+
+def check_p2_stage3_lr_and_momentum_isolation(device):
+    gate = GateController(stage=3, entered=4100, stage3_lr_min=3e-6, stage3_decay_iters=3000)
+    for start in (4100, 7071):
+        if start != gate.entered:
+            gate.stage3_decay_start = start
+        restored = GateController(**gate.state_dict())
+        assert restored == gate
+        for offset, expected in ((-1, 2e-5), (0, 2e-5), (1500, 1.15e-5), (3000, 3e-6), (4000, 3e-6)):
+            rates = restored.learning_rates(start + offset, 12000, 8e-5)
+            assert all(math.isclose(rate, expected) for rate in rates)
+        for offset, factor in ((0, .02), (1, .04), (49, 1.), (1500, 1.), (3000, 1.)):
+            rate, _ = restored.learning_rates(start + offset, 12000, 8e-5)
+            assert math.isclose(restored.stage3_cmd_bptt_lr(start + offset, rate), rate * factor)
+    assert replace(gate, stage3_decay_iters=0).learning_rates(12000, 12000, 8e-5) == (2e-5, 2e-5)
+    assert replace(gate, stage=2).stage3_cmd_bptt_lr(7071, 2e-5) == 0.
+
+    pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10).to(device)
+    teacher = TriLatentPolicy(10, P2_VARIANT).to(device).eval().requires_grad_(False)
+    heads = ReconstructionHeads(10, P2_VARIANT, with_commands=True, cmd_dim=10).to(device)
+    for module in frozen_command_modules(pi, heads):
+        module.requires_grad_(False)
+    body = torch.randn(2, 10, BODY_WITH_ROOT, device=device)
+    cmd = body.new_tensor([.2, 0., 0., 0., 0., 1., 0., .75, 0., .04]).repeat(2, 1)
+    scene = body.new_tensor([1., .15, .2, .18, 1., 0., .5, 2., 0., .5]).repeat(2, 1)
+    scope, fit_cmd = stage3_update_fixture(device, pi, teacher, heads, body,
+                                          torch.rand(2, 1, 18, 32, device=device), cmd, scene)
+    scope["args"].pi_clip_value = 0.
+    opt_cmd, cmd_rl, opt_pi = scope["opt_cmd"], scope["opt_cmd_rl"], scope["opt_pi"]
+    shared, actor = pi.cmd_ln.bias, pi.actor[-1].bias
+    # Control the two gradient directions at the leaves while exercising both real update functions.
+    actor_grad, cmd_grad = torch.zeros_like(actor), torch.zeros_like(shared)
+    actor_grad[0] = 100.
+    with contextlib.ExitStack() as hooks:
+        for p in (*scope["actor_params"], *scope["cmd_params"]):
+            grad = actor_grad if p is actor else cmd_grad if p is shared else torch.zeros_like(p)
+            hooks.enter_context(p.register_hook(lambda _, grad=grad: grad.clone()))
+        for step in (1, 2):
+            cmd_grad[0] = .5
+            fit_cmd()
+            assert opt_cmd.state[shared]["exp_avg"][0] > 0
+            cmd_grad[0] = -.5
+            with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+                metrics, _ = scope["actor_update"]()
+            assert metrics[2] == 100. and shared.grad[0] == -.5
+            assert opt_cmd.state[shared]["step"] == cmd_rl.state[shared]["step"] == step
+            expected = .5 * (1 - .9 ** step)
+            torch.testing.assert_close(opt_cmd.state[shared]["exp_avg"][0], shared.new_tensor(expected))
+            torch.testing.assert_close(cmd_rl.state[shared]["exp_avg"][0], shared.new_tensor(-expected))
+        for bad in (actor_grad, cmd_grad):
+            original = bad[0].clone()
+            bad[0] = float("inf")
+            saved = [(p, p.detach().clone(), {k: v.clone() for k, v in opt.state[p].items()})
+                     for opt, p in ((opt_pi, actor), (cmd_rl, shared))]
+            with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+                scope["actor_update"]()
+            for opt, (p, value, moments) in zip((opt_pi, cmd_rl), saved):
+                assert not p.grad.any()
+                torch.testing.assert_close(p, value, rtol=0, atol=0)
+                torch.testing.assert_close(opt.state[p], moments, rtol=0, atol=0)
+            bad[0] = original
+        assert scope["NONFINITE"] == 2
+    check_p2_command_resume(scope)
+    if torch.device(device).type == "cuda":
+        # Also exercise both captures when this regression is run on its own.
+        scope, fit_cmd = stage3_update_fixture(device, pi, teacher, heads, body,
+                                              torch.rand(2, 1, 18, 32, device=device), cmd, scene)
+        check_stage3_optimizer_steps(scope, fit_cmd)
+    print("OK: Stage 3 cosine, 50-step BPTT warmup, opposite moments, independent clipping and joint nonfinite skip")
+
+
+@torch.no_grad()
+def check_phase1_teacher(device, source=None, *, deploy_layout=None):
+    robot = task_robot("g1", "box_carry")
+    kin = Kinematics(robot, device)
+    real = source is not None
+    cfg = source["args"] if real else dict(task="box_carry", tri_variant=P2_VARIANT, student_mode=None,
+                                             hist=10, wm_hidden="64,64", wm_structured=True)
+    n = 16
+    v = torch.zeros(n, 3, device=device)
+    root = v + v.new_tensor([0., 0., .8])
+    rot = torch.eye(3, device=device).expand(n, -1, -1)
+    q = v.new_tensor(robot.default_joint_pos_list()).expand(n, -1)
+    state = root, rot, v, v, q, torch.randn_like(q), root + v.new_tensor([.3, 0., 0.]), rot, v, v
+    scene = v.new_zeros(n, 10)
+    scene[:, 0] = torch.arange(n, device=device) % 2
+    scene[:, 1:4] = .15
+    motion = SimpleNamespace(object_state=True, root_p=root, root_R=rot, q=q, scene=lambda f: scene[f],
+                             body_p=kin.forward(*state[:6])[0])
+    mdp = MDP(kin, motion, q[0], 33, robot.sensing)
+    critic_input = load_entrypoint_functions("train", ("_critic_input",), torch=torch, mdp=mdp)["_critic_input"]
+    frames = torch.arange(n, device=device)
+    goal = torch.randn(n, GOAL_DIM, device=device)
+    goal[:, 730] = scene[:, 0]
+    xi = v.new_empty(n, 33).uniform_(-1., 1.)
+    x = critic_input(state, frames, xi, goal)
+
+    def models(dim, prev):
+        world = WorldModel(29, dim, use_prev_action=prev, hidden=tuple(map(int, cfg["wm_hidden"].split(","))),
+                           object_state=True, structured=cfg["wm_structured"], dt=CONTROL_DT,
+                           **tri_world_kwargs(P2_VARIANT, kin))
+        width = x.shape[-1] - 33 + dim
+        return tuple(m.to(device).eval() for m in (TriLatentPolicy(cfg["hist"], P2_VARIANT),
+                     ReconstructionHeads(cfg["hist"], P2_VARIANT), world, Critic(width), Critic(width)))
+
+    old = models(33, False)
+    pi, heads, wm, critic, failure = old
+    keys = ("pi", "decoders", "wm", "critic", "fail_head")
+    if source is None:
+        for norm in (wm.in_norm, wm.box_in_norm, critic.norm, failure.norm):
+            norm.mean.uniform_(-.2, .2)
+            norm.var.uniform_(.5, 1.5)
+            norm.count.fill_(123)
+        wm.dynamics_head.weight.normal_(std=.02)
+        wm.wrist_head[-1].weight.normal_(std=.02)
+        source = dict(args=cfg, xi_slices={k: [sl.start, sl.stop] for k, sl in XiLayout(robot, device).slices.items()})
+        source.update({k: m.state_dict() for k, m in zip(keys, old)})
+    else:
+        for key, module in zip(keys, old):
+            module.load_state_dict(source[key])
+    slices = checkpoint_xi_slices(source)
+    same = models(33, False)
+    load_warm_start_teacher(source, *same, slices, slices)
+    for src, dst in zip(old, same):
+        torch.testing.assert_close(dst.state_dict(), src.state_dict(), atol=0, rtol=0)
+    del same
+
+    # Insert a field before com so appending zeros alone cannot pass.
+    expanded = dict(friction=slice(0, 1), joint_offset=slice(1, 30), com_mass=slice(30, 31),
+                    com=slice(31, 34), link_mass=slice(34, 63), box_mass=slice(63, 64), action_lag=slice(64, 65))
+    if deploy_layout is not None:
+        expanded = deploy_layout.slices
+    dim = max(sl.stop for sl in expanded.values())
+    xi_new = v.new_zeros(n, dim)
+    for key, sl in slices.items():
+        xi_new[:, expanded[key]] = xi[:, sl]
+    x_new = critic_input(state, frames, xi_new, goal)
+    new = models(dim, True)
+    load_warm_start_teacher(source, *new, slices, expanded)
+    pi2, heads2, wm2, critic2, failure2 = new
+    torch.testing.assert_close(heads2.state_dict(), heads.state_dict(), atol=0, rtol=0)
+    for before, after, norm, norm2, start in (
+            (wm, wm2, wm.in_norm, wm2.in_norm, wm2.robot_in_dim - dim),
+            (critic, critic2, critic.norm, critic2.norm, critic2.in_dim - GOAL_DIM - BOX_FEATURE_DIM - dim),
+            (failure, failure2, failure.norm, failure2.norm, failure2.in_dim - GOAL_DIM - BOX_FEATURE_DIM - dim)):
+        added = [start + col for name, sl in expanded.items() if name not in slices for col in range(sl.start, sl.stop)]
+        if before is wm:
+            added.extend(range(start - 29, start))
+        assert not after.net[0].weight[:, added].any()
+        assert not norm2.mean[added].any() and norm2.var[added].eq(1).all()
+        assert norm2.count == norm.count
+        keep = [i for i in range(after.net[0].in_features) if i not in added]
+        assert torch.equal(after.net[0].weight[:, keep], before.net[0].weight)
+        assert torch.equal(norm2.mean[keep[:norm.mean.numel()]], norm.mean)
+        assert torch.equal(norm2.var[keep[:norm.var.numel()]], norm.var)
+
+    body = torch.randn(n, cfg["hist"], BODY_WITH_ROOT, device=device)
+    image = torch.rand(n, 1, 18, 32, device=device)
+    priv = pi.privileged(torch.randn(n, 124, device=device), goal)
+    if not real:
+        def dual(width):
+            return Critic(width, conditional=True, student_in_dim=width + 10, student_cmd_dim=10).to(device)
+
+        first, second = dual(critic.in_dim), dual(critic2.in_dim)
+        load_warm_start_teacher(source, pi, heads, wm, first, failure, slices, slices)
+        assert torch.equal(first.student_net[0].weight[:, :-10], critic.net[0].weight)
+        first.student_net[0].weight.normal_(std=.01)
+        first.student_norm.mean.uniform_(-.1, .1)
+        first.student_cmd_norm.count.fill_(42)
+        load_warm_start_teacher(dict(source, critic=first.state_dict()), pi2, heads2, wm2, second, failure2, slices, expanded)
+        assert torch.equal(first.student_net[0].weight[:, -10:], second.student_net[0].weight[:, -10:])
+        torch.testing.assert_close(first.student_cmd_norm.state_dict(), second.student_cmd_norm.state_dict(), rtol=0, atol=0)
+        cmd = v.new_empty(n, 10).normal_()
+        before = first.double()(None, student_x=torch.cat((x, cmd), -1).double())
+        after = second.double()(None, student_x=torch.cat((x_new, cmd), -1).double())
+        assert (before - after).abs().max() < 1e-10
+
+    a, prev = torch.randn_like(q), torch.randn_like(q)
+
+    def compare(label, *, limit=None, relative=False, bf16=False):
+        def error(reference, actual):
+            if bf16:
+                assert torch.isfinite(reference).all() and torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, reference, rtol=5e-2, atol=.5)
+            diff = (reference - actual).abs()
+            if relative:
+                diff = diff / reference.abs().clamp_min(1.)
+            return diff.max()
+
+        s1, logits = wm.step_carry(state, a, prev, xi, scene)
+        s2, logits2 = wm2.step_carry(state, a, prev, xi_new, scene)
+        diffs = [error(u, w) for u, w in zip((*s1, logits), (*s2, logits2), strict=True)]
+        measured = dict(world=torch.stack(diffs).max().item(),
+                        critic=error(critic(x), critic2(x_new)).item(),
+                        failure=error(failure(x), failure2(x_new)).item(),
+                        policy=error(pi(body, image, priv), pi2(body, image, priv)).item())
+        if not bf16:
+            assert all(e < limit for e in measured.values()), measured
+        print(f"OK: P2 teacher {source.get('iteration', 'synthetic')} 33 -> {dim} + previous action, {label} {measured}")
+
+    if real:
+        compare("FP32 relative errors, random goals", limit=1e-4, relative=True)
+    else:
+        compare("FP32 random goals", limit=1e-6)
+    if real and cfg.get("amp") == "bf16":
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(networks, "AMP_DTYPE", torch.bfloat16))
+            if torch.device(device).type == "cpu":
+                # run_mlp hardcodes CUDA autocast. Apply the checkpoint's BF16 MLP
+                # precision on CPU, keeping state integration and normalization FP32.
+                def cpu_mlp(net, inputs):
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        return net(inputs).float()
+
+                stack.enter_context(patch.object(networks, "run_mlp", cpu_mlp))
+                stack.enter_context(patch("blinkmimic.tri_latent.run_mlp", cpu_mlp))
+            compare("BF16 autocast, random goals", bf16=True)
+
+    # Wider GEMMs can regroup FP32 sums. Check mathematical equivalence for arbitrary
+    # nonzero suffixes in double precision, independently of the exact column assertions above.
+    for module in (wm, wm2, critic, critic2, failure, failure2):
+        module.double()
+    kin.axes, kin.off_p, kin.off_R = kin.axes.double(), kin.off_p.double(), kin.off_R.double()
+    state = tuple(t.double() for t in state)
+    a, prev, xi, xi_new, scene = (t.double() for t in (a, prev, xi, xi_new, scene))
+    x, x_new = x.double(), x_new.double()
+    compare("FP64 dynamics/values, random goals", limit=1e-10)
+
+
+def preset_flags(root, tmp):
+    # Allow the checkpoint metadata reader only. Echo the final argv without importing train.py.
+    wrapper = Path(tmp) / "argv.sh"
+    wrapper.write_text('if [[ "$1" == -c ]]; then exec "$TEST_PYTHON" "$@"; fi\nprintf "%s\\n" "$@"\n')
+
+    def flags(*args):
+        output = subprocess.check_output(["bash", "scripts/train.sh", tmp, *args], cwd=root, text=True,
+                                         env=dict(os.environ, PYTHON=f"bash {wrapper}", TEST_PYTHON=sys.executable))
+        argv = output.splitlines()
+        return {arg.split("=")[0][2:]: arg.split("=", 1)[1] if "=" in arg else argv[i + 1]
+                for i, arg in enumerate(argv) if arg.startswith("--") and i + 1 < len(argv)}
+
+    return flags
+
+
+def check_phase1_speed_and_warm_start(device):
+    ready = dict(a_drop=0., real_vs_imag_gap=0., b_survival_50=.9, imag_survival_b=.9,
+                 physical_success=.9, physical_survival=.95)
+    gate = GateController(stage=2, entered=37, rung_steps=300, gate_interval=300, stage2_pass_windows=1)
+    for rung in range(4):
+        start = gate.entered
+        assert gate.rung == rung and not any(gate.due(start + i, 100) for i in range(300))
+        assert gate.observe(start + 299, ready) == "hold" and gate.due(start + 300, 100)
+        restored = GateController(**gate.state_dict())
+        assert restored == gate
+        gate = restored
+        assert gate.observe(start + 300, ready) == ("rung_passed" if rung < 3 else "specialization_passed")
+    assert gate.stage == 3
+    legacy = GateController(stage=2, rung=3)
+    assert (legacy.rung_steps, legacy.gate_interval, legacy.stage2_pass_windows) == (500, 100, 2)
+    assert legacy.due(100, 100) and legacy.observe(100, ready) == "hold" and legacy.passed_windows == 0
+    assert legacy.observe(500, ready) == "hold" and legacy.passed_windows == 1
+    assert GateController(**legacy.state_dict()).observe(1000, ready) == "specialization_passed"
+
+    root = Path(__file__).resolve().parents[1]
+    check_phase1_teacher(device)
+    path = root / "logs/direct_body_p2_2h_s0/last.pt"
+    if path.is_file():
+        check_phase1_teacher(device, torch.load(path, map_location="cpu", weights_only=True, mmap=True))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        flags = preset_flags(root, tmp)
+        for preset, expected in (
+                ("direct_body_p2_fast", dict(pi_lr_mult="3.0", iterations="8000")),
+                ("alternating_p2_fast", dict(rung_steps="300", gate_interval="300", stage2_pass_windows="1",
+                                             stage3_decay_iters="2500", iterations="8500"))):
+            expected.update(utd="0.8", render_reset_subset="on")
+            expanded = flags("--preset", preset)
+            assert expected.items() <= expanded.items()
+            expected["dr_profile"] = "deploy_v1"
+            student = expanded.get("student_mode", "off")
+            args = dict(task="box_carry", policy_mode="tri_latent", tri_variant=P2_VARIANT,
+                        student_mode=student, cmd_dim=10, **expected)
+            saved = Path(tmp) / "resume.pt"
+            torch.save(dict(args=args), saved)
+            resumed = flags("--resume", str(saved))
+            assert expected.items() <= resumed.items() and "teacher_ckpt" not in resumed
+    print("OK: Phase 1 Stage 2 windows, fast teacher/student presets and resume")
+
+
+def check_phase2_zero_stand(device):
+    robot = task_robot("g1", "box_carry")
+    kin = Kinematics(robot, device)
+    assert stage_index(STAGES[4]) == stage_index(ZERO_STAND_STAGE) == 4
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "manifest.csv").write_text("stage,split\n05_stand_up,train\n05_zero_stand,train\n")
+        try:
+            task_motion("box_carry", tmp, robot, kin, device)
+        except ValueError as exc:
+            assert str(exc) == "manifest cannot mix 05_stand_up and 05_zero_stand"
+        else:
+            raise AssertionError("mixed fifth stage accepted")
+
+    # Check the same physical defaults for both fifth-slot labels, including
+    # an out-of-order subset with a loaded and an empty-hand rollout.
+    clips = torch.arange(2, device=device)
+    v = torch.zeros(2, 3, device=device)
+    pos = v + v.new_tensor([0., 0., .78])
+    R = torch.eye(3, device=device).expand(2, -1, -1)
+    q = v.new_zeros(2, 29)
+    state = pos, R, v, v, q, q, pos, R, v, v
+    fallen = (v, *state[1:])
+    for label in (STAGES[4], ZERO_STAND_STAGE):
+        zero = label == ZERO_STAND_STAGE
+        scenes = v.new_zeros(2, 10)
+        scenes[:, 6::3] = -5.
+        if zero:
+            scenes[1, :4] = v.new_tensor([1., .15, .15, .15])
+        motion = SimpleNamespace(stages=[label] * 2, stage_names=(*STAGES[:4], label), scenes=scenes,
+                                 clip_end=clips + 2, clip_len=clips + 3, recovery_complete=clips < 0,
+                                 is_recovery_stage=torch.full_like(clips, not zero, dtype=torch.bool))
+        task = CarryStudentTask(SimpleNamespace(kin=kin, motion=motion, cfg=RewardCfg()), robot.joint_names)
+        assert stratified_gate_clips(motion.stages, [1, 0], 2) == [1, 0]
+        stats = CarryStageStats(motion, 2, device)
+        stats.totals[:, 1] = 1
+        stats.totals[:, 3] = v.new_tensor([4., 81.])
+        summary = stats.summary(clip_ids=clips.flip(0))[label]
+        assert ("box_rmse" in summary) == zero
+        if zero:
+            assert summary["box_steps"] == 1 and summary["box_rmse"]["position_m"] == 2.
+        cmd = v.new_zeros(2, 10)
+        cmd[:, 3] = 1.
+        if zero:
+            cmd[1, 3], cmd[1, 5] = 0., 1.
+        contacts = torch.ones(2, 4, device=device, dtype=torch.bool)
+        physical = CarryPhysicalStats(task, clips, audit_safety=True)
+        assert (task.failure(fallen, scenes, cmd[:, 3:7].argmax(-1), task.recovery_clips) == zero).all()
+        physical.add(fallen, contacts, cmd, clips)
+        assert (physical.failed == zero).all()
+        assert label in physical.safety_summary()["per_stage"] and not physical._valid_tables.any()
+    physical = CarryPhysicalStats(task, clips)
+    assert task.physical_success(state, scenes, contacts, task.stages, clips < 0, clips < 0).all()
+    contacts[:, 2] = False
+    assert task.physical_success(state, scenes, contacts, task.stages, clips < 0, clips < 0).tolist() == [True, False]
+    physical.add(state, contacts, cmd, clips)
+    contacts[:, 2] = True
+    physical.add(state, contacts, cmd, clips + 1)
+    assert physical.completed_legacy_strict.tolist() == [True, False]
+    assert physical.completed.tolist() == [True, False]
+
+    # The new term is strictly nonpositive and releases the feet on impact.
+    terms = dict(body_style=v[:, 0], track=v[:, 0], box_track=v[:, 0], action_rate=v[:, 0], joint_limit=v[:, 0],
+                 body_p=v.new_zeros(2, len(kin.tracked_idx), 3), body_v=v.new_zeros(2, len(kin.tracked_idx), 3))
+
+    def check_reward(s=state, command=cmd, *, penalize=False, blend=.15):
+        args = s, scenes, command, contacts.float(), terms, .25, blend
+        original = task.reward(*args)
+        assert torch.equal(original, task.reward(*args, zero_cmd_stab_weight=0.))
+        actual = task.reward(*args, zero_cmd_stab_weight=.15)
+        if penalize:
+            assert (actual < original).all()
+        else:
+            assert torch.equal(actual, original)
+
+    check_reward()
+    terms["body_v"][:, task.feet, 0] = .2
+    check_reward(penalize=True)
+    terms["body_v"].zero_()
+    check_reward((*state[:5], q + .5, *state[6:]), penalize=True)
+    contacts[:, 0] = False
+    check_reward(penalize=True)
+    check_reward(blend=None)
+    check_reward((pos, R, v + v.new_tensor([.40, 0., 0.]), *state[3:]))
+    check_reward((pos, so3_exp(v + v.new_tensor([0., .6, 0.])), *state[2:]))
+    for channel in (0, 2):
+        moving = cmd.clone()
+        moving[:, channel] = .2
+        check_reward(command=moving)
+    other = cmd.clone()
+    other[:, 3:7] = torch.eye(4, device=device)[[1, 3]]
+    check_reward(command=other)
+    print("OK: zero-command penalty, impact release, recovery exemption, sustained grip and fifth-stage metrics")
+
+    path = DEFAULT_MOTIONS.with_name("augmented_zero_stand")
+    if path.is_dir():
+        motion = task_motion("box_carry", path, robot, kin, device, with_commands=True, cmd_dim=10)
+        assert len(motion.names) == 1062 and motion.stage_names[-1] == ZERO_STAND_STAGE
+        assert not motion.is_recovery_stage.any()
+        zero = motion.clip_stage == 4
+        assert zero.sum() == 32 and motion.scenes[zero, 0].sum() == 16
+        ids = motion.clip_id
+        mask = zero[ids]
+        expected = torch.where(motion.scenes[ids[mask], 0].bool(), int(CommandMode.CARRY_MOVE), int(CommandMode.FREE_MOVE))
+        assert torch.equal(motion.commands.mode_id[mask], expected)
+        tail = mask & (motion.clip_end[ids] - torch.arange(len(ids), device=device) < 150)
+        assert not motion.commands.smooth_vel[tail].any()
+        fast = stratified_gate_clips(motion.stages, motion.clip_len.argsort().tolist(), 256)
+        assert set((motion.clip_stage >= 3).nonzero().flatten().tolist()) <= set(fast)
+        print("OK: 1,062 clips, 16 loaded and 16 free zero stands, all 62 final-slot clips in fast probe")
+
+
+def check_sensor_buffer(device, cfg):
+    reset = torch.ones(2, dtype=torch.bool, device=device)
+    body = torch.ones(2, BODY_WITH_ROOT, device=device)
+    depth = body.new_ones(2, 1, 18, 32)
+    base = DeploySensorBuffer(task_robot("g1", "box_carry").dr, 2, body.shape[1], device)
+    assert base.body_step(body, reset) is body and base.depth_step(depth, reset) is depth
+    buf = DeploySensorBuffer(replace(cfg, sensor_obs_delay_prob=1., sensor_drop_prob=0., depth_hold_prob=0.),
+                             2, body.shape[1], device)
+    partial_reset = torch.tensor([True, False], device=device)
+    with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+        first = buf.body_step(body, reset), buf.depth_step(depth, reset)
+        buf.depth_lag.fill_(2)
+        second = buf.body_step(body * 2, ~reset), buf.depth_step(depth * 2, ~reset)
+        third = buf.body_step(body * 3, ~reset), buf.depth_step(depth * 3, ~reset)
+        fourth = buf.body_step(body * 4, ~reset), buf.depth_step(depth * 4, ~reset)
+        buf.cfg = replace(cfg, sensor_drop_prob=1., depth_hold_prob=1.)
+        held = buf.body_step(body * 5, partial_reset), buf.depth_step(depth * 5, partial_reset)
+    for pair, b, d in ((first, 1, 1), (second, 1, 1), (third, 2, 1), (fourth, 3, 2)):
+        assert torch.equal(pair[0], body * b) and torch.equal(pair[1], depth * d)
+    assert held[0][0].eq(5).all() and held[0][1].eq(3).all()
+    assert held[1][0].eq(5).all() and held[1][1].eq(2).all() and buf.ring[0].eq(5).all()
+
+
+def deploy_actor_graph(device, robot, layout, mdp, env):
+    pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10).to(device)
+    teacher = TriLatentPolicy(10, P2_VARIANT).to(device).eval().requires_grad_(False)
+    teacher.actor[-1].bias.add_(.5)  # keep the DAgger target distinct from the initial student
+    heads = ReconstructionHeads(10, P2_VARIANT, with_commands=True, cmd_dim=10).to(device)
+    for module in frozen_command_modules(pi, heads):
+        module.requires_grad_(False)
+    world = WorldModel(29, layout.dim, use_prev_action=robot.has_action_delay, hidden=(64, 64), structured=True,
+                       object_state=True, **tri_world_kwargs(P2_VARIANT, mdp.kin)).to(device)
+    state = env.state(slice(0, 2))
+    scene, prev, xi = env.motion.scene(env.f[:2]), env.a_prev[:2], env.xi[:2]
+    body = env.observe()[:2, :BODY_WITH_ROOT, None].transpose(1, 2).expand(-1, 10, -1)
+    depth = torch.rand(2, 1, 18, 32, device=device)
+    cmd = body.new_tensor([.2, 0., 0., 0., 0., 1., 0., .75, 0., .04]).repeat(2, 1)
+    priv = teacher.privileged(env.observe()[:2], body.new_zeros(2, GOAL_DIM))
+
+    @torch.no_grad()
+    def teacher_step():
+        a = teacher(body, depth, priv)
+        next_state, contact = world.step_carry(state, a, prev, layout.normalize(xi), scene)
+        return torch.cat((flatten_state(next_state), contact), -1)
+
+    expected = teacher_step()
+    assert expected.isfinite().all()
+    if torch.device(device).type == "cuda":
         with torch.cuda.device(device):
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 for _ in range(3):
-                    aux_cmd_step()
-                    metrics, _ = t_scope["actor_update"]()
+                    teacher_step()
             torch.cuda.current_stream().wait_stream(side)
-            torch.cuda.synchronize()
-            del side
-            g_cmd = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_cmd):
-                aux_cmd_step()
-            g_actor = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_actor):
-                g_metrics, _ = t_scope["actor_update"]()
-            g_cmd.replay()
-            g_actor.replay()
-            assert float(g_metrics[5]) > 0.01 and int(t_scope["NONFINITE"]) == 0
-            assert opt_cmd.state[pi.cmd_encoder[0].weight]["step"].item() == 8
-            assert opt_cmd.state[heads.cmd_aux_head[0].weight]["step"].item() == 4
-    else:
-        aux_cmd_step()
-        metrics, _ = t_scope["actor_update"]()
-        assert float(metrics[5]) > 0.01  # Stage 3 dagger_loss > 0
-        assert opt_cmd.state[pi.cmd_encoder[0].weight]["step"].item() == 2
-        assert opt_cmd.state[heads.cmd_aux_head[0].weight]["step"].item() == 1
-    print("OK: 10D policy, 18D active-table mirror & loss, 10D posture reward, dual gate and Stage 3 DAgger CUDA graph")
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = teacher_step()
+            graph.replay()
+            torch.testing.assert_close(actual, expected)
+
+    # Exercise the real Stage 3 differentiable P2 transition and IMU observations
+    # with the optimizer/graph fixture's small replay and scalar bootstrap critic.
+    scope, fit = stage3_update_fixture(device, pi, teacher, heads, body, depth, cmd, scene)
+    start, _ = scope["buffer"].starts_at()
+    start.update(s=flatten_state(state), xi=xi, a_prev=prev)
+    args = SimpleNamespace(tri_actor_input="residual", student_mode="alternating", wm_lag_mode="layer1_stopgrad")
+    tri = TriLatentUpdates(pi, world, heads, None, mdp, env.motion, layout.normalize, args, teacher=teacher,
+                           command_scale=xi.new_ones(29), xi_layout=layout)
+    tri.alternating_step_stage3 = tri._causal_alternating_step_stage3
+    tri.alternating_observation = tri._alternating_observation
+    scope.update(tri=tri, wm=world, normalize_xi=layout.normalize,
+                 decode_state=partial(unflatten_state, object_state=True), _critic_input=lambda s, *_: s[0][:, :1],
+                 GRAPH=torch.device(device).type == "cuda")
+    check_stage3_optimizer_steps(scope, fit)
+
+
+def small_carry_motion(robot, kin, device):
+    # One real clip per task mode is sufficient for dynamics and support checks.
+    with (DEFAULT_MOTIONS / "manifest.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    with tempfile.TemporaryDirectory() as tmp:
+        with (Path(tmp) / "manifest.csv").open("w") as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0])
+            writer.writeheader()
+            for stage in STAGES[:4]:
+                row = next(r for r in rows if r["stage"] == stage and r["split"] == "train")
+                writer.writerow(dict(row, clip_npz=str(DEFAULT_MOTIONS / row["clip_npz"])))
+        motion = task_motion("box_carry", tmp, robot, kin, device)
+    return motion
+
+
+def check_phase3_deploy_dr(device):
+    resolve = load_entrypoint_functions("train", ("resolve_dr_profile",), DR_PROFILES=DR_PROFILES,
+                                        parser=argparse.ArgumentParser())["resolve_dr_profile"]
+    assert resolve(None, None) == resolve(None, {"args": {}}) == "base"
+    assert resolve("deploy_v1", None) == "deploy_v1"
+    for saved, other in (("deploy_v1", "base"), ("base", "deploy_v1")):
+        checkpoint = {"args": {"dr_profile": saved}}
+        assert resolve(None, checkpoint) == resolve(saved, checkpoint) == saved
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                resolve(other, checkpoint)
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError("accepted a mismatched teacher/resume profile")
+
+    base = task_robot("g1", "box_carry")
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
+    layout, kin = XiLayout(robot, device), Kinematics(robot, device)
+    assert XiLayout(base, device).dim == 33 and not base.has_action_delay and robot.has_action_delay
+    assert not base.sensing.stateful and not robot.sensing.stateful
+    assert layout.dim == 222 and layout.center.isfinite().all() and layout.scale.isfinite().all() and (layout.scale > 0).all()
+    assert [i for sl in layout.slices.values() for i in range(sl.start, sl.stop)] == list(range(layout.dim))
+    assert not any("palm_link" in name or "mid360_link" in name for name in layout.link_bodies)
+    check_sensor_buffer(device, robot.dr)
+    check_phase1_teacher(device, deploy_layout=layout)
+
+    motion = small_carry_motion(robot, kin, device)
+    ids = torch.arange(8, device=device)
+    frames = motion.clip_start.repeat(2)
+    default = torch.tensor(robot.default_joint_pos_list(), device=device)
+    mdp = MDP(kin, motion, default, layout.dim, robot.sensing, xi_slices=layout.slices)
+    clean = TrackingSim(make_sim(robot), 8, robot, motion, mdp, device, eval_mode=True)
+    clean.reset(ids, frames)
+    assert not clean.pipe.stateful and not clean.push_enabled and not clean.force_enabled and not clean.delayed_action
+    for key, sl in layout.slices.items():
+        if key == "solref":
+            value = clean.sim.get_default_field("geom_solref")[clean.randomizer.solref_geoms[:1]]
+        elif key == "box_mass":
+            value = BOX_MASS
+        elif key in ("joint_offset", "com", "box_com", "action_lag", "imu_tilt", "gyro_bias"):
+            value = 0.
+        else:
+            value = 1.
+        assert (clean.xi[:, sl] == value).all(), key
+    simple = MDP(kin, motion, default, 33, base.sensing)
+    assert torch.equal(clean.observe(), simple.obs(clean.state(), clean.a_prev, clean.xi[:, :33], frames))
+    del clean
+
+    env = TrackingSim(make_sim(robot), 8, robot, motion, mdp, device, eval_mode=True, randomize=True)
+    env.reset(ids, frames)
+    sim, dr = env.sim, env.randomizer
+    model, nominal = sim.model, sim.get_default_field
+    assert not env.pipe.stateful and env.xi.isfinite().all()
+    assert len(dr.solref_geoms) == 8
+    assert {sim.mj_model.body(sim.mj_model.geom_bodyid[g]).name.split("/")[-1] for g in dr.solref_geoms.tolist()} == {
+        "left_ankle_roll_link", "right_ankle_roll_link"}
+    xi = env.xi
+    get = lambda name: layout.get(xi, name)
+    for key, bounds in (
+            ("friction", (.25, 1.35)), ("joint_offset", (-.02, .02)), ("com_mass", (.85, 1.20)),
+            ("link_mass", (.85, 1.15)), ("kp", (.85, 1.15)), ("kd", (.80, 1.25)),
+            ("armature", (.90, 1.15)), ("damping", (.75, 1.35)), ("effort_scale", (.88, 1.05)),
+            ("box_mass", (.8, 4.5)), ("box_friction", (.45, 1.35)), ("table_friction", (.40, 1.20)),
+            ("box_com", (-.15, .15)), ("action_lag", (0, 4)), ("imu_tilt", (-.03, .03)), ("gyro_bias", (-.015, .015))):
+        assert (get(key) >= bounds[0]).all() and (get(key) <= bounds[1]).all(), key
+    assert ((get("solref") >= xi.new_tensor([.01, .8])) & (get("solref") <= xi.new_tensor([.03, 1.2]))).all()
+    assert (model.geom_solref[:, dr.solref_geoms] == get("solref")[:, None]).all()
+    assert (model.geom_friction[:, dr.friction_geoms, 0] == get("friction")).all()
+    assert (model.geom_friction[:, env.box_geom, 0] == get("box_friction")[:, 0]).all()
+    assert (model.geom_friction[:, env.table_geoms, 0] == get("table_friction")).all()
+    assert torch.equal(env.action_lag.float(), get("action_lag")[:, 0])
+    ctrl = dr.ctrl_ids
+    close = torch.testing.assert_close
+    close(model.actuator_forcerange[:, ctrl], nominal("actuator_forcerange")[ctrl] * get("effort_scale")[..., None])
+    close(model.actuator_gainprm[:, ctrl, 0], nominal("actuator_gainprm")[ctrl, 0] * get("kp"))
+    close(model.actuator_biasprm[:, ctrl, 2], nominal("actuator_biasprm")[ctrl, 2] * get("kd"))
+    for key in ("armature", "damping"):
+        name = "dof_" + key
+        close(getattr(model, name)[:, dr.dof_ids], nominal(name)[dr.dof_ids] * get(key))
+    close(model.body_mass[:, dr.link_body_ids], nominal("body_mass")[dr.link_body_ids] * get("link_mass"))
+    close(model.body_mass[:, dr.com_body_id], nominal("body_mass")[dr.com_body_id] * get("com_mass")[:, 0])
+    close(model.body_ipos[:, dr.com_body_id], nominal("body_ipos")[dr.com_body_id] + get("com"))
+    scene = motion.scene(frames)
+    half = torch.where(scene[:, :1].bool(), scene[:, 1:4], .15)
+    close(model.body_mass[:, env.box_body], get("box_mass")[:, 0])
+    close(model.body_ipos[:, env.box_body], half * get("box_com"))
+    close(model.body_inertia[:, env.box_body], get("box_mass") / 3 * (half.square().sum(-1, True) - half.square()))
+    assert get("box_mass")[3::4].eq(BOX_MASS).all() and get("box_com")[3::4].eq(0).all()
+
+    mirror = Mirror(robot, layout.slices, device, layout.link_bodies)
+    reflected = mirror.xi(xi)
+    assert torch.equal(mirror.xi(reflected), xi)
+    for key in ("kp", "kd", "armature", "damping", "effort_scale"):
+        assert torch.equal(layout.get(reflected, key), get(key)[:, mirror.perm])
+    left = layout.link_bodies.index("left_ankle_roll_link")
+    right = layout.link_bodies.index("right_ankle_roll_link")
+    assert torch.equal(layout.get(reflected, "link_mass")[:, left], get("link_mass")[:, right])
+    for key, signs in (("box_com", [1, 1, -1]), ("gyro_bias", [-1, 1, -1]), ("imu_tilt", [-1, 1])):
+        assert torch.equal(layout.get(reflected, key), get(key) * xi.new_tensor(signs))
+    state = env.state()
+    ref = motion.root_R[frames]
+    mirrored_motion = SimpleNamespace(object_state=False, root_R=mirror.M @ ref @ mirror.M)
+    mirrored_mdp = MDP(kin, mirrored_motion, default, layout.dim, robot.sensing, xi_slices=layout.slices)
+    obs = mdp.obs(state, env.a_prev, xi, frames)
+    flipped = mirrored_mdp.obs(mirror.state(state), mirror.joints(env.a_prev), reflected, ids)
+    close(flipped, mirror.carry_body(obs[:, :BODY_WITH_ROOT]), atol=1e-6, rtol=0)
+
+    # Same episode samples and targets. Only the four substep switches differ.
+    def trajectory(lag):
+        torch.manual_seed(17)
+        env.reset(ids, frames)
+        env.action_lag.fill_(lag)
+        return env.step_core(env.a_prev + .5)["s1"]
+
+    delayed, immediate = trajectory(4), trajectory(0)
+    assert (delayed - immediate).abs().max() > 1e-4
+    env.reset(ids, frames)
+    scales = xi.new_tensor([.30, .55, .30, 1.]).repeat(2)
+    close(env._disturbance_scale(ids), scales)
+    # Replay the exact kick draw and compare the velocity change in world coordinates.
+    before = env.state()
+    torch.manual_seed(11)
+    expected = (torch.rand(8, 6, device=device) * 2 - 1) * env.push_limit * scales[:, None]
+    torch.manual_seed(11)
+    env.push_timer.zero_()
+    assert env._push(torch.zeros_like(ids, dtype=torch.bool)).all()
+    after = env.state()
+    close(torch.cat((after[2] - before[2], after[3] - before[3]), -1), expected, atol=1e-6, rtol=1e-5)
+    env.reset(ids, frames)
+    env.force_timer.zero_()
+    transition = env.step_core(env.a_prev)
+    assert transition["force_active"].all() and transition["cut"].all()
+    forces = sim.data.xfrc_applied
+    close(forces[:, env.torso_body, :3].norm(dim=-1), 30 * scales)
+    close(forces[:, env.box_body, :3].norm(dim=-1), 8 * scales * scene[:, 0])
+    env.force_remaining.fill_(CONTROL_DT)
+    assert env._external_force().all()
+    env.push_timer.zero_()
+    transition = env.step_core(env.a_prev)
+    assert not transition["force_active"].any() and not forces[:, [env.torso_body, env.box_body]].any()
+    assert transition["cut"].all() and (~transition["done"]).any()
+    assert (env.push_timer[~transition["done"]] >= 4.).all()
+    replay = ReplayBuffer(8, 1, device, 29, layout.dim)
+    replay.data["force_active"] = torch.zeros_like(replay.data["cut"])
+    replay.data["cut"].zero_()
+    replay.data["cut"][1] = replay.data["force_active"][1] = True
+    replay.size = 8
+    mask = replay.windows_at(ids[:2], ids[:2] * 0, 7)["mask"]
+    assert mask.sum() == 1 and mask[0, 0] == 1
+    env.reset(ids, frames)
+    deploy_actor_graph(device, robot, layout, mdp, env)
+    print("OK: Phase 3 deploy_v1 222D, mirror/IMU, sensor queues, MuJoCo physics, lag, force cuts and P2 actor")
+
+
+def check_deploy_cli():
+    root = Path(__file__).resolve().parents[1]
+    common = dict(dr_profile="deploy_v1", motion_dir="box_carry_three_stage_v2/augmented_zero_stand",
+                  utd="0.8", render_reset_subset="on", render_mesh_dedup="on")
+    with tempfile.TemporaryDirectory() as tmp:
+        flags = preset_flags(root, tmp)
+        for preset, expected in (
+                ("direct_body_p2_deploy", dict(pi_lr_mult="3.0", iterations="8000", depth_chunk="512")),
+                ("alternating_p2_deploy", dict(rung_steps="300", gate_interval="150", stage2_pass_windows="1",
+                                               stage3_decay_iters="2500", iterations="8500", zero_cmd_stab_weight="0.15"))):
+            expected.update(common)
+            if preset == "alternating_p2_deploy":
+                expected["motion_dir"] += "_v2"
+            argv = flags("--preset", preset)
+            assert ("safe_yaw_cmd" in argv) == (preset == "alternating_p2_deploy")
+            assert expected.items() <= argv.items(), argv
+            saved = Path(tmp) / "resume.pt"
+            cfg = dict(task="box_carry", policy_mode="tri_latent", tri_variant=P2_VARIANT,
+                       student_mode=argv.get("student_mode", "off"), cmd_dim=10, **expected)
+            torch.save(dict(args=cfg), saved)
+            resumed = flags("--resume", str(saved))
+            assert expected.items() <= resumed.items() and "teacher_ckpt" not in resumed
+            if cfg["student_mode"] == "alternating":
+                torch.save(dict(args=dict(cfg, student_mode="shadow", utd=1.)), saved)
+                migrated = flags("--resume", str(saved), "--preset", preset)
+                assert migrated["utd"] == "0.8" and migrated["student_mode"] == "alternating"
+
+        # Exercise the actual parser and task check without constructing the evaluation simulator.
+        path = root / "src/blinkmimic/evaluate.py"
+        tree = ast.parse(path.read_text())
+        cli = tree.body[:next(i for i, node in enumerate(tree.body)
+                              if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "args") + 1]
+        guard = next(node for node in tree.body if isinstance(node, ast.If)
+                     and ast.unparse(node.test).startswith("args.eval_clutter and"))
+        program = compile(ast.Module(body=[*cli, guard], type_ignores=[]), str(path), "exec")
+        with patch.object(sys, "argv", ["evaluate", "--run_dir", tmp, "--eval_clutter"]):
+            scope = dict(task="box_carry")
+            exec(program, scope)
+            assert scope["args"].eval_clutter
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    exec(program, dict(task="tracking"))
+                except SystemExit as exc:
+                    assert exc.code == 2 and "--eval_clutter requires box_carry" in err.getvalue()
+                else:
+                    raise AssertionError("tracking accepted --eval_clutter")
+
+
+def check_clutter_placement(env):
+    model = env.sim.mj_model
+    assert not model.geom_contype[env.clutter_geoms].any() and not model.geom_conaffinity[env.clutter_geoms].any()
+    assert not model.geom_group[env.clutter_geoms].any()
+    pos = env.sim.data.mocap_pos[:, env.clutter_mocap] - env.scene.env_origins[:, None]
+    keep = pos[..., 2] > 0
+    size = env.sim.model.geom_size[:, env.clutter_geoms]
+    bounds = env.sim.model.geom_aabb[:, env.clutter_geoms, 1]
+    assert keep[:, ::2].any() and keep[:, 1::2].any()
+    torch.testing.assert_close(bounds[:, ::2], size[:, ::2])
+    torch.testing.assert_close(bounds[:, 1::2], size[:, 1::2][..., [0, 0, 1]])
+    torch.testing.assert_close(pos[..., 2][keep], bounds[..., 2][keep])
+    torch.testing.assert_close(env.sim.model.geom_rbound[:, env.clutter_geoms], size.norm(dim=-1))
+    state = env.state()
+    scene = env.motion.scene(env.f)
+    a, b, p = state[0][:, None, :2], state[6][:, None, :2], pos[..., :2]
+    ab = b - a
+    t = (((p - a) * ab).sum(-1) / ab.square().sum(-1).clamp_min(1e-6)).clamp(0., 1.)
+    r = bounds[..., :2].norm(dim=-1)
+    r[:, 1::2] = size[:, 1::2, 0]
+    assert ((p - a).norm(dim=-1)[keep] >= r[keep] + .40 - 1e-5).all()
+    guarded = keep & scene[:, :1].bool()
+    r += scene[:, 1:3].norm(dim=-1, keepdim=True)
+    assert ((p - b).norm(dim=-1)[guarded] >= r[guarded] + .25 - 1e-5).all()
+    assert ((p - a - t[..., None]*ab).norm(dim=-1)[guarded] >= r[guarded] + .10 - 1e-5).all()
+
+
+@torch.no_grad()
+def check_clutter_rendering(device):
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
+    layout, kin = XiLayout(robot, device), Kinematics(robot, device)
+    motion = small_carry_motion(robot, kin, device)
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=device),
+              layout.dim, robot.sensing, xi_slices=layout.slices)
+    n = 16
+    ids = torch.arange(n, device=device)
+    frames = motion.clip_start.repeat(n // 4)
+
+    def setup(enabled, randomize=False):
+        env = TrackingSim(make_sim(robot), n, robot, motion, mdp, device, eval_mode=True,
+                          randomize=randomize, clutter_enabled=enabled)
+        env.reset(ids, frames)
+        camera = CarryCamera(env, compile_noise=randomize, deduplicate_meshes=True, render_reset_subset=True)
+        return env, camera
+
+    parked, clean_camera = setup(False)
+    active, camera = setup(True)
+    check_clutter_placement(active)
+    assert (parked.sim.data.mocap_pos[:, parked.clutter_mocap, 2] == -5).all()
+    baseline, target = clean_camera.raw(with_targets=True)
+    depth, labels = camera.raw(with_targets=True)
+    changed = (depth.clamp_max(2.) - baseline.clamp_max(2.)).abs()
+    assert (changed.flatten(1).amax(-1) > .05).sum() >= 2
+    assert target.visible.any() and (labels.visible | ~target.visible).all()
+    assert (labels.foreground <= target.foreground).all()
+    assert (labels.table_visible <= target.table_visible).all()
+    assert not labels.foreground[3::4].any() and not labels.table_visible[3::4].any()
+    # Exercise both lateral extremes for every clip at maximum inward/downward offset and pitch.
+    dp = depth.new_tensor([-.015, .015, -.015]).repeat(n, 1)
+    dp[n // 2:, 1].neg_()
+    delta = so3_exp(depth.new_tensor([0., math.radians(2.), 0.])).expand(n, -1, -1)
+    for cam in (clean_camera, camera):
+        cam._set_extrinsics(slice(None), dp, delta)
+        extreme = cam.raw()
+        assert not (extreme < SENSOR_NEAR).any(), extreme.min()
+        cam.reset_extrinsics()
+
+    cuda = torch.device(device).type == "cuda"
+    active_data, parked_data = active.sim.wp_data, parked.sim.wp_data
+    clutter_ids = torch.tensor(active.clutter_geoms, device=device, dtype=torch.int32)
+    for step in range(20):
+        action = torch.randn_like(active.a_prev) * .1
+        parked.step(action)
+        active.step(action)
+        count = int(wp.to_torch(active_data.nacon).item())
+        reference_count = int(wp.to_torch(parked_data.nacon).item())
+        pairs = wp.to_torch(active_data.contact.geom)[:count]
+        assert not torch.isin(pairs, clutter_ids).any(), f"clutter contact at step {step}"
+        # CUDA contact ordering can vary even between identical scenes. Compare
+        # the first transition tightly and bound subsequent contact-count drift.
+        if not cuda or step == 0:
+            assert count == reference_count
+            assert torch.equal(camera.contacts(), clean_camera.contacts())
+        else:
+            assert max(count, reference_count) <= 10 * min(count, reference_count), (step, count, reference_count)
+        for field in ("qpos", "qvel"):
+            actual = getattr(active.sim.data, field)[:]
+            expected = getattr(parked.sim.data, field)[:]
+            assert actual.isfinite().all() and expected.isfinite().all(), (step, field)
+            if not cuda or step == 0:
+                torch.testing.assert_close(actual, expected, atol=1e-5 if cuda else 0, rtol=1e-4 if cuda else 0)
+
+    env, cam = setup(True, True)
+    cam.prepare_mirror(Mirror(robot, layout.slices, device, layout.link_bodies))
+    cam._set_extrinsics(slice(None))
+    nominal = cam.raw()
+    cam.reset_extrinsics()
+    meters = cam.raw()
+    assert (meters.clamp_max(2.) - nominal.clamp_max(2.)).abs().max() > .01
+    subset = ids[[11, 1, 14, 4]]
+    for mirrored in (False, True):
+        full, labels = cam.raw(mirrored=mirrored, with_targets=True)
+        selected, selected_labels = cam.raw(subset, mirrored=mirrored, with_targets=True)
+        assert cam.subsets and torch.equal(full[subset], selected)
+        for field in ("visible", "foreground", "ankle_height", "table_visible"):
+            assert torch.equal(getattr(labels, field)[subset], getattr(selected_labels, field))
+    noisy, clean, other, visible, targets = cam.images(paired=True, with_targets=True, mirror_targets=True)
+    assert noisy.isfinite().all() and other.isfinite().all()
+    assert torch.equal(clean, clean_depth(meters)) and torch.equal(visible, labels.visible)
+    assert torch.equal(targets.foreground, cam.raw(with_targets=True)[1].foreground)
+    print("OK: no extreme-mount self-clipping, zero clutter contacts over 20 steps, jittered paired/subset renders")
+
+
+def check_phase4_clutter_camera_and_deploy_presets(device):
+    base = task_robot("g1", "box_carry")
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
+    for spec, dim, settings in ((base, 33, (0, 0., 0., 0.)), (robot, 222, (6, .015, 2., .25))):
+        dr = spec.dr
+        assert XiLayout(spec, device).dim == dim
+        assert (dr.clutter_count, dr.cam_pos_jitter_m, dr.cam_rot_jitter_deg, dr.depth_bg_clutter_prob) == settings
+    check_deploy_cli()
+    n = 32
+    meters = torch.full((n, HEIGHT, WIDTH), 1.95, device=device)
+    eligible = torch.ones_like(meters, dtype=torch.bool)
+    eligible[:, 7:19, 15:32] = False
+    meters[~eligible] = 1.3
+    original = meters.clone()
+    params = (_binomial_cdf(.0001, device), _binomial_cdf(.008, device), meters.new_tensor([0., .25, .5, 1., 3.]))
+    torch.manual_seed(41)
+    nominal = noisy_depth(meters, *params)
+    next_draw = torch.rand(8, device=device)
+    torch.manual_seed(41)
+    disabled = noisy_depth(meters, *params, bg_clutter_prob=0., bg_mask=eligible)
+    assert torch.equal(nominal, disabled) and torch.equal(next_draw, torch.rand_like(next_draw))
+    torch.manual_seed(41)
+    patched = noisy_depth(meters, *params, bg_clutter_prob=1., bg_mask=eligible)
+    protected = _crop_resize((~eligible).float()) > 0
+    assert torch.equal(patched[protected], nominal[protected]) and torch.equal(meters, original)
+    assert (patched < nominal).any() and (patched <= nominal).all() and patched.min() >= 0 and patched.max() <= 1
+
+    wp.init()
+    cam = CarryCamera.__new__(CarryCamera)
+    cam.env = SimpleNamespace(N=n, spec=robot, randomize=False)
+    cam.mount_pos = meters.new_tensor(MOUNT_POS)
+    cam.mount_rotation = meters.new_tensor(camera_rays()[1])
+    cam._init_extrinsics()
+    cam.reset_extrinsics()
+    assert torch.equal(cam.cam_offset, cam.mount_pos.expand(n, 3))
+    assert torch.equal(cam.cam_rot, cam.mount_rotation.expand(n, 3, 3))
+    cam.env.randomize = True
+    subset = torch.arange(1, n, 2, device=device)
+    with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+        cam.reset_extrinsics(subset)
+    delta = cam.cam_rot @ cam.mount_rotation.T
+    dp = cam.cam_offset - cam.mount_pos
+    assert dp[subset].abs().max() > .001 and dp.abs().max() <= .015001 and not dp[::2].any()
+    sign = cam.pos_sign
+    torch.testing.assert_close(cam.mirror_cam_offset, cam.mount_pos + dp * sign)
+    torch.testing.assert_close(cam.mirror_cam_rot, (sign[:, None] * delta * sign) @ cam.mount_rotation)
+    torch.testing.assert_close(cam.reflected_cam_offset, cam.cam_offset * sign)
+    torch.testing.assert_close(cam.reflected_cam_rot, sign[:, None] * cam.cam_rot)
+    angles = meters.new_tensor([.01, -.02, .03])
+    torch.testing.assert_close(sign[:, None] * so3_exp(angles) * sign, so3_exp(-sign * angles))
+    cam.env.spec = base
+    cam.reset_extrinsics()
+    assert torch.equal(cam.cam_rot, cam.mount_rotation.expand(n, 3, 3))
+    check_clutter_rendering(device)
+    print("OK: Phase 4 deployment presets/resume, eval_clutter CLI, background masks and per-world mount symmetry")
+
+
+def test_phase4_clutter_camera_and_deploy_presets():
+    check_phase4_clutter_camera_and_deploy_presets("cpu")
+
+
+def test_phase3_deploy_dr():
+    check_phase3_deploy_dr("cpu")
+
+
+def test_phase2_zero_stand():
+    check_phase2_zero_stand("cpu")
+
+
+def test_phase1_speed_and_warm_start():
+    check_phase1_speed_and_warm_start("cpu")
+
+
+def test_p2_stage3_lr_and_momentum_isolation():
+    check_p2_stage3_lr_and_momentum_isolation("cpu")
 
 
 def test_model_b_body_and_depth():
@@ -2669,8 +4910,18 @@ def test_model_b_replay_domain():
 
 
 def test_p2_gate_controller():
+    check_p2_deploy_gate_v1_negative_controls()
+    check_p2_deploy_gate_controller_budgets_and_migration()
     check_p2_gate_controller()
     check_p2_wm8_and_m3("cpu")
+
+
+def test_p2_atomic_train_rollback_and_cmd_aux_head():
+    check_p2_atomic_train_rollback_and_cmd_aux_head()
+
+
+def test_p2_stage2_midrung_safety_and_stage3_periodic():
+    check_p2_stage2_midrung_safety_and_stage3_periodic()
 
 
 def test_p2_imagined_dagger():
@@ -2679,6 +4930,14 @@ def test_p2_imagined_dagger():
 
 def test_p2_causal_alternation():
     check_p2_causal_alternation("cpu")
+
+
+def test_p2_wm_lag_layer1_jacobian():
+    check_p2_wm_lag_layer1_jacobian("cpu")
+
+
+def test_p2_raw_action_finite_and_loaded05_safety():
+    check_p2_raw_action_finite_and_loaded05_safety("cpu")
 
 
 def test_p2_reward_cap_and_floor_place():
@@ -2693,7 +4952,323 @@ def test_p2_training_and_evaluation_regressions():
     check_p2_clip_end("cpu")
     check_p2_student_evaluation("cpu")
     check_p2_rung3_fixes("cpu")
+
+
+@torch.no_grad()
+def check_p2_student_critic_norm(device):
+    teacher = Critic(10).to(device)
+    teacher.norm.mean.copy_(torch.linspace(-1., 1., 10, device=device))
+    teacher.norm.var.copy_(torch.linspace(.5, 2., 10, device=device))
+    teacher.norm.count.fill_(200_047_776.)
+    base = torch.randn(8, 10, device=device)
+    cmd = torch.arange(80, device=device, dtype=torch.float32).reshape(8, 10) / 10
+    cmd[:, 3:7] = torch.eye(4, device=device).repeat(2, 1)
+    mask = torch.tensor([True, False, True, True, False, False, True, False], device=device)
+    for dim in (7, 10):
+        dual = Critic(10, conditional=True, student_in_dim=10 + dim, student_cmd_dim=dim).to(device)
+        dual.load_unconditional(teacher.state_dict())
+        norm = dual.student_cmd_norm
+        student = torch.cat((base, cmd[:, :dim]), -1)
+        assert norm.count == 0 and (norm.mean == 0).all() and (norm.var == 1).all()
+        assert (dual.student_net[0].weight[:, 10:] == 0).all()
+        torch.testing.assert_close(dual(None, None, student), teacher(base), atol=0, rtol=0)
+        with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+            dual.update_student_norm(student, mask)
+        columns = [0, 1, 2, 7, 8, 9] if dim == 10 else [0, 1, 2]
+        cont = cmd[:, columns]
+        assert norm.count == mask.sum()
+        torch.testing.assert_close(norm.mean, cont[mask].mean(0))
+        torch.testing.assert_close(norm.var, cont[mask].var(0, unbiased=False))
+        torch.testing.assert_close(dual.student_norm.state_dict(), teacher.norm.state_dict(), atol=0, rtol=0)
+        normalized = dual.normalize_student(student)
+        torch.testing.assert_close(normalized[:, :10], teacher.norm(base), atol=0, rtol=0)
+        torch.testing.assert_close(normalized[:, 10:][:, columns], norm(cont))
+        torch.testing.assert_close(normalized[:, 13:17], cmd[:, 3:7], atol=0, rtol=0)
+
+        if torch.device(device).type == "cuda":
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                dual.update_student_norm(student, mask)
+                captured = dual(None, None, student)
+            student[:, 10] += 2.
+            graph.replay()
+            assert norm.count == 2 * mask.sum()
+            torch.testing.assert_close(norm.mean[0], cont[mask, 0].mean() + 1.)
+            torch.testing.assert_close(captured, dual(None, None, student))
+
+        # Resume a full-width, already trained student. Old mode bits used mean 0 and variance 1.
+        legacy = Critic(1090, conditional=True, student_in_dim=1090 + dim).to(device)
+        legacy.student_norm.count.copy_(teacher.norm.count)
+        legacy.student_norm.mean[1090:] = cmd[0, :dim]
+        legacy.student_norm.var[1090:] = cmd[1, :dim] + 1.
+        legacy.student_norm.mean[1093:1097] = 0.
+        legacy.student_norm.var[1093:1097] = 1.
+        resumed = Critic(1090, conditional=True, student_in_dim=1090 + dim, student_cmd_dim=dim).to(device)
+        resumed.load_state_dict(legacy.state_dict())
+        inputs = torch.cat((torch.randn(8, 1090, device=device), cmd[:, :dim]), -1)
+        resumed.update_student_norm(inputs, mask)
+        assert resumed.student_cmd_norm.count == resumed.student_norm.count == teacher.norm.count
+        for key in ("mean", "var"):
+            old = getattr(legacy.student_norm, key)
+            torch.testing.assert_close(getattr(resumed.student_norm, key), old[:1090], rtol=0, atol=0)
+            torch.testing.assert_close(getattr(resumed.student_cmd_norm, key), old[1090:][columns], rtol=0, atol=0)
+        assert (resumed(None, None, inputs) - legacy(None, None, inputs)).abs().max() < 1e-3
+    print("OK: frozen teacher, fresh masked 7D/10D command stats, raw modes and 1097D/1100D Critic resume")
+
+
+def check_p2_curriculum_mask(device):
+    # Execute the collector's actual mask and step_tail call without initializing a simulator.
+    path = Path(__file__).resolve().parents[1] / "src/blinkmimic/train.py"
+    collector = next(node for node in ast.parse(path.read_text()).body
+                     if isinstance(node, ast.FunctionDef) and node.name == "collect_tri_step")
+    i = next(i for i, node in enumerate(collector.body)
+             if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "curriculum_mask")
+    tail = compile(ast.Module(body=collector.body[i:i + 2], type_ignores=[]), str(path), "exec")
+    sim = object.__new__(TrackingSim)
+    bins = torch.arange(2, device=device)
+    sim.motion = SimpleNamespace(frame_bin=bins, num_frames=2)
+    sim.mdp = SimpleNamespace(step_reward_limit=lambda f: torch.ones_like(f))
+    sim.reset = lambda ids: None
+    sim.start_bin, sim.ep_step = bins, torch.ones_like(bins)
+    sim.ep_ret = sim.ep_disc_ret = torch.tensor([5., 10.], device=device)
+    sim.gamma, sim.fail_reset, sim.bin_fix = .99, 1., True
+    ended = torch.ones(2, dtype=torch.bool, device=device)
+    for stage in (1, 2, 3):
+        sim.bin_G, sim.bin_fail = torch.zeros_like(sim.ep_ret), torch.zeros_like(sim.ep_ret)
+        students = ended if stage == 3 else bins.bool()
+        exec(tail, dict(env=sim, ALTERNATING=True, gate=GateController(stage=stage), env_use_student=students,
+                        out=dict(f=bins, done=ended, term=ended)))
+        torch.testing.assert_close(sim.bin_G, sim.ep_ret.new_tensor([1., 2. if stage == 3 else 0.]))
+        torch.testing.assert_close(sim.bin_fail, sim.ep_ret.new_tensor([.1, .1 if stage == 3 else 0.]))
+    print("OK: teacher-only curriculum through Stage 2 and all-student Stage 3 bin_G/bin_fail updates")
+
+
+def check_p2_start_indices(device):
+    replay = ReplayBuffer(20, 4, device, 29, 33, object_state=True, tri_latent=True, tri_variant=P2_VARIANT,
+                          with_commands=True, with_student=True, cmd_dim=10)
+    replay.use_device_ptr(device_size=True)
+    tr = {k: torch.zeros_like(v[0]) for k, v in replay.data.items()}
+    for t in range(35):
+        for key in ("f", "ep_step", "body"):
+            tr[key].fill_(t)
+        replay.add_device(tr)
+        if t == 11:
+            age, _ = replay.start_indices(2000, hist=10)
+            assert torch.equal(age.unique(), torch.arange(12, device=device))
+            if torch.device(device).type == "cuda":
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured_age, _ = replay.start_indices(2000, hist=10)
+    # The device write head alone advances, ensuring sampling does not rely on stale host bounds.
+    with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+        age, env = replay.start_indices(2000, hist=10)
+        start, history = replay.sample_starts(2000, hist=10)
+    assert age.min() >= 9 and age.max() < 20 and env.min() >= 0 and env.max() < 4
+    assert (start["f"] - 15 >= 9).all() and (start["ep_step"] >= 9).all()
+    expected = start["f"][:, None] - torch.arange(9, -1, -1, device=device)
+    assert torch.equal(history["f"], expected) and torch.equal(history["body"][..., 0], expected.float())
+    if torch.device(device).type == "cuda":
+        graph.replay()
+        assert captured_age.min() >= 9 and captured_age.max() < 20
+    assert (replay.start_indices(16, hist=25)[0] == 19).all()
+    print("OK: replay starts cover all 12 unfilled ages and retain 10 distinct frames after ring wrap")
+
+
+def check_p2_phase2_fixes(device):
+    with patch.object(networks.RunningNorm, "no_sync", True):
+        check_p2_student_critic_norm(device)
+    check_p2_curriculum_mask(device)
+    check_p2_start_indices(device)
+
+
+@torch.no_grad()
+def check_p2_alignment_ramp(device):
+    teacher = TriLatentPolicy(10, P2_VARIANT).to(device).eval()
+    student = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True, cmd_dim=10).to(device).eval()
+    obs = torch.randn(2, 124, device=device)
+    depth = torch.rand(2, 1, 18, 32, device=device)
+    goal = torch.randn(2, 881, device=device)
+    goal[:, 730] = 1.
+    clips = torch.arange(2, device=device)
+    starts = clips * 20
+    initial = obs.new_zeros(2, 10)
+    initial[0, 3 + CommandMode.FREE_MOVE] = initial[1, 3 + CommandMode.CARRY_MOVE] = 1.
+    switched = obs.new_zeros(2, 10)
+    switched[0, 3 + CommandMode.APPROACH_LIFT] = switched[1, 3 + CommandMode.FREE_MOVE] = 1.
+
+    def sample_cmd(f, **_):
+        return torch.where((f == starts)[:, None], initial, switched)
+
+    motion = SimpleNamespace(commands=SimpleNamespace(sample_cmd=sample_cmd), goal=lambda *_: goal,
+                             clip_start=starts, clip_end=starts + 15, clip_len=torch.full_like(starts, 16),
+                             stages=STAGES[:2], names=STAGES[:2], object_state=True)
+    done = torch.zeros_like(clips, dtype=torch.bool)
+    env = SimpleNamespace(observe=lambda: obs, f=starts.clone(), a_prev=obs.new_zeros(2, 29),
+                          done_eval=done, failed_eval=done.clone())
+    probe = object.__new__(CarryGateProbe)
+    probe.env, probe.motion, probe.goal, probe.goal_frames = env, motion, motion.goal, 10
+    probe.camera = SimpleNamespace(eval_depth=lambda: depth)
+    probe.history = obs[:, None, :teacher.body_dim].repeat(1, 10, 1)
+    probe.actions, probe.commands = torch.empty_like(env.a_prev), torch.empty_like(initial)
+    probe.raw_action_finite = torch.ones_like(done)
+    probe.totals = obs.new_zeros(5, dtype=torch.float64)
+    probe.models, probe.scale = {True: student}, obs.new_ones(teacher.latent_dims[-1])
+    ramps = []
+    for deploy in (False, True):
+        probe.alpha = init_depth_gate(initial)
+        ramp = []
+        graph = None
+        for tick in range(11):
+            env.f.copy_(starts + tick)
+            before = probe.totals.clone()
+            policy = student if deploy else teacher
+            if tick == 3 and torch.device(device).type == "cuda":
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    probe._predict(policy, deploy=deploy, alignment=not deploy)
+            if graph is None:
+                with patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host read")):
+                    probe._predict(policy, deploy=deploy, alignment=not deploy)
+            else:
+                graph.replay()
+            ramp.append(probe.alpha.clone())
+            if not deploy and tick == 5:
+                inputs = (student, teacher, probe.history, depth, switched, teacher.privileged(obs, goal), probe.scale)
+                soft = command_alignment(*inputs, shared_depth=True, alpha_d=probe.alpha)
+                hard = command_alignment(*inputs, shared_depth=True, alpha_d=None)
+                for index in (1, 3):  # latent loss and action MSE
+                    expected = soft[index].double().sum()
+                    torch.testing.assert_close((probe.totals - before)[index - 1], expected, atol=1e-14, rtol=1e-5)
+                    assert (expected - hard[index].double().sum()).abs() > 1e-12
+        ramps.append(torch.stack(ramp))
+    torch.testing.assert_close(ramps[0], ramps[1], atol=0, rtol=0)
+    ticks = torch.linspace(0., 1., 11, device=device)
+    torch.testing.assert_close(ramps[0][..., 0], torch.stack((ticks, 1. - ticks), -1))
+
+    # Run the offline teacher branch on the same two mode switches.
+    offline = []
+
+    def alignment(*args, **kwargs):
+        offline.append(kwargs["alpha_d"].clone())
+        return command_alignment(*args, **kwargs)
+
+    def step(action):
+        frame = env.f
+        env.f = frame + 1
+        return dict(f=frame, r=obs.new_ones(2), term=torch.zeros_like(done))
+
+    env.reset, env.step = lambda ids, f: env.f.copy_(f), step
+    stats = SimpleNamespace(add=lambda *_: None, add_depth_swap=lambda *_: None,
+                            summary=lambda **_: {stage: {} for stage in motion.stages})
+    ck = dict(args=dict(hist=10, goal_frames=10, student_mode="alternating", tri_variant=P2_VARIANT,
+                        predict_rel_root=True, cmd_dim=10), teacher_pi=teacher.state_dict(), pi=student.state_dict(),
+              iteration=1, command_scale=probe.scale)
+    scope = load_entrypoint_functions(
+        "evaluate", ("evaluate",), torch=torch, networks=networks, dev=device, TrackingSim=TrackingSim,
+        args=SimpleNamespace(eval_branch="teacher", eval_hold=False, eval_clutter=False, eval_steps=11, repeats=1, pair_details=False,
+                             online=False, eval_sensor_profile="default", eval_hand_box_friction=None),
+        sensor_calibration={}, student_branch=False, C=2, N=2, clip_of=clips, selected_clips=clips,
+        clip_names=motion.names, motion=motion, mdp=SimpleNamespace(step_reward_limit=lambda f: obs.new_ones(2)),
+        camera=SimpleNamespace(reset_extrinsics=lambda ids: None, images=lambda **_: (depth,)), CarryStageStats=lambda *_, **__: stats,
+        TriLatentPolicy=lambda *_, with_commands, **kw: student if with_commands else teacher,
+        evaluation_weights=lambda ck, online: ck["pi"], STAGES=STAGES, CommandMode=CommandMode,
+        init_depth_gate=init_depth_gate, step_depth_gate=step_depth_gate, command_alignment=alignment,
+    )
+    result = scope["evaluate"](env, ck)
+    assert result["open_loop"]["samples"] == 22 and "safety_audit" not in result
+    torch.testing.assert_close(torch.stack(offline), ramps[0], atol=0, rtol=0)
+    raw = obs.new_tensor([float("inf"), float("nan")])[:, None].expand(-1, 29)
+    with patch.object(teacher, "command", return_value=raw):
+        result = scope["evaluate"](env, ck)
+    assert env.failed_eval.all() and env.done_eval.all() and result["n_failed"] == 2
+    assert torch.equal(env.f, starts + 1)
+    print("OK: offline teacher alignment, gate alignment and deployment share both ten-tick depth ramps")
+
+
+def check_p2_safety_audit(device):
+    clips = torch.arange(3, device=device)
+    scenes = torch.zeros(3, 10, device=device)
+    scenes[:, :4] = scenes.new_tensor([1., .15, .15, .15])
+    table_top = .75
+    scenes[:, 4:7] = scenes.new_tensor([1., 0., table_top - TABLE_HALF_SIZE[2]])
+    scenes[:, 7:10] = scenes.new_tensor([2., 0., table_top - TABLE_HALF_SIZE[2]])
+    bodies = scenes.new_zeros(3, 2, 3)
+    task = object.__new__(CarryStudentTask)
+    task.stages = clips.new_tensor([1, 0, 1])
+    task.recovery_clips = task.stages == 4
+    task.mdp = SimpleNamespace(motion=SimpleNamespace(scenes=scenes, clip_end=clips.new_full((3,), 4),
+                                                     recovery_complete=torch.zeros_like(clips, dtype=torch.bool)),
+                               kin=SimpleNamespace(forward=lambda *_: (bodies,)))
+    p = scenes.new_zeros(3, 3)
+    p[:, 2] = .8
+    R = torch.eye(3, device=device).expand(3, -1, -1)
+    v = torch.zeros_like(p)
+    state = (p, R, v, v, v, v, p, R, v, v)
+    cmd = scenes.new_zeros(3, 10)
+    cmd[:, 5] = 1.
+    cmd[1, 4:6] = cmd.new_tensor([1., 0.])
+    contacts = torch.ones(3, 4, device=device, dtype=torch.bool)
+    baseline = CarryPhysicalStats(task, clips)
+    assert baseline.safety_summary() == {} and not hasattr(baseline, "carry_steps")
+
+    # At column mid-height only the valid support should register, limited by its horizontal half-width.
+    scenes[0, 0] = 0.  # absent object
+    scenes[2, 6] = .04 - TABLE_HALF_SIZE[2]  # floor support at the exclusion boundary
+    filtered = CarryPhysicalStats(task, clips, audit_safety=True)
+    bodies[:, 1, :2] = scenes[:, 4:6]
+    bodies[:, 1, 2] = scenes.new_tensor([table_top / 2, table_top / 2, .02])
+    filtered.add(state, contacts, cmd, torch.zeros_like(clips))
+    torch.testing.assert_close(filtered.max_table_penetration_m, scenes.new_tensor([0., .2, 0.]))
+    scenes[0, 0], scenes[2, 6] = 1., table_top - TABLE_HALF_SIZE[2]
+
+    audited = CarryPhysicalStats(task, clips, audit_safety=True)
+    for t in range(5):
+        bodies.zero_()
+        if t in (1, 2):  # 5 cm below each tabletop, outside the thin collision slab
+            bodies[1, 1, :2] = scenes[1, 4:6] if t == 1 else scenes[1, 7:9]
+            bodies[1, 1, 2] = table_top - .05
+        if t == 4:  # inactive rows must not accumulate contact losses or deeper penetration
+            bodies[:, 0, :2] = scenes[:, 4:6]
+            bodies[:, 0, 2] = table_top / 2
+        contacts[:, 2:] = t < 4
+        contacts[2, 2:] = t in (0, 3)
+        for stats in (baseline, audited):
+            stats.add(state, contacts, cmd, torch.full_like(clips, t))
+        for key in ("active", "failed", "completed", "lifted"):
+            assert torch.equal(getattr(audited, key), getattr(baseline, key))
+    report = audited.safety_summary()
+    assert report["table_volume_mode"] == "solid_column"
+    torch.testing.assert_close(audited.max_table_penetration_m, scenes.new_tensor([0., .05, 0.]))
+    assert baseline.completed.all() and audited.table_penetration_steps.tolist() == [0, 2, 0]
+    assert audited.carry_steps.tolist() == [4, 0, 4] and audited.carry_both_steps.tolist() == [4, 0, 2]
+    assert report["carry_clips"] == 2 and report["carry_continuous_contact_rate"] == .75
+    assert report["carry_drop_clip_count"] == 1 and report["table_penetration_clip_count"] == 1
+    assert report["table_penetration_rate"] == 1 / 3 and report["table_penetration_threshold_m"] == .01
+    assert abs(report["max_table_penetration_m"] - .05) < 1e-4
+    assert abs(report["p95_table_penetration_m"] - .045) < 1e-4
+    assert report["per_stage"][STAGES[0]]["table_penetration_clip_count"] == 1
+    assert report["per_stage"][STAGES[1]]["carry_drop_clip_count"] == 1
+    assert CarryPhysicalStats(task, clips[1:2], audit_safety=True).safety_summary()["carry_continuous_contact_rate"] is None
+    json.dumps(report, allow_nan=False)
+    print("OK: solid columns detect 5 cm intrusion under both tabletops, 75% dual contact, unchanged completion")
+
+
+def check_p2_phase3_fixes(device):
+    check_p2_alignment_ramp(device)
+    check_p2_safety_audit(device)
+
+
+def test_p2_phase3_fixes():
+    check_p2_phase3_fixes("cpu")
+
+
+def test_p2_phase2_fixes():
+    check_p2_phase2_fixes("cpu")
+
+
+def test_p2_10d_scheme_b():
     check_p2_10d_scheme_b("cpu")
+    check_p2_stage3_compile_gradients("cpu")
 
 
 if __name__ == "__main__":
@@ -2723,10 +5298,16 @@ if __name__ == "__main__":
     check_model_b_replay_domain(args.device)
     check_shadow_replay(args.device)
     check_gate_controller()
+    check_p2_deploy_gate_v1_negative_controls()
+    check_p2_deploy_gate_controller_budgets_and_migration()
+    check_p2_atomic_train_rollback_and_cmd_aux_head()
+    check_p2_stage2_midrung_safety_and_stage3_periodic()
     check_p2_gate_controller()
     check_p2_wm8_and_m3(args.device)
     check_p2_imagined_dagger(args.device)
     check_p2_causal_alternation(args.device)
+    check_p2_wm_lag_layer1_jacobian(args.device)
+    check_p2_raw_action_finite_and_loaded05_safety(args.device)
     check_p2_teacher_dropout(args.device)
     check_p2_actor_update_rel_root(args.device)
     check_p2_stage_transition(args.device)
@@ -2745,3 +5326,11 @@ if __name__ == "__main__":
     check_causal_gradient_groups(args.device)
     check_p2_rung3_fixes(args.device)
     check_p2_10d_scheme_b(args.device)
+    check_p2_stage3_compile_gradients(args.device)
+    check_p2_phase2_fixes(args.device)
+    check_p2_phase3_fixes(args.device)
+    check_p2_stage3_lr_and_momentum_isolation(args.device)
+    check_phase1_speed_and_warm_start(args.device)
+    check_phase2_zero_stand(args.device)
+    check_phase3_deploy_dr(args.device)
+    check_phase4_clutter_camera_and_deploy_presets(args.device)

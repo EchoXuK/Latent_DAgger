@@ -2,7 +2,7 @@
 
 import torch
 
-from .box_carry import STAGES
+from .box_carry import STAGES, ZERO_STAND_STAGE
 from .mdp import MAX_STEP_REWARD
 
 
@@ -52,7 +52,7 @@ class CarryStageStats:
         failed = self.failed[worlds].view(-1, clip_count)
         body_return = totals[..., 0] / (clip_steps * MAX_STEP_REWARD)
         results = {}
-        for stage in STAGES:
+        for stage in getattr(motion, "stage_names", STAGES):
             clips = [i for i, label in enumerate(stages) if label == stage]
             if not clips:
                 continue
@@ -70,8 +70,15 @@ class CarryStageStats:
                 error, count = swap[:, clips].sum((0, 1)).tolist()
                 row["depth_swap_samples"] = int(count)
                 row["depth_swap_action_rms"] = (error / count) ** .5 if count else None
-            if stage in STAGES[:3]:
+            box_clips = clips if stage in STAGES[:3] else []
+            if stage == ZERO_STAND_STAGE:
+                # A subset can reorder clips. Exclude empty-hand frames from both sums and denominator.
+                indices = clips if clip_ids is None else clip_ids[clips]
+                present = (motion.scenes[indices, 0] > .5).tolist()
+                box_clips = [i for i, has_box in zip(clips, present) if has_box]
+                observed_steps, _, *squared_errors = totals[:, box_clips, 1:].sum((0, 1)).tolist()
+            if box_clips:
                 row["box_steps"] = int(observed_steps)
-                row["box_rmse"] = {name: (error / observed_steps) ** 0.5 for name, error in zip(self.errors, squared_errors)}
+                row["box_rmse"] = {name: (error / max(1, observed_steps)) ** 0.5 for name, error in zip(self.errors, squared_errors)}
             results[stage] = row
         return results

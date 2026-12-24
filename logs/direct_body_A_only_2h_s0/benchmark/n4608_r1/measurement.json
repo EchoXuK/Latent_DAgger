@@ -1,7 +1,0 @@
-{
- "num_envs": 4608,
- "repetition": 1,
- "gpu": "6",
- "returncode": 1,
- "status": "out_of_memory"
-}

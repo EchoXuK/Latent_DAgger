@@ -3,6 +3,11 @@
 __pycache__/
 *.pyc
 build_*.log
+*.sock
+
+# deploy runtime artifacts
+deploy/blackbox/
+deploy/.cache/
 
 # third-party data (downloaded by tools/download_data.sh) and generated assets
 /data/*
@@ -15,6 +20,7 @@ logs/
 *.mp4
 *.npz
 !/box_carry_three_stage_v2/augmented/**/*.npz
+!/box_carry_three_stage_v2/augmented_zero_stand_v2/**/*.npz
 results/
 # third-party paper
 *.pdf

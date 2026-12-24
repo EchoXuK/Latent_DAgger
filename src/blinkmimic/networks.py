@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from torch.nn import functional as F
 
 from .box_carry import BOX_FEATURE_DIM, box_features, mask_box_state
 from .mdp import inv_dim, invariant_features
@@ -32,36 +33,33 @@ class RunningNorm(nn.Module):
         self.register_buffer("count", torch.zeros(()))
         self.max_count, self.eps = max_count, eps
 
-    # InstantTrack: when true, the freeze test runs on the GPU (torch.where) instead of a host-side `if`
+    # Retained for callers selecting no-sync training. All updates use device masks.
     no_sync: bool = False
 
     @torch.no_grad()
     def update(self, x: torch.Tensor, mask: torch.Tensor | None = None):
         x = x.reshape(-1, x.shape[-1]).float()
-        if not RunningNorm.no_sync and self.count >= self.max_count:
-            return
         if mask is None:
-            n = x.shape[0]
+            n = self.count.new_full((), x.shape[0])
             m, v = x.mean(0), x.var(0, unbiased=False)
         else:
             valid = mask.reshape(-1, 1).bool()
+            x = torch.where(valid, x, 0.)
             n = valid.sum().float()
-            m = torch.where(valid, x, 0.0).sum(0) / n.clamp_min(1)
+            m = x.sum(0) / n.clamp_min(1)
             v = torch.where(valid, (x - m).square(), 0.0).sum(0) / n.clamp_min(1)
         tot = self.count + n
         delta = m - self.mean
         den = tot.clamp_min(1)
         mean = self.mean + delta * n / den
         var = (self.var * self.count + v * n + delta**2 * self.count * n / den) / den
-        if RunningNorm.no_sync or mask is not None:
-            live = (self.count < self.max_count) & (n > 0)
-            self.mean.copy_(torch.where(live, mean, self.mean))
-            self.var.copy_(torch.where(live, var, self.var))
-            self.count.copy_(torch.where(live, tot, self.count))
-        else:
-            self.mean.copy_(mean)
-            self.var = var
-            self.count = tot
+        updating = (self.count < self.max_count) & (n > 0)
+        # Collection normalizers also run outside optimizer transactions.
+        live = updating & mean.isfinite().all() & var.isfinite().all()
+        self.mean.copy_(torch.where(live, mean, self.mean))
+        self.var.copy_(torch.where(live, var, self.var))
+        self.count.copy_(torch.where(live, tot, self.count))
+        return ~updating | live
 
     def forward(self, x):
         return (x - self.mean) / torch.sqrt(self.var + self.eps**2)
@@ -81,6 +79,36 @@ def run_mlp(net: nn.Module, x: torch.Tensor) -> torch.Tensor:
         return net(x).float()
 
 
+def route_dynamics_actions(action, previous, lag, mode, zero, full):
+    """Route only the dynamics inputs. History still receives the actual policy action."""
+    if mode == "legacy" or lag is None:
+        return action, previous
+    delayed = lag >= full - 1e-4
+    immediate = lag <= zero + 1e-4
+    if mode == "layer1_stopgrad":
+        return torch.where(delayed, action.detach(), action), torch.where(immediate, previous.detach(), previous)
+    if mode == "layer2_structural":
+        return torch.where(delayed, previous, action), torch.where(immediate, action, previous)
+    raise ValueError(f"Unresolved wm_lag_mode={mode!r}")
+
+
+def joint_wrist_loss(logits, wrists):
+    """One joint NLL per pair, in the same units as the sum of two wrist BCEs."""
+    labels = 2 * wrists[..., 0].long() + wrists[..., 1].long()
+    return F.cross_entropy(logits.reshape(-1, 4), labels.reshape(-1), reduction="none").reshape(*labels.shape, 1)
+
+
+def contact_mode_id(contact, boxed):
+    """Bit order: left foot, right foot, left wrist, right wrist. No box implies wrists 00."""
+    lf, rf, lw, rw = contact.long().unbind(-1)
+    return 8 * lf + 4 * rf + torch.where(boxed, 2 * lw + rw, 0)
+
+
+def joint_contact_loss(logits, contact, boxed):
+    labels = contact_mode_id(contact, boxed)
+    return F.cross_entropy(logits.reshape(-1, 16), labels.flatten(), reduction="none").view_as(labels)
+
+
 class WorldModel(nn.Module):
     """Deterministic dynamics s_{t+1} = f(s_t, a_t, xi) predicting frame-local state increments.
 
@@ -91,7 +119,9 @@ class WorldModel(nn.Module):
     def __init__(self, num_j: int, xi_dim: int, use_prev_action: bool = False, hidden=(2048, 2048, 2048),
                  contact_modes: bool = False, structured: bool = False, dt: float = 0.02,
                  object_state: bool = False, visual_dim: int = 0, vector_dims: tuple = (), reference_dim: int = 0,
-                 causal_visual_dim: int = 0, wrist_kin=None, legacy_wrist_geometry: bool = False):
+                 causal_visual_dim: int = 0, wrist_kin=None, legacy_wrist_geometry: bool = False,
+                 joint_wrist_contact: bool = False, wrist_contact_modes: bool = False,
+                 joint_contact_modes: bool = False, joint_prior_head: bool = False):
         """``contact_modes`` (InstantTrack): the last layer predicts the two feet's next-step ground contact
         and one increment head per contact mode (flight, left, right, double support); the increment is the
         mixture of the heads weighted by the predicted mode probabilities, so each head stays smooth within
@@ -106,6 +136,18 @@ class WorldModel(nn.Module):
             raise ValueError("Causal carry requires box state and foot-contact modes")
         if wrist_kin is not None and not self.causal_carry:
             raise ValueError("Wrist geometry requires causal carry dynamics")
+        if joint_contact_modes and wrist_contact_modes:
+            raise ValueError("Joint contact modes replace both separate dynamics heads")
+        self.joint_contact_modes = joint_contact_modes
+        if joint_prior_head and not joint_contact_modes:
+            raise ValueError("joint_prior_head requires joint_contact_modes")
+        if joint_prior_head:
+            with torch.random.fork_rng(devices=[]):
+                self.prior_head = nn.Linear(hidden[-1], 16)
+        joint_wrist_contact = joint_wrist_contact or wrist_contact_modes or joint_contact_modes
+        if joint_wrist_contact and not self.causal_carry:
+            raise ValueError("Joint wrist contact requires causal carry dynamics")
+        self.joint_wrist_contact = joint_wrist_contact
         self.wrist_kin = wrist_kin
         self.legacy_wrist_geometry = legacy_wrist_geometry
         # ``structured`` = semi-implicit integration (positions follow the predicted velocities,
@@ -115,7 +157,17 @@ class WorldModel(nn.Module):
         self.in_dim = self.robot_in_dim + BOX_FEATURE_DIM * object_state
         self.robot_out_dim = 12 + 2 * num_j
         self.out_dim = self.robot_out_dim + 12 * object_state
+        # Four residuals in the same normalized coordinates as the foot mixture.
+        # Preserve initialization of every existing layer and the training RNG.
+        self.wrist_dynamics_head = None
+        if wrist_contact_modes:
+            with torch.random.fork_rng(devices=[]):
+                self.wrist_dynamics_head = nn.Linear(hidden[-1], 4 * self.out_dim)
+            nn.init.zeros_(self.wrist_dynamics_head.weight)
+            nn.init.zeros_(self.wrist_dynamics_head.bias)
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
+        if joint_contact_modes:
+            n_out = 16 * self.out_dim
         self.visual_dim = causal_visual_dim or visual_dim
         latent_dim = visual_dim + sum(vector_dims)
         if visual_dim:
@@ -143,14 +195,21 @@ class WorldModel(nn.Module):
             nn.init.zeros_(self.priv_delta[-1].weight)
             nn.init.zeros_(self.priv_delta[-1].bias)
         if self.causal_carry:
+            wrist_dim = 16 if joint_contact_modes else 4 if joint_wrist_contact else 2
             if wrist_kin is None:
-                self.wrist_head = wrist_output = nn.Linear(hidden[-1], 2)
+                self.wrist_head = wrist_output = nn.Linear(hidden[-1], wrist_dim)
             else:
                 self.palm_chain = wrist_kin.body_chain(("left_palm_link", "right_palm_link"))
-                self.wrist_head = mlp(hidden[-1] + 18, [128], 2, act=nn.SiLU, layer_norm=not legacy_wrist_geometry)
+                self.wrist_head = mlp(hidden[-1] + 18, [128], wrist_dim, act=nn.SiLU, layer_norm=not legacy_wrist_geometry)
                 wrist_output = self.wrist_head[-1]
             nn.init.zeros_(wrist_output.weight)
-            nn.init.constant_(wrist_output.bias, -3.)
+            if joint_contact_modes:
+                nn.init.zeros_(wrist_output.bias)
+            elif joint_wrist_contact:
+                with torch.no_grad():
+                    wrist_output.bias.copy_(wrist_output.bias.new_tensor([0., -3., -3., -6.]))
+            else:
+                nn.init.constant_(wrist_output.bias, -3.)
             state_dim = inv_dim(num_j) + BOX_FEATURE_DIM
             self.depth_dynamics = mlp(2 * state_dim + self.visual_dim, [512, 512], self.visual_dim,
                                       act=nn.SiLU, layer_norm=True)
@@ -206,6 +265,12 @@ class WorldModel(nn.Module):
         a, b = self.dt * (1 - self.DRIFT_W), self.dt * self.DRIFT_W
         return mv3(heading_t, a * v + b * v1), mv3(box_R.transpose(-1, -2), a * w + b * w1)
 
+    def normalize_targets(self, targets):
+        robot = self.out_norm(targets[..., :self.robot_out_dim])
+        if not self.object_state:
+            return robot
+        return torch.cat((robot, self.box_out_norm(targets[..., self.robot_out_dim:])), -1)
+
     def targets(self, S, S1):
         """Regression targets of the network: the frame-local increments, or with ``structured`` the
         velocity increments plus the position corrections on top of the semi-implicit drift."""
@@ -244,18 +309,97 @@ class WorldModel(nn.Module):
 
     def step_c(self, S, a, a_prev, xi_n, scene=None):
         """Next state and next-step foot-contact logits (B, 2), or None without ``contact_modes``."""
+        if self.joint_contact_modes:
+            state, logits = self.step_carry(S, a, a_prev, xi_n, scene)
+            feet = logits.unflatten(-1, (2, 2, 4))
+            left = feet.logsumexp((-1, -2))
+            right = feet.logsumexp((-1, -3))
+            return state, torch.stack((left[..., 1] - left[..., 0], right[..., 1] - right[..., 0]), -1)
+        if self.wrist_dynamics_head is not None:
+            state, contact = self.step_carry(S, a, a_prev, xi_n, scene)
+            return state, contact[..., :2]
         y = run_mlp(self.net, self._features(S, a, a_prev, xi_n, scene))
         if self.causal_carry:
             y = run_mlp(self.dynamics_head, y)
         return self._step_physics(S, y, scene)
 
-    def step_carry(self, S, a, a_prev, xi_n, scene, *, detach_wrist_state: bool = True):
-        """Causal carry state and four contact logits (left/right foot, left/right wrist)."""
+    @staticmethod
+    def lift_independent_wrist_head_state(old_sd, new_model):
+        """Lift only a legacy final affine layer. Keep the input checkpoint immutable."""
+        if not new_model.joint_wrist_contact or new_model.joint_contact_modes:
+            return old_sd
+        head = new_model.wrist_head
+        prefix = "wrist_head." if isinstance(head, nn.Linear) else f"wrist_head.{len(head)-1}."
+        if prefix + "weight" not in old_sd or old_sd[prefix + "weight"].shape[0] != 2:
+            return old_sd
+        lifted = old_sd.copy()
+        for suffix in ("weight", "bias"):
+            key = prefix + suffix
+            left, right = old_sd[key].unbind(0)
+            lifted[key] = torch.stack((torch.zeros_like(left), right, left, left + right))
+        return lifted
+
+    def contact_probabilities(self, logits, return_both_feet=False):
+        """Return four contact marginals and optional joint wrist probabilities indexed by 2*L+R."""
+        if self.joint_contact_modes:
+            modes = F.softmax(logits, -1).unflatten(-1, (4, 4))
+            feet, wrists = modes.sum(-1), modes.sum(-2)
+            result = torch.stack((feet[..., 2] + feet[..., 3], feet[..., 1] + feet[..., 3],
+                                wrists[..., 2] + wrists[..., 3], wrists[..., 1] + wrists[..., 3]), -1), wrists
+            return (*result, feet[..., 3]) if return_both_feet else result
+        if not self.joint_wrist_contact:
+            return (logits.sigmoid(), None, None) if return_both_feet else (logits.sigmoid(), None)
+        joint = F.softmax(logits[..., 2:], dim=-1)
+        left = joint[..., 2] + joint[..., 3]
+        right = joint[..., 1] + joint[..., 3]
+        result = torch.cat((logits[..., :2].sigmoid(), left.unsqueeze(-1), right.unsqueeze(-1)), -1), joint
+        return (*result, None) if return_both_feet else result
+
+    def step_carry(self, S, a, a_prev, xi_n, scene, *, detach_wrist_state: bool = True,
+                   return_prior=False, detach_prior=False):
+        """Return the next state and either 16 joint logits or legacy foot and wrist logits."""
         hidden = run_mlp(self.net, self._features(S, a, a_prev, xi_n, scene))
-        S1, feet = self._step_physics(S, run_mlp(self.dynamics_head, hidden), scene)
+        raw = run_mlp(self.dynamics_head, hidden)
+        if self.joint_contact_modes:
+            modes = raw.unflatten(-1, (16, self.out_dim))
+            allowed = scene[..., :1].bool() | (torch.arange(16, device=hidden.device) % 4 == 0)
+            prior = None
+            if hasattr(self, "prior_head"):
+                prior = self.prior_head(hidden.detach() if detach_prior else hidden)
+                prior = prior.masked_fill(~allowed, torch.finfo(prior.dtype).min)
+            elif return_prior:
+                raise ValueError("return_prior requires joint_prior_head")
+            gate_input = hidden
+            if self.wrist_kin is not None:
+                estimate = (modes.mean(-2) if prior is None else
+                            (modes * prior.softmax(-1).unsqueeze(-1)).sum(-2))
+                provisional = self._next_state(S, estimate, scene)
+                geom = self.wrist_geometry(provisional, scene, detach_state=detach_wrist_state)
+                gate_input = torch.cat((hidden, geom), -1)
+            logits = run_mlp(self.wrist_head, gate_input)
+            # A finite sentinel keeps rollout nonfinite checks meaningful on empty-handed scenes.
+            logits = logits.masked_fill(~allowed, torch.finfo(logits.dtype).min)
+            delta = (modes * F.softmax(logits, -1).unsqueeze(-1)).sum(-2)
+            result = (self._next_state(S, delta, scene), logits)
+            if return_prior:
+                result += (prior,)
+            return result
+        base, feet = self._physics_delta(raw)
+        # Use the uncorrected prediction for the existing wrist geometry features.
+        # The final integration starts from S, never from the provisional state.
+        S1 = self._next_state(S, base, scene)
+        wrist_input = hidden
         if self.wrist_kin is not None:
-            hidden = torch.cat((hidden, self.wrist_geometry(S1, scene, detach_state=detach_wrist_state)), -1)
-        return S1, torch.cat((feet, run_mlp(self.wrist_head, hidden)), -1)
+            geom = self.wrist_geometry(S1, scene, detach_state=detach_wrist_state)
+            wrist_input = torch.cat((hidden, geom), -1)
+        wrists = run_mlp(self.wrist_head, wrist_input)
+        if self.wrist_dynamics_head is not None:
+            # 00, 01, 10, 11. Physics gradients also reach the contact logits.
+            modes = run_mlp(self.wrist_dynamics_head, hidden).unflatten(-1, (4, self.out_dim))
+            correction = (modes * F.softmax(wrists, dim=-1).unsqueeze(-1)).sum(-2)
+            delta = base + torch.where(scene[..., :1].bool(), correction, 0.)
+            S1 = self._next_state(S, delta, scene)
+        return S1, torch.cat((feet, wrists), -1)
 
     def wrist_geometry(self, state, scene, *, detach_state: bool = True):
         """For each palm, six signed face offsets (outside positive) and three box-local velocity components."""
@@ -277,13 +421,17 @@ class WorldModel(nn.Module):
         return torch.where(scene[..., :1].bool(), features, 0.)
 
     def _step_physics(self, S, y, scene):
+        delta, logits = self._physics_delta(y)
+        return self._next_state(S, delta, scene), logits
+
+    def _physics_delta(self, y):
         logits = None
         if self.contact_modes:
             logits = y[..., -2:]
             cl, cr = torch.sigmoid(logits).unbind(-1)
             mode_w = torch.stack(((1 - cl) * (1 - cr), cl * (1 - cr), (1 - cl) * cr, cl * cr), -1)
             y = (y[..., :-2].unflatten(-1, (4, self.out_dim)) * mode_w.unsqueeze(-1)).sum(-2)
-        return self._next_state(S, y, scene), logits
+        return y, logits
 
     def _features(self, S, a, a_prev, xi_n, scene):
         x = self.inputs(S, a, a_prev, xi_n, scene)
@@ -304,12 +452,18 @@ class WorldModel(nn.Module):
             d = torch.cat((d, box_delta), -1)
         return self.integrate(S, d, scene)
 
-    def step_latent(self, S, a, a_prev, xi_n, scene, z, next_reference=None):
+    def step_latent(self, S, a, a_prev, xi_n, scene, z, next_reference=None, *, return_prior=False, detach_prior=False):
         if self.causal_carry:
             if next_reference is not None:
                 raise ValueError("Causal carry predicts only the depth latent")
-            S1, contact = self.step_carry(S, a, a_prev, xi_n, scene)
-            return S1, contact, self.step_depth(S, S1, scene, z)
+            # Fitting always uses detached geometry, including the legacy positional call.
+            if self.joint_contact_modes:
+                result = self.step_carry(S, a, a_prev, xi_n, scene, detach_wrist_state=True,
+                                         return_prior=return_prior, detach_prior=detach_prior)
+            else:
+                result = self.step_carry(S, a, a_prev, xi_n, scene)
+            S1, contact = result[:2]
+            return (S1, contact, self.step_depth(S, S1, scene, z)) + result[2:]
         x = self._features(S, a, a_prev, xi_n, scene)
         y = run_mlp(self.net, torch.cat((x, (z - self.z_mean) / self.z_std), -1))
         if next_reference is not None:
@@ -338,10 +492,11 @@ class WorldModel(nn.Module):
         """EMA input and residual scales from continuous transitions, plus target variance for the loss."""
         mask = valid[..., None].bool()
         count = valid.sum().clamp_min(1)
-        mean = torch.where(mask, targets, 0.).sum((0, 1)) / count
+        targets = torch.where(mask, targets, 0.)
+        mean = targets.sum((0, 1)) / count
         variance = torch.where(mask, (targets - mean).square(), 0.).sum((0, 1)) / count
         previous = torch.cat((initial[:, None], targets[:, :-1]), 1)
-        stats_mean, stats_variance, rate = mean, variance, .01
+        stats_mean, stats_variance, rate = mean, variance, mask.any().float() * .01
         if norm_mask is not None:
             mask = mask & norm_mask[..., None]
             count = mask.sum()
@@ -357,11 +512,7 @@ class WorldModel(nn.Module):
 
     @torch.no_grad()
     def update_visual_stats(self, z, z0, valid):
-        dz = z - torch.cat((z0[:, None], z[:, :-1]), 1)
-        self.z_mean.lerp_(z.mean((0, 1)), .01)
-        self.z_std.lerp_(z.flatten(0, 1).std(0, unbiased=False).clamp_min(.001), .01)
-        rms = (dz.square() * valid[..., None]).sum((0, 1)) / valid.sum().clamp_min(1)
-        self.dz_std.lerp_(rms.sqrt().clamp_min(.001), .01)
+        return self.update_latent_stats(z, z0, valid)
 
     def integrate(self, S, d, scene=None):
         """Next state from the denormalized network output ``d`` (the layout of ``targets``)."""
@@ -484,31 +635,88 @@ def policy_ref_skip(a_: dict, robot):
 
 
 class Critic(nn.Module):
-    def __init__(self, in_dim: int, *, conditional: bool = False, student_in_dim: int = 0):
+    def __init__(self, in_dim: int, *, conditional: bool = False, student_in_dim: int = 0, student_cmd_dim: int = 0,
+                 prev_action_dim: int = 0, mask_unboxed_payload: bool = False,
+                 presence_indices=(373, 1128), unboxed_payload_slices=((374, 398), (1129, 1279))):
         super().__init__()
         if student_in_dim < 0 or (student_in_dim > 0 and not conditional):
             raise ValueError("student_in_dim requires a conditional Critic")
+        if student_cmd_dim and (student_cmd_dim not in (7, 10) or student_in_dim != in_dim + student_cmd_dim):
+            raise ValueError("student_in_dim must append a 7D or 10D command to the base Critic input")
         self.conditional = conditional
+        self.in_dim = in_dim
         self.student_in_dim = student_in_dim
+        self.prev_action_dim = prev_action_dim
+        self.a_prev_norm = RunningNorm(prev_action_dim) if prev_action_dim else None
+        self.mask_unboxed_payload = mask_unboxed_payload
+        self.payload = tuple(zip(presence_indices, unboxed_payload_slices, strict=True))
+        if mask_unboxed_payload and any(not 0 <= p < a < b <= in_dim for p, (a, b) in self.payload):
+            raise ValueError("invalid Critic payload layout")
+        self.student_cmd_dim = student_cmd_dim
+        self.student_cmd_norm = None
         if student_in_dim > 0:
-            self.net = mlp(in_dim, [256, 128], 1)
+            self.net = mlp(in_dim + prev_action_dim, [256, 128], 1)
             self.norm = RunningNorm(in_dim)
-            self.student_net = mlp(student_in_dim, [256, 128], 1)
-            self.student_norm = RunningNorm(student_in_dim)
+            self.student_net = mlp(student_in_dim + prev_action_dim, [256, 128], 1)
+            self.student_norm = RunningNorm(in_dim if student_cmd_dim else student_in_dim)
+            if student_cmd_dim:
+                self.student_cmd_norm = RunningNorm(6 if student_cmd_dim == 10 else 3)
         else:
-            self.net = mlp(in_dim + int(conditional), [256, 128], 1)
+            self.net = mlp(in_dim + prev_action_dim + int(conditional), [256, 128], 1)
             self.norm = RunningNorm(in_dim)
 
-    def forward(self, x, is_student=None, student_x=None):
+    def _student_cmd_cont(self, cmd):
+        if self.student_cmd_dim == 10:
+            return torch.cat((cmd[..., :3], cmd[..., 7:10]), -1)
+        return cmd[..., :3]
+
+    def normalize_student(self, student_x):
+        if self.student_cmd_norm is None:
+            return self.student_norm(student_x)
+        base, cmd = student_x[..., :self.in_dim], student_x[..., self.in_dim:]
+        cont_n = self.student_cmd_norm(self._student_cmd_cont(cmd))
+        return torch.cat((self.student_norm(base), cont_n[..., :3], cmd[..., 3:7], cont_n[..., 3:]), -1)
+
+    def update_student_norm(self, student_x, mask=None):
+        if self.student_cmd_norm is None:
+            return self.student_norm.update(student_x, mask)
+        base_ok = self.student_norm.update(student_x[..., :self.in_dim], mask)
+        return base_ok & self.student_cmd_norm.update(self._student_cmd_cont(student_x[..., self.in_dim:]), mask)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # A resumed dual Critic keeps its original statistics, including any freeze at max_count.
+        base, cmd = prefix + "student_norm.", prefix + "student_cmd_norm."
+        if (self.student_cmd_norm is not None and cmd + "mean" not in state_dict
+                and base + "mean" in state_dict and state_dict[base + "mean"].shape == (self.student_in_dim,)):
+            for key in ("mean", "var"):
+                old = state_dict[base + key]
+                state_dict[base + key] = old[:self.in_dim]
+                state_dict[cmd + key] = self._student_cmd_cont(old[self.in_dim:])
+            state_dict[cmd + "count"] = state_dict[base + "count"].clone()
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def features(self, x, a_prev=None, *, student=False):
+        z = self.normalize_student(x) if student else self.norm(x)
+        if self.mask_unboxed_payload:
+            parts, offset = [], 0
+            for p, (a, b) in self.payload:
+                parts.extend((z[..., offset:a], torch.where(x[..., p:p+1].bool(), z[..., a:b], 0.)))
+                offset = b
+            z = torch.cat((*parts, z[..., offset:]), -1)
+        if self.a_prev_norm is not None:
+            z = torch.cat((z[..., :self.in_dim], self.a_prev_norm(a_prev), z[..., self.in_dim:]), -1)
+        return z
+
+    def forward(self, x, is_student=None, student_x=None, a_prev=None):
         if self.student_in_dim > 0:
             if student_x is None:
                 raise ValueError("Dual-head conditional Critic requires student_x")
-            v_b = run_mlp(self.student_net, self.student_norm(student_x)).squeeze(-1)
+            v_b = run_mlp(self.student_net, self.features(student_x, a_prev, student=True)).squeeze(-1)
             if x is None:
                 return v_b
-            v_a = run_mlp(self.net, self.norm(x)).squeeze(-1)
+            v_a = run_mlp(self.net, self.features(x, a_prev)).squeeze(-1)
             return torch.where(is_student, v_b, v_a)
-        features = self.norm(x)
+        features = self.features(x, a_prev)
         if self.conditional:
             features = torch.cat((features, is_student[..., None].to(features.dtype)), -1)
         return run_mlp(self.net, features).squeeze(-1)
@@ -524,15 +732,80 @@ class Critic(nn.Module):
                 for layer in (2, 4):
                     weights[f"student_net.{layer}.weight"] = weights[f"net.{layer}.weight"].clone()
                     weights[f"student_net.{layer}.bias"] = weights[f"net.{layer}.bias"].clone()
-                weights["student_norm.mean"] = torch.nn.functional.pad(weights["norm.mean"], (0, extra))
-                weights["student_norm.var"] = torch.cat((weights["norm.var"], weights["norm.var"].new_ones(extra)))
+                # New command channels need their own count even if the teacher norm is already frozen.
+                if self.student_cmd_norm is not None:
+                    weights["student_cmd_norm.mean"] = torch.zeros_like(self.student_cmd_norm.mean)
+                    weights["student_cmd_norm.var"] = torch.ones_like(self.student_cmd_norm.var)
+                    weights["student_cmd_norm.count"] = torch.zeros_like(self.student_cmd_norm.count)
+                norm_extra = extra - self.student_cmd_dim
+                weights["student_norm.mean"] = torch.nn.functional.pad(weights["norm.mean"], (0, norm_extra))
+                weights["student_norm.var"] = torch.nn.functional.pad(weights["norm.var"], (0, norm_extra), value=1.)
                 weights["student_norm.count"] = weights["norm.count"].clone()
                 self.load_state_dict(weights)
                 return
             missing, unexpected = self.load_state_dict(weights, strict=False)
-            expected = {key for key in self.state_dict() if key.startswith(("student_net.", "student_norm."))}
+            expected = {key for key in self.state_dict()
+                        if key.startswith(("student_net.", "student_norm.", "student_cmd_norm."))}
             if set(missing) != expected or unexpected:
                 raise ValueError(f"Invalid unconditional Critic weights: missing {missing}, unexpected {unexpected}")
             return
         weights["net.0.weight"] = torch.nn.functional.pad(weights["net.0.weight"], (0, 1))
         self.load_state_dict(weights)
+
+
+@torch.no_grad()
+def migrate_critic_v1_to_v2(ck_critic, live_critic, *, mask_unboxed_payload=False, opt_state=None, new_stats=None):
+    """Return migrated weights and expand packed Adam moments in place, preserving command suffixes.
+
+    new_stats maps norm and student_norm to (mean, var) for the base layout.
+    Only payload statistics change. Both presence bits describe the same box.
+    """
+    out = dict(ck_critic)
+    base = live_critic.in_dim
+    extra = live_critic.prev_action_dim if "a_prev_norm.mean" not in out else 0
+    if extra:
+        for key, value in live_critic.a_prev_norm.state_dict().items():
+            out["a_prev_norm." + key] = value.clone()
+
+    def insert(x):
+        return torch.cat((x[:, :base], x.new_zeros((len(x), extra)), x[:, base:]), 1)
+
+    ids = [i for g in opt_state["param_groups"] for i in g["params"]] if opt_state else []
+    names = list(dict(live_critic.named_parameters()))
+    for prefix in ("", "student_"):
+        key = prefix + "net.0.weight"
+        if key not in out:
+            continue
+        if extra:
+            out[key] = insert(out[key])
+            if ids:
+                state = opt_state["state"].get(ids[names.index(key)], {})
+                for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if name in state:
+                        if state[name].shape != ck_critic[key].shape:
+                            raise ValueError("incompatible Critic Adam moment")
+                        state[name] = insert(state[name])
+        if not mask_unboxed_payload:
+            continue
+        norm = prefix + "norm"
+        mu, var = (out[norm + "." + k].clone() for k in ("mean", "var"))
+        eps = getattr(live_critic, norm).eps
+        std = (var + eps**2).sqrt()
+        W = out[key].clone()
+        c = W.new_zeros(len(W))
+        k = torch.zeros_like(c)
+        for _, (a, b) in live_critic.payload:
+            x = slice(a, b)
+            c += W[:, x] @ (-mu[x] / std[x])
+            if new_stats and norm in new_stats:
+                m, v = (value.to(mu) for value in new_stats[norm])
+                k += W[:, x] @ ((m[x] - mu[x]) / std[x])
+                W[:, x] *= (v[x] + eps**2).sqrt() / std[x]
+                mu[x], var[x] = m[x], v[x]
+        p = live_critic.payload[0][0]
+        W[:, p] += std[p] * (k - c)
+        out[key] = W
+        bias = prefix + "net.0.bias"
+        out[bias] = out[bias] + (1 - mu[p]) * c + mu[p] * k
+        out[norm + ".mean"], out[norm + ".var"] = mu, var
+    return out

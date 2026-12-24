@@ -12,23 +12,23 @@ import torch
 import warp as wp
 
 from blinkmimic.box_carry import STAGES, task_motion, task_robot
-from blinkmimic.carry_camera import CarryCamera, HEIGHT, MOUNT_POS, NEAR, WIDTH, camera_rays, clean_depth
+from blinkmimic.carry_camera import CarryCamera, HEIGHT, MOUNT_POS, NEAR, SENSOR_NEAR, WIDTH, camera_rays, clean_depth
 from blinkmimic.dr import XiLayout
 from blinkmimic.env import TrackingSim, make_sim
 from blinkmimic.kinematics import Kinematics
 from blinkmimic.mdp import MDP
 from blinkmimic.mirror import Mirror
+from blinkmimic.rotations import so3_exp
 
 
-def check(mirrored=False):
-    robot = task_robot("g1", "box_carry")
+def check(mirrored=False, *, deploy=False, dev="cuda:0"):
+    robot = task_robot("g1", "box_carry", dr_profile="deploy_v1" if deploy else "base")
     root = Path(robot.motion_dir)
     with (root / "manifest.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     selected = [next(r.copy() for r in rows if r["stage"] == stage and r["split"] == "train") for stage in STAGES]
     for row in selected:
         row["clip_npz"] = str(root / row["clip_npz"])
-    dev = "cuda:0"
     kin = Kinematics(robot, dev)
     with tempfile.TemporaryDirectory() as tmp:
         with (Path(tmp) / "manifest.csv").open("w") as stream:
@@ -36,18 +36,30 @@ def check(mirrored=False):
             writer.writeheader()
             writer.writerows(selected)
         motion = task_motion("box_carry", tmp, robot, kin, dev)
-    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim)
-    env = TrackingSim(make_sim(robot), 15, robot, motion, mdp, dev, eval_mode=True)
+    layout = XiLayout(robot, dev)
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, xi_slices=layout.slices)
+    env = TrackingSim(make_sim(robot), 15, robot, motion, mdp, dev, eval_mode=True, randomize=deploy)
     ids = torch.arange(15, device=dev)
     frames = torch.stack((motion.clip_start, motion.clip_start + motion.clip_len // 2, motion.clip_end), -1).flatten()
+    if deploy:
+        torch.manual_seed(42)
     env.reset(ids, frames)
     subset = ids[::2]
     for selected, full in zip(env.state(subset), env.state()):
         torch.testing.assert_close(selected, full[subset])
-    camera = CarryCamera(env)
+    camera = CarryCamera(env, render_reset_subset=deploy)
+    if deploy:
+        # Alternate both extremes within each stage and in the subset render.
+        t = torch.linspace(-1, 1, env.N, device=dev)
+        dx = torch.where(ids % 2 == 0, -.015, .015)
+        dp = torch.stack((dx, .006*t, .004*t.flip(0)), -1)
+        delta = so3_exp(torch.stack((.015*t, .012*t.flip(0), .01 + .02*t), -1))
+        camera._set_extrinsics(slice(None), dp, delta)
     if mirrored:
-        camera.prepare_mirror(Mirror(robot, XiLayout(robot, dev).slices, dev))
+        camera.prepare_mirror(Mirror(robot, layout.slices, dev, layout.link_bodies))
     gpu = camera.raw(mirrored=mirrored).clamp(max=2)
+    if deploy:
+        assert not (gpu < SENSOR_NEAR).any(), gpu.min()
     torch.testing.assert_close(camera.raw(ids[::2], mirrored=mirrored).clamp(max=2), gpu[::2])
     meters, targets = camera.raw(mirrored=mirrored, with_targets=True)
     subset_meters, subset_targets = camera.raw(ids[::2], mirrored=mirrored, with_targets=True)
@@ -58,24 +70,54 @@ def check(mirrored=False):
     torch.testing.assert_close(subset_targets.table_visible, targets.table_visible[::2])
     assert targets.visible.any() and not targets.visible[9:].any()
     assert not targets.foreground[9:].any()
+    if deploy:
+        assert (camera.cam_offset != camera.mount_pos).any()
+        indices = ids[[12, 4, 1]]
+        part, labels = camera.raw(indices, mirrored=mirrored, with_targets=True)
+        assert camera.subsets
+        torch.testing.assert_close(part, meters[indices], atol=0, rtol=0)
+        for field in ("visible", "foreground", "ankle_height", "table_visible"):
+            torch.testing.assert_close(getattr(labels, field), getattr(targets, field)[indices], atol=0, rtol=0)
     if mirrored:
+        # The reflected-ray path uses the original mount on a reflected scene.
+        # Compare at that same mount, independent of the mirrored-jitter FK check below.
+        reference = gpu
+        if deploy:
+            camera.mirror_cam_offset.copy_(camera.cam_offset)
+            camera.mirror_cam_rot.copy_(camera.cam_rot)
+            reference = camera.raw(mirrored=True).clamp(max=2)
+            camera._set_extrinsics(slice(None), dp, delta)
         camera.fast_mirror = True
-        fast = camera.raw(mirrored=True).clamp(max=2)
-        difference = (gpu-fast).abs()
-        print(f"shared-BVH vs actual mirrored FK, max {difference.max().item():.6g} m, "
+        fast, fast_labels = camera.raw(mirrored=True, with_targets=True)
+        if deploy:
+            assert not (fast < SENSOR_NEAR).any(), fast.min()
+        selected = ids[::3]
+        part, labels = camera.raw(selected, mirrored=True, with_targets=True)
+        torch.testing.assert_close(part, fast[selected], atol=0, rtol=0)
+        assert torch.equal(labels.visible, fast_labels.visible[selected])
+        difference = (reference - fast.clamp(max=2)).abs()
+        print(f"shared-BVH vs mirrored FK at matching mounts, max {difference.max().item():.6g} m, "
               f"p99 {difference.quantile(.99).item():.6g} m")
     model = env.sim.mj_model
     data = mujoco.MjData(model)
     rays, rotation = camera_rays()
+    offsets = (camera.mirror_cam_offset if mirrored else camera.cam_offset).cpu().numpy()
+    rotations = (camera.mirror_cam_rot if mirrored else camera.cam_rot).cpu().numpy()
     groups = np.array([1, 1, 1, 0, 0, 0], np.uint8)
     qpos = env.sim.data.qpos.cpu().numpy()
     mocap_pos = env.sim.data.mocap_pos.cpu().numpy()
-    sizes = env.sim.model.geom_size[:, env.box_geom].cpu().numpy()
+    mocap_quat = env.sim.data.mocap_quat.cpu().numpy()
+    geoms = [env.box_geom, *getattr(env, "clutter_geoms", [])]
+    sizes = env.sim.model.geom_size[:, geoms].cpu().numpy()
+    bounds = env.sim.model.geom_rbound[:, geoms].cpu().numpy()
+    aabbs = env.sim.model.geom_aabb[:, geoms].cpu().numpy().reshape(env.N, len(geoms), 6)
+    hit_props = set()
     all_errors, near_hits, box_pixels, masks = [], 0, [], []
     table_masks = []
     for i in range(15):
         data.qpos[:] = qpos[i]
         data.mocap_pos[:] = mocap_pos[i]
+        data.mocap_quat[:] = mocap_quat[i]
         if mirrored:
             origin = env.scene.env_origins[i].cpu().numpy()
             for entity in (env.robot, env.box):
@@ -99,19 +141,27 @@ def check(mirrored=False):
                 data.qpos[joints[j]] = sign * qpos[i, joints[robot.joint_names.index(other)]]
             data.mocap_pos[:, 1] = 2 * origin[1] - data.mocap_pos[:, 1]
             data.mocap_quat[:, 1::2] *= -1
-        model.geom_size[env.box_geom] = sizes[i]
-        model.geom_rbound[env.box_geom] = np.linalg.norm(sizes[i])
-        model.geom_aabb[env.box_geom, 3:] = sizes[i]
+        model.geom_size[geoms] = sizes[i]
+        model.geom_rbound[geoms] = bounds[i]
+        model.geom_aabb[geoms] = aabbs[i]
         mujoco.mj_forward(model, data)
         torso_rot = data.xmat[camera.torso].reshape(3, 3)
-        origin = data.xpos[camera.torso] + torso_rot @ MOUNT_POS
+        if deploy:
+            rotation = rotations[i]
+        origin = data.xpos[camera.torso] + torso_rot @ (offsets[i] if deploy else MOUNT_POS)
         directions = np.ascontiguousarray(rays @ (torso_rot @ rotation).T)
         geom = np.empty(len(rays), dtype=np.int32)
         dist = np.empty(len(rays))
         mujoco.mj_multiRay(model, data, origin, directions.ravel(), groups, True, -1, geom, dist, None, len(rays), 1e6)
-        close = np.flatnonzero((dist >= 0) & (dist <= NEAR))
+        near = min(.09, NEAR + 2. * max(0., MOUNT_POS[0] - float(offsets[i, 0]))) if deploy else NEAR
+        close = np.flatnonzero((dist >= 0) & (dist <= near))
         near_hits += len(close)
         for j in close:
+            if deploy:
+                hit = mujoco.mj_ray(model, data, origin + directions[j] * near, directions[j], groups, True, -1,
+                                    geom[j:j + 1])
+                dist[j] = near + hit if hit >= 0 else -1
+                continue
             for _ in range(24):
                 start = dist[j] + 1e-4
                 seg = mujoco.mj_ray(model, data, origin + directions[j] * start, directions[j], groups, True, -1,
@@ -119,15 +169,26 @@ def check(mirrored=False):
                 dist[j] = start + seg if seg >= 0 else -1
                 if dist[j] < 0 or dist[j] > NEAR:
                     break
+        if near > NEAR:
+            # Recast sub-range hits on the mount shell, leaving other close objects intact.
+            shell = (dist >= 0) & (dist * rays[:, 0] < SENSOR_NEAR) & (model.geom_bodyid[geom] == camera.torso)
+            for j in np.flatnonzero(shell):
+                hit = mujoco.mj_ray(model, data, origin + directions[j] * near, directions[j], groups, True,
+                                    camera.torso, geom[j:j + 1])
+                dist[j] = near + hit if hit >= 0 else -1
         optical_depth = np.where(dist >= 0, dist * rays[:, 0], 1e6)
         in_range = (optical_depth >= .12) & (optical_depth <= 2)
+        if deploy:
+            hit_props.update(set(geom[in_range]) & set(env.clutter_geoms))
         masks.append(((geom == env.box_geom) & in_range).reshape(HEIGHT, WIDTH))
         table_masks.append(((geom == camera.table_geom) & in_range).reshape(HEIGHT, WIDTH))
         cpu = optical_depth.clip(0, 2).reshape(HEIGHT, WIDTH)
         all_errors.append(np.abs(gpu[i].cpu().numpy() - cpu))
         box_pixels.append(int((geom == env.box_geom).sum()))
+    if deploy:
+        assert hit_props.intersection(env.clutter_geoms[::2]) and hit_props.intersection(env.clutter_geoms[1::2])
     errors = np.stack(all_errors)
-    print(f"GPU/CPU {errors.size} pixels, near hits {near_hits}, p99 {np.quantile(errors, .99):.6g} m, "
+    print(f"Warp {dev}/MuJoCo deploy={deploy} mirrored={mirrored} {errors.size} pixels, near hits {near_hits}, p99 {np.quantile(errors, .99):.6g} m, "
           f"max {errors.max():.6g} m, box counts {box_pixels}")
     assert near_hits > 0 and max(box_pixels) > 0 and np.quantile(errors, .999) < .001 and errors.max() < .02
     expected_mask = (clean_depth(torch.tensor(np.stack(masks), device=dev, dtype=torch.float32) * 2) * 255).round()
@@ -138,8 +199,7 @@ def check(mirrored=False):
 
 
 @torch.no_grad()
-def check_deduplicated():
-    dev = "cuda:0"
+def check_deduplicated(dev="cuda:0"):
     robot = task_robot("g1", "box_carry")
     kin, layout = Kinematics(robot, dev), XiLayout(robot, dev)
     motion = task_motion("box_carry", None, robot, kin, dev)
@@ -218,9 +278,11 @@ def check_deduplicated():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--dedup", action="store_true", help="validate deduplicated depths over the full carry library")
     args = parser.parse_args()
-    check()
-    check(mirrored=True)
+    for deploy in (False, True):
+        for mirrored in (False, True):
+            check(mirrored, deploy=deploy, dev=args.device)
     if args.dedup:
-        check_deduplicated()
+        check_deduplicated(args.device)

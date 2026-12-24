@@ -11,7 +11,7 @@ import torch
 
 from .kinematics import Kinematics
 from .robot import MotionArrays, RobotSpec
-from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
+from .rotations import causal_clip_yaw_mat, mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
@@ -65,6 +65,10 @@ class MotionLib:
         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
         self.q, self.qd = cat(jq), cat(jqd)
+        if self.object_state:
+            # Scan clips in parallel on CPU. Right padding cannot affect a valid prefix.
+            headings = causal_clip_yaw_mat(torch.nn.utils.rnn.pad_sequence(root_R))
+            self.causal_yaw = cat([headings[:n, i] for i, n in enumerate(lens)])
         with torch.no_grad():
             bp, bR, bv, bw = [], [], [], []
             for s in range(0, self.num_frames, 65536):

@@ -8,6 +8,11 @@ reference-motion states drawn by return-based bin sampling (SuperMimic paper App
 
 from __future__ import annotations
 
+import hashlib
+import math
+import random
+
+import numpy as np
 import torch
 import mujoco_warp as mjwarp
 import warp as wp
@@ -20,14 +25,14 @@ from mjlab.terrains import TerrainEntityCfg
 
 from .box_carry import BOX_MASS, PARK_POSITION, STAGES, mask_box_state, scene_entities
 from .carry_reset import (
-    CarryResetNoise, apply_stage_reset_floor, clamp_stage_reset_probs, manipulation_bin_prior,
-    stage_floor_targets, student_stage_bounds,
+    CarryResetNoise, apply_stage_reset_floor, capped_softmax, clamp_stage_reset_probs, manipulation_bin_prior,
+    student_stage_bounds, teacher_stage_bounds, apply_subgroup_reset_floor,
 )
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec
-from .rotations import mat_to_quat, quat_to_mat, so3_exp
+from .rotations import mat_to_quat, quat_to_mat, so3_exp, yaw_mat
 from .sensing import ObsPipeline
 
 
@@ -65,10 +70,10 @@ DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
-def make_scene_cfg(robot: RobotSpec, num_envs: int, object_state: bool = False) -> SceneCfg:
+def make_scene_cfg(robot: RobotSpec, num_envs: int, object_state: bool = False, clutter_count: int = 0) -> SceneCfg:
     entities = {"robot": robot.robot_cfg()}
     if object_state:
-        entities.update(scene_entities())
+        entities.update(scene_entities(clutter_count=clutter_count))
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
@@ -109,19 +114,126 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
     return torch.where(cnt > 0, old * stat + (1 - old) * sums / cnt.clamp(min=1), stat)
 
 
+class CommonDisturbanceSchedule:
+    """One independent event stream per clip. Times are zero-based 20 ms transitions."""
+
+    @staticmethod
+    def stream_names(clips, stream_ids=None):
+        if stream_ids is not None:
+            if len(stream_ids) != len(clips):
+                raise ValueError("expected one stream ID per world")
+            return list(stream_ids)
+        seen, names = {}, []
+        for clip in clips:
+            repeat = seen.get(clip, 0)
+            names.append(f"{clip}#r{repeat}" if repeat else clip)
+            seen[clip] = repeat + 1
+        return names
+
+    def __init__(self, clip_ids, lengths, seed, dr, device="cpu"):
+        self.stream_ids = list(clip_ids)
+        # Store only event starts. A sentinel after clip end makes padded steps inert.
+        self.world = torch.arange(len(clip_ids), device=device)
+        self.steps = torch.as_tensor(lengths, device=device) - 1
+        self.seed = seed
+        for kind, bounds in (("push", dr.push_interval_s), ("force", dr.force_interval_s)):
+            if bounds is None:
+                continue
+            streams = []
+            for clip, length in zip(clip_ids, lengths, strict=True):
+                key = hashlib.sha256(f"{seed}/{clip}/{kind}".encode()).digest()
+                rng = np.random.default_rng(int.from_bytes(key[:16], "little"))
+                events = []
+                step = -1
+                while step < length - 1:
+                    interval = rng.uniform(*bounds)
+                    step += max(1, math.ceil(interval / CONTROL_DT))
+                    if kind == "push":
+                        values = rng.uniform(-1, 1, 6)
+                    else:
+                        values = (rng.uniform(*dr.force_duration_s), *rng.uniform(-math.pi, math.pi, 2))
+                    events.append((step, interval, *values))
+                streams.append(events)
+            table = np.zeros((len(streams), max(map(len, streams)), len(streams[0][0])), dtype=np.float32)
+            for i, events in enumerate(streams):
+                table[i, :len(events)] = events
+            setattr(self, kind, torch.as_tensor(table, device=device))
+            setattr(self, kind + "_index", torch.zeros_like(self.world))
+
+    def advance(self, kind, phys_step):
+        table = getattr(self, kind)
+        index = getattr(self, kind + "_index")
+        event = table[self.world, index]
+        due = (phys_step == event[:, 0]) & (phys_step < self.steps)
+        index.add_(due)
+        return due, table[self.world, index, 1], event[:, 2:]
+
+
+class EvalDisturbanceAudit:
+    """Hash raw per-world samples, and only the world-frame kicks actually applied."""
+
+    def __init__(self, env):
+        self.n = env.N
+        fields = dict(xi=env.xi, friction=env.layout.get(env.xi, "friction"), push_timer=env.push_timer)
+        if env.force_enabled:
+            fields["force_timer"] = env.force_timer
+        if env.object_state:
+            model = env.sim.model
+            fields.update(box_mass=model.body_mass[:, env.box_body], box_friction=model.geom_friction[:, env.box_geom, 0])
+        self.initial = {}
+        for name, tensor in fields.items():
+            rows = tensor.detach().cpu().contiguous().numpy().reshape(-1, *tensor.shape[1:])
+            self.initial[name] = [hashlib.sha256(row.tobytes()).hexdigest() for row in rows]
+            if len(rows) == 1:
+                self.initial[name] *= self.n
+        self.kicks = []
+
+    def summary(self):
+        counts, first = [0] * self.n, [None] * self.n
+        digests = [hashlib.sha256() for _ in counts]
+        if self.kicks:
+            mask, vectors = map(torch.stack, zip(*self.kicks))
+            indices = mask.nonzero()
+            applied = vectors[indices[:, 0], indices[:, 1]].cpu().numpy()
+            for (step, world), vector in zip(indices.tolist(), applied):
+                if not counts[world]:
+                    first[world] = step
+                counts[world] += 1
+                digests[world].update(vector.tobytes())
+        return dict(initial_dr_sha256=self.initial, kick_count=counts, first_kick_step=first,
+                    kick_vec_sha256=[d.hexdigest() for d in digests])
+
+
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
-                 carry_reset: bool = False, compile_reset: bool = False, student_curriculum: bool = False):  # fmt: skip
+                 carry_reset: bool = False, compile_reset: bool = False, student_curriculum: bool = False,
+                 clutter_count: int | None = None, clutter_enabled: bool | None = None,
+                 approach_start_boost: float = 0., loaded05_start_boost: float = 0.,
+                 eval_box_mass_range=None, common_disturbances=False, reset_soft_bin_cap: float = 0.0,
+                 teacher_stage04_cap=0., teacher_loaded05_floor=0., contact_fail_reset_share=0.):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
+        if not eval_mode and (eval_box_mass_range is not None or common_disturbances):
+            raise ValueError("evaluation overrides require eval_mode")
+        if reset_soft_bin_cap != 0. and not 1. / motion.num_bins <= reset_soft_bin_cap <= 1.:
+            raise ValueError("reset_soft_bin_cap must be zero or between 1 / num_bins and 1")
+        self.reset_soft_bin_cap = float(reset_soft_bin_cap)
+        self.eval_box_mass_range = eval_box_mass_range
+        self.common_schedule = self.disturbance_audit = None
+        self.substep_probe = None
         self.device = device
         self.object_state = motion.object_state
-        self.scene = Scene(make_scene_cfg(robot, num_envs, self.object_state), device=device)
+        self.approach_start_boost = approach_start_boost
+        self.loaded05_start_boost = loaded05_start_boost
+        self.randomize = (not eval_mode) if randomize is None else randomize
+        self.clutter_count = (robot.dr.clutter_count if clutter_count is None else clutter_count) if self.object_state else 0
+        self.clutter_enabled = (self.randomize if clutter_enabled is None else bool(clutter_enabled)) and self.clutter_count > 0
+        self.scene = Scene(make_scene_cfg(robot, num_envs, self.object_state, clutter_count=self.clutter_count), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
@@ -131,7 +243,6 @@ class TrackingSim:
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
         self.eval_mode = eval_mode
-        self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
         dev = self.device
@@ -149,11 +260,37 @@ class TrackingSim:
             self.box_geom = int(self.box.indexing.geom_ids[0])
             self.box_body = int(self.box.indexing.body_ids[0])
             self.table_mocap = [self.scene[name].indexing.mocap_id for name in ("table1", "table2")]
-            self.sim.expand_model_fields(("geom_size", "geom_rbound", "geom_aabb", "body_inertia"))
+            self.table_geoms = [int(self.scene[name].indexing.geom_ids[0]) for name in ("table1", "table2")]
+            # The randomizer already expands mass, CoM and friction for deployment.
+            fields = ("geom_size", "geom_rbound", "geom_aabb")
+            if self.randomizer.recompute != RecomputeLevel.set_const:
+                fields += ("body_inertia",)
+                if eval_box_mass_range is not None:
+                    fields += ("body_mass",)
+            self.sim.expand_model_fields(fields)
             self.box_park = torch.tensor(PARK_POSITION, device=dev)
             self.table_park = torch.tensor((PARK_POSITION[0], PARK_POSITION[1], -5.0), device=dev)
+        if self.clutter_count > 0:
+            props = [self.scene[f"clutter_{i}"].indexing for i in range(self.clutter_count)]
+            self.clutter_mocap = [prop.mocap_id for prop in props]
+            self.clutter_geoms = [int(prop.geom_ids[0]) for prop in props]
+            self.clutter_is_cyl = [i % 2 == 1 for i in range(self.clutter_count)]
+            self._prop_mocap = torch.tensor(self.clutter_mocap, device=dev)
+            self._prop_geoms = torch.tensor(self.clutter_geoms, device=dev)
+            self._prop_cyl = torch.tensor(self.clutter_is_cyl, device=dev)
+            self._prop_zone = torch.arange(self.clutter_count, device=dev) % 3
+            self._identity = torch.tensor((1., 0., 0., 0.), device=dev)
+            # Background, box-adjacent and corridor ranges for hx, hy, hz and cylinder radius.
+            self._prop_ranges = torch.tensor([
+                [[.06, .18], [.18, .55], [.35, .75], [.08, .22]],
+                [[.06, .16], [.06, .18], [.10, .48], [.06, .15]],
+                [[.06, .18], [.06, .20], [.08, .40], [.06, .16]],
+            ], device=dev)[self._prop_zone]
         self.carry_reset_noise = None
         self.student_curriculum = False
+        self.teacher_stage04_cap = teacher_stage04_cap
+        self.teacher_loaded05_floor = teacher_loaded05_floor
+        self.contact_fail_reset_share = contact_fail_reset_share
         self.base_stage_floor = None
         self.student_stage_floor = None
         self.student_stage_cap = None
@@ -164,7 +301,15 @@ class TrackingSim:
         if carry_reset and self.object_state and not eval_mode:
             self.bin_stage = motion.clip_stage[motion.bin_clip]
             self.stage_counts = torch.bincount(self.bin_stage, minlength=len(STAGES))
-            self.base_stage_floor = stage_floor_targets(self.stage_counts)
+            self.base_stage_floor, self.teacher_cap = teacher_stage_bounds(self.stage_counts, teacher_stage04_cap or None)
+            if teacher_loaded05_floor:
+                clips = motion.bin_clip
+                ids = torch.where(motion.is_recovery_stage[clips], 2, motion.scenes[clips, 0].long())
+                self.bin_subgroup = torch.where(self.bin_stage == 4, ids, -1)
+                self.subgroup_counts = torch.bincount(self.bin_subgroup + 1, minlength=4)[1:]
+                self.subgroup_floor = self.base_stage_floor.new_tensor([0., teacher_loaded05_floor, 0.])
+                self.base_stage_floor[4] = self.base_stage_floor[4].maximum(
+                    self.subgroup_floor[1] * (self.subgroup_counts[1] > 0))
             self.student_stage_floor, self.student_stage_cap = student_stage_bounds(self.stage_counts)
             self.student_bin_prior = manipulation_bin_prior(motion)
             self.set_student_curriculum(student_curriculum)
@@ -180,9 +325,23 @@ class TrackingSim:
             adr = lambda name: int(m.sensor_adr[m.sensor(f"robot/{name}").id])  # noqa: E731
             self._gyro_adr, self._accel_adr = adr(robot.sensing.imu.gyro_sensor), adr(robot.sensing.imu.accel_sensor)
         self.push_timer = torch.zeros(self.N, device=dev)
-        self.push_enabled = robot.dr.push_interval_s is not None and self.randomize
+        self.push_enabled = robot.dr.push_interval_s is not None and (self.randomize or common_disturbances)
         if self.push_enabled:
             self.push_timer.uniform_(*robot.dr.push_interval_s)
+            self.push_limit = torch.tensor(robot.dr.push_velocity, device=dev)
+        self.delayed_action = self.randomize and robot.dr.action_delay_substeps > 0
+        if robot.dr.action_delay_substeps:
+            if robot.dr.action_delay_substeps > DECIMATION:
+                raise ValueError("action delay exceeds one control step")
+            self.action_lag = torch.zeros(self.N, dtype=torch.long, device=dev)
+            self.target_prev = self.default_q.expand(self.N, -1).clone()
+        self.force_enabled = (self.randomize or common_disturbances) and robot.dr.force_interval_s is not None
+        if self.force_enabled:
+            self.torso_body = int(self.robot.indexing.body_ids[self.robot.body_names.index("torso_link")])
+            self.force_timer = torch.zeros_like(self.push_timer)
+            self.force_remaining = torch.zeros_like(self.push_timer)
+            self.torso_force = torch.zeros(self.N, 3, device=dev)
+            self.box_force = torch.zeros_like(self.torso_force)
 
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
@@ -194,6 +353,10 @@ class TrackingSim:
         bin_max = mdp.step_reward_limit(motion.bin_start)
         self.G_max = bin_max / (1 - gamma)
         self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
+        self.bin_contact_fail = torch.zeros_like(self.bin_G)
+        self.grip_acquired = torch.zeros_like(self.ep_step, dtype=torch.bool)
+        self.grip_both = torch.zeros_like(self.grip_acquired)
+        self.grip_streak = torch.zeros_like(self.ep_step)
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         # InstantTrack: share of resets sent one bin before recent failure points (per-bin termination rate)
         self.fail_reset = fail_reset
@@ -249,11 +412,89 @@ class TrackingSim:
         model.geom_rbound[env_ids, self.box_geom] = half.norm(dim=-1)
         model.geom_aabb[env_ids, self.box_geom] = torch.stack((torch.zeros_like(half), half), -2)
         squared = half.square()
-        model.body_inertia[env_ids, self.box_body] = (BOX_MASS / 3) * (squared.sum(-1, keepdim=True) - squared)
+        c, sl = self.spec.dr, self.layout.slices
+        mass = BOX_MASS
+
+        def sample(bounds, nominal):
+            return torch.where(present, torch.empty_like(half[:, :1]).uniform_(*bounds), nominal)
+
+        mass_range = self.eval_box_mass_range or (c.box_mass_range if self.randomize else None)
+        if mass_range is not None:
+            mass = sample(mass_range, BOX_MASS)
+            model.body_mass[env_ids, self.box_body] = mass[:, 0]
+            if "box_mass" in sl:
+                self.xi[env_ids, sl["box_mass"]] = mass
+        if self.randomize:
+            if c.box_com_frac:
+                frac = torch.where(present, torch.empty_like(half).uniform_(-c.box_com_frac, c.box_com_frac), 0.)
+                model.body_ipos[env_ids, self.box_body] = frac * half
+                self.xi[env_ids, sl["box_com"]] = frac
+            for key, bounds, geoms in (("box_friction", c.box_friction_range, (self.box_geom,)),
+                                       ("table_friction", c.table_friction_range, self.table_geoms)):
+                if bounds is not None:
+                    friction = sample(bounds, 1.)
+                    for geom in geoms:
+                        model.geom_friction[env_ids, geom, 0] = friction[:, 0]
+                    self.xi[env_ids, sl[key]] = friction
+        model.body_inertia[env_ids, self.box_body] = (mass / 3) * (squared.sum(-1, keepdim=True) - squared)
         tables = torch.where(present.unsqueeze(-1), scene[:, 4:].unflatten(-1, (2, 3)), self.table_park)
         for i, mocap in enumerate(self.table_mocap):
             self.sim.data.mocap_pos[env_ids, mocap] = tables[:, i] + origin
-        self.sim.recompute_constants(RecomputeLevel.set_const_0)
+
+    def _reset_clutter(self, env_ids, frames, robot_pos, robot_rot, box_state):
+        """Place all slots in parallel, rejecting intersections with the approach corridor."""
+        data, model = self.sim.data, self.sim.model
+        rows = env_ids[:, None]
+        origin = self.scene.env_origins[env_ids, None]
+        if not self.clutter_enabled:
+            data.mocap_pos[rows, self._prop_mocap] = self.table_park + origin
+            data.mocap_quat[rows, self._prop_mocap] = self._identity
+            return
+
+        scene = self.motion.scene(frames)
+        present = scene[:, :1].bool()
+        box_r = torch.hypot(scene[:, 1:2], scene[:, 2:3])
+        a, b = robot_pos[:, None, :2], box_state[0][:, None, :2]
+        ab = b - a
+        heading = yaw_mat(robot_rot)
+        fwd, left = heading[:, None, :2, 0], heading[:, None, :2, 1]
+        bx, by = (ab * fwd).sum(-1), (ab * left).sum(-1)
+
+        shape = (len(env_ids), self.clutter_count)
+        lo, hi = self._prop_ranges.unbind(-1)
+        dims = torch.lerp(lo, hi, torch.rand(*shape, 4, device=self.device))
+        hx, hy, hz, radius = dims.unbind(-1)
+        active, sign, behind, u, v, angle = torch.rand(6, *shape, device=self.device).unbind()
+        side = torch.where(sign < .5, 1., -1.)
+        near_x = torch.where(behind < .5, bx + .42 + .38*u, bx - .15 + .60*u)
+        near_y = torch.where(behind < .5, by - .55 + 1.10*v, by + side * (.42 + .43*v))
+        mid_x = torch.where(present, near_x.clamp(.45, 1.85), .65 + .90*u)
+        mid_y = torch.where(present, near_y, side * (.42 + .48*v))
+        zone = self._prop_zone
+        x = torch.where(zone == 0, 1.15 + .70*u, torch.where(zone == 1, mid_x, .45 + 1.10*u))
+        y = torch.where(zone == 0, -.85 + 1.70*v, torch.where(zone == 1, mid_y, side * (.48 + .47*v)))
+        center = a + x[..., None] * fwd + y[..., None] * left
+        cyl = self._prop_cyl
+        r = torch.where(cyl, radius, torch.hypot(hx, hy))
+        t = (((center - a) * ab).sum(-1) / ab.square().sum(-1).clamp_min(1e-6)).clamp(0., 1.)
+        nearest = a + t[..., None] * ab
+        keep = (active < .65) & ((center - a).norm(dim=-1) >= r + .40)
+        keep &= ~present | (((center - b).norm(dim=-1) >= r + box_r + .25)
+                            & ((center - nearest).norm(dim=-1) >= r + box_r + .10))
+
+        half_yaw = (angle - .5) * torch.pi
+        zero = torch.zeros_like(radius)
+        quat = torch.stack((half_yaw.cos(), zero, zero, half_yaw.sin()), -1)
+        pos = torch.cat((center, hz[..., None]), -1)
+        data.mocap_pos[rows, self._prop_mocap] = torch.where(keep[..., None], pos, self.table_park) + origin
+        data.mocap_quat[rows, self._prop_mocap] = torch.where(keep[..., None], quat, self._identity)
+        # Cylinder size encodes (radius, half-height, 0), its AABB uses XYZ extents.
+        box_size = dims[..., :3]
+        size = torch.where(cyl[:, None], torch.stack((radius, hz, zero), -1), box_size)
+        half = torch.where(cyl[:, None], torch.stack((radius, radius, hz), -1), box_size)
+        model.geom_size[rows, self._prop_geoms] = size
+        model.geom_rbound[rows, self._prop_geoms] = torch.where(cyl, torch.hypot(radius, hz), box_size.norm(dim=-1))
+        model.geom_aabb[rows, self._prop_geoms] = torch.stack((torch.zeros_like(half), half), -2)
 
     # ------------------------------------------------------------------ reset
     def set_student_curriculum(self, enabled: bool):
@@ -266,14 +507,33 @@ class TrackingSim:
             self.bin_prior = self.student_bin_prior
         else:
             self.stage_reset_floor = self.base_stage_floor
-            self.stage_reset_cap = None
+            self.stage_reset_cap = self.teacher_cap if getattr(self, "teacher_stage04_cap", 0.) else None
             self.bin_prior = None
+
+    def record_teacher_contact(self, out, active, loaded):
+        """Record the first three-step failure per episode separately from return statistics."""
+        step = out["ep_step"]
+        keep = step > 0
+        acquired = keep & self.grip_acquired
+        prev = keep & self.grip_both
+        streak = torch.where(acquired, self.grip_streak, 0)
+        out.update(acquired_0=acquired, both_0=prev, streak_0=streak)
+        wrists = out["contact"][:, 2:]
+        both = wrists.all(-1)
+        self.grip_acquired.copy_(acquired | (active & both & prev & (~loaded | (step < 5))))
+        self.grip_both.copy_(active & both)
+        bad = active & acquired & torch.where(loaded, ~both, ~wrists.any(-1))
+        self.grip_streak.copy_(torch.where(streak >= 3, 3, torch.where(bad, streak + 1, 0)))
+        bins = self.motion.frame_bin[out["f"]]
+        self.bin_contact_fail.index_add_(0, bins, (bad & (streak == 2)).float())
 
     def reset_probabilities(self, gate: torch.Tensor | None = None) -> torch.Tensor:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        cap = getattr(self, "reset_soft_bin_cap", 0.0)
+        soft = (capped_softmax(-25.0 * self.bin_G / self.G_max, cap) if cap > 0
+                else torch.softmax(-25.0 * self.bin_G / self.G_max, 0))
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
         else:
@@ -290,19 +550,45 @@ class TrackingSim:
         if self.bin_prior is not None:
             weighted = probs * self.bin_prior
             probs = weighted / weighted.sum().clamp_min(1e-12)
+        share = getattr(self, "contact_fail_reset_share", 0.)
+        if share:
+            mass = self.bin_contact_fail.sum()
+            contact = self.bin_contact_fail / mass.clamp_min(1.)
+            probs = torch.where(mass > 0, (1 - share) * probs + share * contact, probs)
         if self.stage_reset_cap is not None and self.stage_reset_floor is not None:
             probs = clamp_stage_reset_probs(probs, self.bin_stage, self.stage_counts,
                                             self.stage_reset_floor, self.stage_reset_cap)
         elif self.stage_reset_floor is not None:
             probs = apply_stage_reset_floor(probs, self.bin_stage, self.stage_counts, self.stage_reset_floor)
+        if getattr(self, "teacher_loaded05_floor", 0.) and not self.student_curriculum:
+            probs = apply_subgroup_reset_floor(probs, self.bin_subgroup, self.subgroup_counts, self.subgroup_floor)
         return probs
 
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.motion
         bins = torch.multinomial(self.reset_probabilities(gate), n, replacement=True)
         start = m.bin_start[bins]
-        end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])  # keep >= 1 step before the clip end
+        clip = m.bin_clip[bins]
+        end = torch.minimum(start + 50, m.clip_end[clip])  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
+        if self.object_state and self.approach_start_boost > 0:
+            # Retain the sampled clip (including box height). Split the boosted interval in half.
+            draw, offset = torch.rand(2, n, device=self.device).unbind(0)
+            boosted = (m.clip_stage[clip] == 0) & (draw < self.approach_start_boost)
+            first = m.clip_start[clip]
+            width = (m.clip_end[clip] - first).clamp_max(33)  # inclusive offsets 0..32
+            early = torch.where(draw < .5 * self.approach_start_boost, first, first + (offset * width).long())
+            f = torch.where(boosted, early, f)
+            bins = torch.where(boosted, m.frame_bin[f], bins)
+        if self.object_state and getattr(self, "loaded05_start_boost", 0.) > 0:
+            loaded05 = (m.clip_stage[clip] == 4) & ~m.is_recovery_stage[clip] & m.scenes[clip, 0].bool()
+            draw, offset = torch.rand(2, n, device=self.device).unbind(0)
+            boosted_l05 = loaded05 & (draw < self.loaded05_start_boost)
+            first = m.clip_start[clip]
+            width = (m.clip_end[clip] - first) // 2 + 1
+            early = torch.where(draw < .5 * self.loaded05_start_boost, first, first + (offset * width).long())
+            f = torch.where(boosted_l05, early, f)
+            bins = torch.where(boosted_l05, m.frame_bin[f], bins)
         return f, bins
 
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
@@ -344,8 +630,17 @@ class TrackingSim:
         self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
+        if c.action_delay_substeps:
+            self.target_prev[env_ids] = q
+        if self.force_enabled:
+            self.force_timer[env_ids] = torch.empty(n, device=dev).uniform_(*c.force_interval_s)
+            self.force_remaining.index_fill_(0, env_ids, 0.)
+            self.torso_force.index_fill_(0, env_ids, 0.)
+            self.box_force.index_fill_(0, env_ids, 0.)
         if self.object_state:
             self._reset_box(env_ids, frames, box_state)
+            if self.clutter_count > 0:
+                self._reset_clutter(env_ids, frames, p, R, box_state)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
@@ -353,6 +648,13 @@ class TrackingSim:
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
         self.randomizer.reset(self.xi, env_ids)  # after scene.reset, which would restore actuator defaults
+        level = self.randomizer.recompute if self.randomize else RecomputeLevel.none
+        if self.object_state:
+            level = max(level, RecomputeLevel.set_const_0)
+        if self.eval_box_mass_range is not None:
+            level = RecomputeLevel.set_const
+        if level > RecomputeLevel.none:
+            self.sim.recompute_constants(level)
         if self.object_state:
             self.a_prev[env_ids] = (q - self.default_q - self.xi[env_ids, 1:1 + self.J]) / self.alpha
         self.obs_fresh.index_fill_(0, env_ids, True)
@@ -480,19 +782,98 @@ class TrackingSim:
         self.obs_fresh[:] = False
         return self._obs
 
+    def reset_eval_disturbances(self, seed=0, *, frames=None, common_seed=None, stream_ids=None, schedule_lengths=None):
+        """Start a fresh evaluation round, including startup DR and the episode reset."""
+        if not self.eval_mode:
+            raise RuntimeError("reset_eval_disturbances requires eval_mode")
+        random.seed(seed)
+        np.random.seed(seed % 2**32)
+        torch.manual_seed(seed)
+        self.disturbance_audit = None
+        self.done_eval.zero_()
+        self.failed_eval.zero_()
+        self._obs = self._obs_state = None
+        self.xi.zero_()
+        self.randomizer.startup(self.xi)
+        self.push_timer.zero_()
+        if self.push_enabled:
+            self.push_timer.uniform_(*self.spec.dr.push_interval_s)
+        if frames is None:
+            frames = self.motion.clip_start[self.motion.clip_id[self.f]]
+        self.reset(torch.arange(self.N, device=self.device), frames.clone())
+        self.common_schedule = None
+        if common_seed is not None:
+            clips = self.motion.clip_id[frames]
+            names = [self.motion.names[i] for i in clips.tolist()]
+            self.common_schedule = CommonDisturbanceSchedule(
+                CommonDisturbanceSchedule.stream_names(names, stream_ids),
+                self.motion.clip_len[clips].tolist() if schedule_lengths is None else schedule_lengths,
+                common_seed, self.spec.dr, self.device)
+            if self.push_enabled:
+                self.push_timer.copy_(self.common_schedule.push[:, 0, 1])
+            if self.force_enabled:
+                self.force_timer.copy_(self.common_schedule.force[:, 0, 1])
+
+    def _disturbance_scale(self, ids=slice(None)):
+        if not self.object_state:
+            return torch.ones_like(self.push_timer[ids])
+        clip = self.motion.clip_id[self.f[ids]]
+        stage = self.motion.clip_stage[clip]
+        present = self.motion.scenes[clip, 0].bool()
+        return torch.where(present, torch.where((stage == 0) | (stage == 2), .30, .55), 1.)
+
     def _push(self, done: torch.Tensor) -> torch.Tensor:
-        """Root velocity kicks at random intervals (between steps, after s1 is recorded)."""
-        self.push_timer -= CONTROL_DT
-        due = (self.push_timer <= 0) & ~done
-        ids = due.nonzero(as_tuple=False).squeeze(-1)
-        if len(ids) > 0:
-            c = self.spec.dr
-            _, _, v, w, _, _ = self.state()[:6]
-            kick = torch.stack([torch.empty(len(ids), device=self.device).uniform_(-h, h) for h in c.push_velocity], -1)
-            vel = torch.cat((v[ids], w[ids]), -1) + kick
-            self.robot.write_root_link_velocity_to_sim(vel, env_ids=ids)
-            self.push_timer[ids] = torch.empty(len(ids), device=self.device).uniform_(*c.push_interval_s)
+        """Post-transition velocity impulse. Keep the batch fixed even when no kick is due."""
+        self.push_timer.sub_(CONTROL_DT)
+        if self.common_schedule is None:
+            due = (self.push_timer <= 0) & ~done
+            draw = torch.rand(self.N, 6, device=self.device).mul_(2).sub_(1)
+            interval = torch.empty_like(self.push_timer).uniform_(*self.spec.dr.push_interval_s)
+        else:
+            due, interval, draw = self.common_schedule.advance("push", self.ep_step)
+            self.last_kick = due
+        kick = draw * self.push_limit * self._disturbance_scale()[:, None]
+        if self.disturbance_audit is not None:
+            self.disturbance_audit.kicks.append((due, kick))
+        data, idx = self.sim.data, self.robot.indexing
+        # Free-joint angular velocity is stored in local coordinates.
+        quat = data.qpos[:, idx.free_joint_q_adr][:, 3:7]
+        delta = torch.cat((kick[:, :3], quat_apply_inverse(quat, kick[:, 3:])), -1)
+        old = data.qvel[:, idx.free_joint_v_adr]
+        data.qvel[:, idx.free_joint_v_adr] = torch.where(due[:, None], old + delta, old)
+        self.push_timer.copy_(torch.where(due, interval, self.push_timer))
         return due
+
+    def _external_force(self):
+        """Hold a constant horizontal force for a sampled number of control intervals."""
+        c = self.spec.dr
+        self.force_timer.sub_(CONTROL_DT)
+        if self.common_schedule is None:
+            start = self.force_timer <= 0
+            interval = torch.empty_like(self.force_timer).uniform_(*c.force_interval_s)
+            duration = torch.empty_like(self.force_remaining).uniform_(*c.force_duration_s)
+        else:
+            start, interval, values = self.common_schedule.advance("force", self.ep_step)
+            duration = values[:, 0]
+        self.force_timer.copy_(torch.where(start, interval, self.force_timer))
+        self.force_remaining.copy_(torch.where(start, duration, self.force_remaining))
+        active = self.force_remaining > 0
+        if self.common_schedule is not None:
+            active &= self.ep_step < self.common_schedule.steps
+        scale = self._disturbance_scale()
+        targets = ((self.torso_force, self.torso_body, scale * c.torso_force_n),)
+        if self.object_state:
+            present = self.motion.scenes[self.motion.clip_id[self.f], 0]
+            targets += ((self.box_force, self.box_body, scale * present * c.box_force_n),)
+        for i, (force, body, magnitude) in enumerate(targets):
+            angle = (torch.empty_like(scale).uniform_(-3.14159265, 3.14159265)
+                     if self.common_schedule is None else values[:, i + 1])
+            xy = torch.stack((angle.cos(), angle.sin()), -1) * magnitude[:, None]
+            force[:, :2].copy_(torch.where(start[:, None], xy, force[:, :2]))
+            force.mul_(active[:, None])
+            self.sim.data.xfrc_applied[:, body, :3] = force
+        self.force_remaining.sub_(CONTROL_DT).clamp_min_(0.)
+        return active
 
     # ------------------------------------------------------------------ step
     def step(self, a: torch.Tensor) -> dict:
@@ -503,8 +884,8 @@ class TrackingSim:
             return out
         return self.step_tail(out)
 
-    def step_core(self, a: torch.Tensor, *, score=None, force_truncate=None) -> dict:
-        """The step up to the episode ends: no host synchronization (pushes aside), so it can be captured in a CUDA
+    def step_core(self, a: torch.Tensor, *, score=None, force_truncate=None, stop_remaining=None) -> dict:
+        """The step up to the episode ends: no host synchronization, so it can be captured in a CUDA
         graph (train.py --collect_graph). The simulator wrapper rebinds f, ep_step and a_prev."""
         if self.pipe.stateful and self._obs is None:
             self.observe()
@@ -516,15 +897,24 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
-        self.robot.set_joint_position_target(target)
-        for _ in range(DECIMATION):
+        if self.force_enabled:
+            force_active = self._external_force()
+        if not self.delayed_action:
+            self.robot.set_joint_position_target(target)
+        for sub in range(DECIMATION):
+            if self.delayed_action:
+                self.robot.set_joint_position_target(torch.where((self.action_lag <= sub)[:, None], target, self.target_prev))
             self.scene.write_data_to_sim()
             self.sim.step()
+            if self.eval_mode and self.substep_probe is not None:
+                self.substep_probe()
             self.scene.update(PHYSICS_DT)
             if self.pipe.stateful:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
+        if self.delayed_action:
+            self.target_prev.copy_(target)
         S1 = self.state()
         f1 = f + 1
         if score is None:
@@ -533,7 +923,13 @@ class TrackingSim:
         else:
             r, term, terms = score(S1, f1, a, a_prev)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
-        timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        at_end = f1 >= clip_end
+        if stop_remaining is not None:
+            # Score against the last legal destination repeatedly. Keep the next source
+            # at end-1 so replay's f+1 convention never enters the following clip.
+            f1 = torch.where(at_end & (stop_remaining > 1), clip_end - 1, f1)
+            at_end = (at_end & (stop_remaining <= 1)) | (stop_remaining == 1)
+        timeout = at_end | (ep_step + 1 >= self.max_episode_steps)
         if force_truncate is not None:
             timeout = timeout | force_truncate
             term = term & ~force_truncate
@@ -546,6 +942,9 @@ class TrackingSim:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
             out["cut"] = done | self._push(done)
+        if self.force_enabled:
+            out["force_active"] = force_active
+            out["cut"] = out["cut"] | force_active
         # bookkeeping
         self.ep_disc_ret += (self.gamma ** ep_step.float()) * r
         self.ep_ret += r

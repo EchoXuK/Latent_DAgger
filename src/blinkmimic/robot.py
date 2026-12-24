@@ -70,6 +70,8 @@ class RobotSpec:
     @property
     def has_action_delay(self) -> bool:
         """Whether any actuator delays its command (then s_{t+1} also depends on a_{t-1})."""
+        if self.dr.action_delay_substeps > 0:
+            return True
         art = self.robot_cfg().articulation
         return art is not None and any(act.delay_max_lag > 0 for act in art.actuators)
 

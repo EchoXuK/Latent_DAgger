@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from .rotations import yaw_mat
+from .rotations import causal_clip_yaw_mat, continuous_clip_yaw_mat, yaw_mat
 
 if TYPE_CHECKING:
     from .motion import MotionLib
@@ -25,6 +25,10 @@ class CommandMode(IntEnum):
 def reference_modes(row, data, num_frames: int) -> np.ndarray:
     """Label one 50 Hz clip using its manifest and NPZ source-frame index."""
     stage = row["stage"]
+    if stage == "05_zero_stand":
+        flag = (row.get("has_box") or "").strip().lower()
+        has_box = flag in ("true", "1", "yes") if flag else "object_pos_w" in data
+        return np.full(num_frames, CommandMode.CARRY_MOVE if has_box else CommandMode.FREE_MOVE, dtype=np.uint8)
     if stage in ("04_locomotion", "05_stand_up"):
         return np.full(num_frames, CommandMode.FREE_MOVE, dtype=np.uint8)
     if stage == "02_carry_move":
@@ -101,7 +105,8 @@ class CommandLib:
     """Reference commands on the same device and global frame axis as the motion library."""
 
     @torch.no_grad()
-    def __init__(self, motion: MotionLib, mode_ids: torch.Tensor, *, cmd_dim: int = 7):
+    def __init__(self, motion: MotionLib, mode_ids: torch.Tensor, *, cmd_dim: int = 7,
+                 safe_yaw_cmd: bool = False, causal_yaw_cmd: bool = False):
         if cmd_dim not in (7, 10):
             raise ValueError(f"Unsupported cmd_dim={cmd_dim}; expected 7 or 10")
         self.cmd_dim = cmd_dim
@@ -134,7 +139,17 @@ class CommandLib:
             self._hold_prob, self._quant_prob = 0.60, 0.20
             self._long_hold, self._short_hold = (15, 76), (15, 36)
 
-        heading = yaw_mat(motion.root_R)[..., :2, :2]
+        if causal_yaw_cmd:
+            if not hasattr(motion, "causal_yaw"):
+                clips = motion.root_R.split(motion.clip_len.tolist())
+                motion.causal_yaw = torch.cat([causal_clip_yaw_mat(clip) for clip in clips])
+            self.causal_yaw = motion.causal_yaw
+            heading = self.causal_yaw[:, :2, :2]
+        elif safe_yaw_cmd:
+            clips = motion.root_R.split(motion.clip_len.tolist())
+            heading = torch.cat([continuous_clip_yaw_mat(clip) for clip in clips])[:, :2, :2]
+        else:
+            heading = yaw_mat(motion.root_R)[..., :2, :2]
         local_xy = (heading * motion.root_v[:, :2, None]).sum(dim=-2)
         local_velocity = torch.cat((local_xy, motion.root_w[:, 2:3]), dim=-1).cpu()
         self._has_box = None

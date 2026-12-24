@@ -3,6 +3,7 @@ import torch
 from torch.nn import functional as F
 
 from .mdp import unflatten_state
+from .networks import joint_wrist_loss
 from .tri_latent import BODY, privileged
 
 
@@ -32,6 +33,8 @@ def wrist_labels(buffer, motion, age, env, k):
     data = buffer.data
     cut = data["cut"][rows, envs]
     valid = torch.cat((torch.ones_like(cut[:, :1]), ~cut[:, :-1]), 1).cumprod(1).bool()
+    if "force_active" in data:
+        valid &= ~data["force_active"][rows, envs]
     continuous = (ages > 0) & ~data["cut"][prev, envs] & (data["ep_step"][rows, envs] > 0)
     real = data["contact"][rows, envs, 2:]
     previous = data["contact"][prev, envs, 2:]
@@ -168,11 +171,20 @@ class WristReplay:
         outputs = []
         for j in range(k):
             if fit.policy.causal_carry:
-                state, contact = fit.world_contact_step(state, actions[:, j], prev[:, j], xi[:, j], scene_aux)
+                state, contact = fit.step_carry_dynamics(
+                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, compiled=True)
             else:
-                state, contact, z = fit.world_step(state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j])
+                state, contact, z = fit.step_world_dynamics(
+                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j], compiled=True)
             outputs.append(contact[:, 2:])
-        aux = F.binary_cross_entropy_with_logits(torch.stack(outputs, 1), target, reduction="none")
+        if fit.world.joint_wrist_contact:
+            aux = joint_wrist_loss(torch.stack(outputs, 1), target)
+            # Joint CE already covers both wrists. Average their sampling weights once.
+            if base_weight.ndim:
+                base_weight = base_weight.mean(-1, keepdim=True)
+            extra_weight = extra_weight.mean(-1, keepdim=True)
+        else:
+            aux = F.binary_cross_entropy_with_logits(torch.stack(outputs, 1), target, reduction="none")
         feet = (base_bce[..., :2].sum(-1) * valid).sum()
         main_wrist = (base_bce[..., 2:] * base_weight).sum(-1) * valid * scene[:, :1]
         extra_wrist = (aux * extra_weight).sum(-1) * extra_valid * scene_aux[:, :1]

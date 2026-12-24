@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import torch
 from mjlab.entity import EntityCfg
 
 from .cmd_gen import CommandLib, reference_modes
+from .dr import DomainRandCfg
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec, get_robot
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, yaw_mat
@@ -20,12 +22,15 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MOTIONS = ROOT / "box_carry_three_stage_v2" / "augmented"
 CARRY_ASSET = ROOT / "data" / "g1_carry" / "g1_29dof.xml"
 STAGES = ("01_approach_lift", "02_carry_move", "03_lower_place", "04_locomotion", "05_stand_up")
+ZERO_STAND_STAGE = "05_zero_stand"
+STAGE_SLOT = {**{s: i for i, s in enumerate(STAGES)}, ZERO_STAND_STAGE: 4}
 CARRY_TERMINATION_BODIES = (
     "torso_link", "left_knee_link", "right_knee_link", "left_ankle_roll_link", "right_ankle_roll_link",
     "left_palm_link", "right_palm_link",
 )
 TABLE_HALF_SIZE = (0.2, 0.2, 0.01)
 BOX_MASS = 2.0
+DR_PROFILES = ("base", "deploy_v1")
 PARK_POSITION = (100.0, 100.0, 1.0)
 BOX_FEATURE_DIM = 25  # presence, pose (3+6), velocities (3+3), half size (3), table centers (6)
 OMNICONTACT_JOINTS = (
@@ -40,7 +45,71 @@ OMNICONTACT_JOINTS = (
 )
 
 
-def task_robot(name: str, task: str) -> RobotSpec:
+def stage_index(stage: str) -> int:
+    return STAGE_SLOT[stage]
+
+
+def parse_has_box(row: dict) -> bool:
+    flag = (row.get("has_box") or "").strip().lower()
+    return flag in ("true", "1", "yes") if flag else stage_index(row["stage"]) < 3
+
+
+def resolve_parent_captures(manifest_path):
+    """Map clip_npz to original capture, irrespective of split or manifest order."""
+    with Path(manifest_path).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    index = {row["clip_npz"]: row for row in rows}
+    if len(index) != len(rows) or not all(key.strip() for key in index):
+        raise ValueError("duplicate or missing clip_npz")
+    parents = {}
+
+    def resolve(key, visiting):
+        if key in parents:
+            return parents[key]
+        if key in visiting or key not in index:
+            raise ValueError(f"missing or cyclic parent clip {key!r} in {visiting}")
+        row = index[key]
+        if row["stage"] == ZERO_STAND_STAGE:
+            capture = resolve((row.get("source_npz") or "").strip(), visiting | {key})
+        else:
+            capture = (row.get("capture_id") or "").strip()
+        if not capture:
+            raise ValueError(f"missing parent capture for {key}")
+        parents[key] = capture
+        return capture
+
+    for key in index:
+        resolve(key, set())
+    zero = [parents[k] for k, row in index.items() if row["stage"] == ZERO_STAND_STAGE]
+    return parents, dict(rows=len(rows), parent_groups=len(set(parents.values())),
+                         zero_rows=len(zero), zero_parent_groups=len(set(zero)))
+
+
+def verify_disjoint_parent_splits(rows_by_split, parent_map):
+    owners = {}
+    for split, rows in rows_by_split.items():
+        for row in rows:
+            key = row if isinstance(row, str) else row["clip_npz"]
+            capture = parent_map.get(key)
+            if not capture or not capture.strip():
+                raise ValueError(f"unresolved parent for {key}")
+            owners.setdefault(capture, set()).add(split)
+    leaks = sorted(key for key, splits in owners.items() if len(splits) > 1)
+    if leaks:
+        raise ValueError(f"parent capture leakage: {leaks}")
+
+
+def reference_tables(row, data):
+    tables = np.stack((data["table1_pos_w"][0], data["table2_pos_w"][0]))
+    if row.get("support_surface_assignment") == "box_bottom_minus_median_gap_nearest_recorded_table2":
+        tables[1, :2] = data["object_pos_w"][-1, :2]
+        tables[1, 2] = float(row["support_surface_z_m"]) - TABLE_HALF_SIZE[2]
+    return tables
+
+
+def task_robot(name: str, task: str, *, dr_profile: str = "base") -> RobotSpec:
+    if dr_profile not in DR_PROFILES or (dr_profile != "base" and task != "box_carry"):
+        raise ValueError(f"Unsupported dr_profile={dr_profile!r} for {task}")
     robot = get_robot(name)
     if task == "tracking":
         return robot
@@ -63,12 +132,28 @@ def task_robot(name: str, task: str) -> RobotSpec:
     def robot_cfg():
         return replace(robot.robot_cfg(), spec_fn=spec)
 
+    if dr_profile == "deploy_v1":
+        dr = DomainRandCfg(
+            friction_range=(.25, 1.35), joint_offset={".*": .02},
+            com_mass_range=(.85, 1.20), link_mass_range=(.85, 1.15),
+            solref_geoms=".*ankle_roll_link", solref_timeconst=(.01, .03), solref_dampratio=(.8, 1.2),
+            pd_gain_scale=((tuple(range(29)), (.85, 1.15), (.80, 1.25)),),
+            armature_range=(.90, 1.15), damping_range=(.75, 1.35), effort_scale_range=(.88, 1.05),
+            box_mass_range=(.8, 4.5), box_friction_range=(.45, 1.35), table_friction_range=(.40, 1.20),
+            box_com_frac=.15, action_delay_substeps=4,
+            push_interval_s=(4., 8.), push_velocity=(.45, .45, .08, .35, .35, .35),
+            force_interval_s=(6., 12.), force_duration_s=(.3, .7), torso_force_n=30., box_force_n=8.,
+            sensor_imu_tilt=.03, sensor_gyro_bias=.015, sensor_obs_delay_prob=.25, sensor_drop_prob=.03,
+            depth_delay_max_steps=3, depth_hold_prob=.35,
+            clutter_count=6, cam_pos_jitter_m=.015, cam_rot_jitter_deg=2., depth_bg_clutter_prob=.25,
+        )
+        robot = replace(robot, dr=dr, com_range=((-0.03, .03), (-.05, .05), (-.05, .05)))
     bodies = tuple(name.replace("wrist_yaw", "palm") for name in robot.tracked_bodies)
     return replace(robot, mjcf_path=str(CARRY_ASSET), robot_cfg=robot_cfg, tracked_bodies=bodies,
                    motion_dir=str(DEFAULT_MOTIONS), njmax=1000, nconmax=256)
 
 
-def scene_entities() -> dict[str, EntityCfg]:
+def scene_entities(clutter_count: int = 0) -> dict[str, EntityCfg]:
     def box():
         return mujoco.MjSpec.from_string(f"""<mujoco><worldbody><body name="box" pos="0 0 .3">
           <freejoint name="box_joint"/><geom name="box_geom" type="box" size=".15 .15 .15" mass="{BOX_MASS}"
@@ -81,13 +166,26 @@ def scene_entities() -> dict[str, EntityCfg]:
           <geom name="slab" type="box" size="{size}" contype="8" conaffinity="4"
           friction="1 .005 .0001" rgba=".3 .5 .6 1"/></body></worldbody></mujoco>""")
 
-    return {"box": EntityCfg(spec_fn=box), "table1": EntityCfg(spec_fn=table), "table2": EntityCfg(spec_fn=table)}
+    def clutter(cylinder):
+        shape, size = ("cylinder", ".10 .25") if cylinder else ("box", ".12 .12 .25")
+        return mujoco.MjSpec.from_string(f"""<mujoco><worldbody><body name="prop" mocap="true" pos="100 100 -5">
+          <geom name="visual" type="{shape}" size="{size}" contype="0" conaffinity="0" group="0"/>
+          </body></worldbody></mujoco>""")
+
+    entities = {"box": EntityCfg(spec_fn=box), "table1": EntityCfg(spec_fn=table), "table2": EntityCfg(spec_fn=table)}
+    for i in range(clutter_count):
+        entities[f"clutter_{i}"] = EntityCfg(spec_fn=lambda cylinder=i % 2 == 1: clutter(cylinder))
+    return entities
 
 
-def task_motion(task, motion_dir, robot, kin, device, *, with_commands=False, cmd_dim: int = 7):
+def task_motion(task, motion_dir, robot, kin, device, *, with_commands=False, cmd_dim: int = 7,
+                safe_yaw_cmd: bool = False, split: str | tuple[str, ...] = "train"):
     directory = motion_dir or robot.motion_dir
     if task == "box_carry":
-        return CarryMotionLib(directory, kin, device, robot.joint_names, with_commands=with_commands, cmd_dim=cmd_dim)
+        return CarryMotionLib(directory, kin, device, robot.joint_names, with_commands=with_commands, cmd_dim=cmd_dim,
+                              safe_yaw_cmd=safe_yaw_cmd, split=split)
+    if split != "train":
+        raise ValueError("split selection requires box_carry")
     if with_commands:
         raise ValueError("Expert commands require the box_carry task")
     return MotionLib.from_dir(directory, robot, kin, device)
@@ -96,12 +194,24 @@ def task_motion(task, motion_dir, robot, kin, device, *, with_commands=False, cm
 class CarryMotionLib(MotionLib):
     object_state = True
 
-    def __init__(self, directory, kin, device, joint_names, *, with_commands=False, cmd_dim: int = 7):
+    def __init__(self, directory, kin, device, joint_names, *, with_commands=False, cmd_dim: int = 7,
+                 safe_yaw_cmd: bool = False, split: str | tuple[str, ...] = "train"):
         root = Path(directory)
         with (root / "manifest.csv").open(newline="") as manifest:
-            rows = [row for row in csv.DictReader(manifest) if row["split"] == "train" and row["stage"] in STAGES]
+            rows = list(csv.DictReader(manifest))
+        if {STAGES[4], ZERO_STAND_STAGE} <= {row["stage"] for row in rows}:
+            raise ValueError("manifest cannot mix 05_stand_up and 05_zero_stand")
+        selected = {x.strip() for x in (split.split(",") if isinstance(split, str) else split)}
+        if not selected or selected - {"train", "val", "test", "all"}:
+            raise ValueError(f"invalid split {split!r}")
+        rows = [row for row in rows if ("all" in selected or row["split"] in selected) and row["stage"] in STAGE_SLOT]
+        if not rows:
+            raise ValueError(f"no carry clips for split {split!r}")
+        self.loaded_split_counts = dict(Counter(row["split"] for row in rows))
         rows.sort(key=lambda row: (row["stage"], row["clip_npz"]))
         records = {str(root / row["clip_npz"]): row for row in rows}
+        if len(records) != len(rows):
+            raise ValueError("duplicate clip_npz in selected splits")
         joint_order = [OMNICONTACT_JOINTS.index(name) for name in joint_names]
         lo, hi = kin.q_lo.cpu().numpy(), kin.q_hi.cpu().numpy()
         box_states, scenes = [], []
@@ -109,7 +219,7 @@ class CarryMotionLib(MotionLib):
 
         def load_reference(path):
             row = records[path]
-            has_box = row["stage"] in STAGES[:3]
+            has_box = parse_has_box(row)
             with np.load(path, allow_pickle=False) as data:
                 fps = float(data["fps"].item())
                 if has_box:
@@ -128,10 +238,7 @@ class CarryMotionLib(MotionLib):
                     box = np.concatenate(tuple(data[key] for key in
                                                ("object_pos_w", "object_quat_w", "object_lin_vel_w", "object_ang_vel_w")), -1)
                     half = data["carry_box_selected_size_cm"] / 200.0
-                    tables = np.stack((data["table1_pos_w"][0], data["table2_pos_w"][0]))
-                    if row["support_surface_assignment"] == "box_bottom_minus_median_gap_nearest_recorded_table2":
-                        tables[1, :2] = box[-1, :2]
-                        tables[1, 2] = float(row["support_surface_z_m"]) - TABLE_HALF_SIZE[2]
+                    tables = reference_tables(row, data)
                 else:
                     box = np.zeros((n, 13), dtype=np.float32)
                     box[:, 3] = 1.0
@@ -150,14 +257,17 @@ class CarryMotionLib(MotionLib):
 
         super().__init__(list(records), kin, device, load_reference)
         self.stages = [row["stage"] for row in records.values()]
-        self.clip_stage = torch.tensor([STAGES.index(stage) for stage in self.stages], device=device)
+        self.clip_stage = torch.tensor([stage_index(stage) for stage in self.stages], device=device)
+        self.stage_names = (*STAGES[:4], ZERO_STAND_STAGE if ZERO_STAND_STAGE in self.stages else STAGES[4])
+        self.is_recovery_stage = torch.tensor([stage == STAGES[4] for stage in self.stages], device=device)
         self.place_clips = self.clip_stage == STAGES.index("03_lower_place")
         self.names = [f"{stage}/{name}" for stage, name in zip(self.stages, self.names)]
         self.scenes = torch.as_tensor(np.stack(scenes), dtype=torch.float32, device=device)
         box = torch.cat(box_states).to(device)
         self.box_pos, quat, self.box_lin_vel, self.box_ang_vel = box.split((3, 4, 3, 3), -1)
         self.box_rot = quat_to_mat(quat)
-        self.commands = CommandLib(self, torch.cat(mode_ids), cmd_dim=cmd_dim) if with_commands else None
+        self.commands = (CommandLib(self, torch.cat(mode_ids), cmd_dim=cmd_dim, safe_yaw_cmd=safe_yaw_cmd)
+                         if with_commands else None)
         if with_commands:
             self.recovery_complete = torch.tensor(
                 [(row.get("recovery_complete") or "").strip().lower() == "true" for row in records.values()],

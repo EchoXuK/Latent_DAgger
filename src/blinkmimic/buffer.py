@@ -32,7 +32,9 @@ class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
                  obs_state_dim: int | None = None, object_state: bool = False, tri_latent: bool = False,
                  tri_variant: str = "original", mirror_depth: bool = False, with_commands: bool = False,
-                 with_student: bool = False, cmd_dim: int = 7):
+                 with_student: bool = False, cmd_dim: int = 7, store_policy_depth: bool = False,
+                 store_stop_state: bool = False, store_ramp_state: bool = False, sensor_fields=None, image_labels=False, store_depth_age=False,
+                 causal_heading=False, aligned_ramp=False):
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state)
         self.object_state = object_state
@@ -52,6 +54,15 @@ class ReplayBuffer:
             self._cmd_rows = torch.arange(T, device=device)
         if tri_latent:
             self.fields.update({k: ((1, 18, 32), torch.float16) for k in ("depth", "depth1", "clean1")})
+            if store_policy_depth:
+                if store_depth_age or image_labels:
+                    self.fields["policy_depth_age"] = ((), torch.long)
+                if image_labels:
+                    self.fields.update(s_img=self.fields["s"], approach_img=((), torch.bool), visible_img=((), torch.bool),
+                                       mirror_visible_img=((), torch.bool))
+                self.fields["policy_depth"] = self.fields["depth"]
+                if mirror_depth:
+                    self.fields["policy_mirror_depth"] = self.fields["depth"]
             self.fields.update(contact=(4, torch.bool), term=((), torch.bool))
             if self.direct_body:
                 self.fields["relative"] = (6, torch.float32)
@@ -74,6 +85,25 @@ class ReplayBuffer:
         if self.with_depth_targets:
             self.fields.update(visible1=((), torch.bool), foreground1=((1, 18, 32), torch.uint8),
                                ankle_height1=((), torch.float32), table_visible1=((), torch.bool))
+        online = {}
+        if store_stop_state:
+            online.update(stop_active=((), torch.bool), stop_mode=((), torch.uint8),
+                          stop_cmd=(3, torch.float32), stop_remaining=((), torch.int16))
+        if store_ramp_state:
+            online.update(ramp_active=((), torch.bool), ramp_target=(3, torch.float32))
+            for k in ("pose", "start", "roi", "roi_range"):
+                online["ramp_" + k] = (2 if k.startswith("roi") else 3, torch.float32)
+            for k in ("mode", "age", "grip", "release"):
+                online["ramp_" + k] = ((), torch.long)
+            for k in ("held", "lifting", "released", "crouching"):
+                online["ramp_" + k] = ((), torch.bool)
+            online["ramp_duration"] = ((), torch.float32)
+        self.aligned_ramp = aligned_ramp
+        if causal_heading:
+            online["yaw_u"] = (2, torch.float32)
+        online.update(sensor_fields or {})
+        self.online_fields = tuple(online)
+        self.fields.update(online)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -146,7 +176,7 @@ class ReplayBuffer:
         t0, env = self.window_indices(B, k, hist)
         return self.windows_at(t0, env, k, hist, include_indices)
 
-    def windows_at(self, t0, env, k, hist=0, include_indices=False, wrist_only=False):
+    def windows_at(self, t0, env, k, hist=0, include_indices=False, wrist_only=False, natural_count=None):
         B = len(t0)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
@@ -172,7 +202,8 @@ class ReplayBuffer:
             if not wrist_only:
                 if self.with_depth_targets:
                     # Take the natural first transition of each selected window before mirrored depth is substituted.
-                    sample_rows, sample_env = rows0[:512], env[:512]
+                    n = min(512, natural_count) if natural_count is not None else 512
+                    sample_rows, sample_env = rows0[:n], env[:n]
                     out["recon_depth"] = self.data["depth1"][sample_rows, sample_env]
                     for key in ("visible1", "foreground1", "ankle_height1", "table_visible1"):
                         out[key] = self.data[key][sample_rows, sample_env]
@@ -191,6 +222,9 @@ class ReplayBuffer:
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
         mask = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
+        if "force_active" in self.data:
+            # Forces act during this transition. A post-step cut alone only masks later steps.
+            mask = mask * ~self.data["force_active"][rows, e]
         if include_indices:
             out["age"], out["env"] = t0, env
         out["mask"] = mask
@@ -202,7 +236,13 @@ class ReplayBuffer:
         ages = (self._cmd_rows - self._row(0)) % self.T
         first = (size == self.T) * (hist - 1)
         domain = self.data["in_cmd_domain"] if "in_cmd_domain" in self.data else self.data["in_teacher_domain"]
+        if self.aligned_ramp:
+            domain = domain & self.data["in_teacher_domain"]
         eligible = ~self.data["is_student"] | domain
+        if "stop_active" in self.data:
+            eligible &= ~self.data["stop_active"]
+        if "ramp_active" in self.data and not self.aligned_ramp:
+            eligible &= ~self.data["ramp_active"]
         eligible &= ((ages >= first) & (ages < size))[:, None]
         torch.cumsum(eligible.flatten(), 0, dtype=torch.int32, out=self._cmd_cumulative)
 
@@ -227,6 +267,14 @@ class ReplayBuffer:
             keys += ("is_student",)
         if "mirror_visible" in self.fields:
             keys += ("mirror_depth", "mirror_visible")
+        if "policy_depth" in self.fields:
+            keys += ("policy_depth",)
+            if "policy_depth_age" in self.fields:
+                keys += ("policy_depth_age",)
+            if "s_img" in self.fields:
+                keys += ("s_img", "visible_img", "mirror_visible_img", "approach_img")
+            if "policy_mirror_depth" in self.fields:
+                keys += ("policy_mirror_depth",)
         if "depth_gate" in self.data:
             keys += ("depth_gate",)
         out = {key: self.data[key][row, env] for key in keys}
@@ -238,10 +286,13 @@ class ReplayBuffer:
             out["sample_mask"] = (count > 0).expand_as(env) if filter_students else torch.ones_like(env, dtype=torch.bool)
         return out
 
+    def start_indices(self, B: int, hist: int):
+        """Sample a one-step window, retaining at least the newest start even if hist exceeds capacity."""
+        return self.window_indices(B, k=1, hist=min(max(1, hist), self.T))
+
     def sample_starts(self, B: int, hist: int, with_depth=True):
         """Start points for imagination plus the indices of their observation history (oldest first)."""
-        age = self._randint(self.size_t if self.size_t is not None else self.size, B)
-        env = torch.randint(0, self.N, (B,), device=self.device)
+        age, env = self.start_indices(B, hist)
         return self.starts_at(age, env, hist, with_depth)
 
     def eligible_starts(self, B, hist):
@@ -271,11 +322,18 @@ class ReplayBuffer:
         hrows = self._history_rows(age, env, hist)
         henv = env.unsqueeze(-1).expand_as(hrows)
         stateful = "o" in self.data
-        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f") + (("obs_state",) if stateful else ())}
+        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f", "ep_step") + (("obs_state",) if stateful else ())}
+        for key in ("acquired_0", "both_0", "streak_0"):
+            if key in self.data:
+                start[key] = self.data[key][row, env]
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f") + (("o",) if stateful else ())}
         if self.tri_latent:
             if with_depth:
                 start["depth"] = self.data["depth"][row, env]
+                if "policy_depth" in self.fields:
+                    start["policy_depth"] = self.data["policy_depth"][row, env]
+                    if "policy_depth_age" in self.fields:
+                        start["policy_depth_age"] = self.data["policy_depth_age"][row, env]
             if self.direct_body:
                 start["relative"] = self.data["relative"][row, env]
                 if self.causal_carry:
@@ -286,4 +344,6 @@ class ReplayBuffer:
                     hist_d["body"] = self.data["body"][hrows, henv]
             else:
                 hist_d["measured"] = self.data["measured"][hrows, henv]
+        for key in self.online_fields:
+            start[key] = self.data[key][row, env]
         return start, hist_d

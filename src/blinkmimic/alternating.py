@@ -1,7 +1,7 @@
 """Schedule and objectives for the direct-body A/B curriculum."""
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import torch
 
@@ -12,7 +12,8 @@ from .rotations import rot_angle_sq, yaw_mat
 RUNGS = ((.15, .05), (.30, .15), (.50, .30), (.80, .60))
 LEGACY_RUNGS = ((.15, .05, 1.), (.30, .15, .8), (.50, .30, .6), (.75, .50, .4))
 RUNG_STEPS = 500
-GATE_VERSION = 5
+GATE_VERSION = 6
+DUAL_WM_WINDOW_VERSION = 5
 GATE_INTERVAL = 100
 WM_WARMUP_STEPS = 25
 WM_TAIL_STEPS = 25
@@ -84,6 +85,67 @@ class GateController:
     stage3_dagger_weight: float = 0.
     student_reward_blend: float = 1.
     tracking_gate_min: float = 0.
+    stage3_lr_min: float = 2e-5
+    stage3_decay_iters: int = 0
+    stage3_decay_start: int | None = None
+    rung_steps: int = RUNG_STEPS
+    gate_interval: int = GATE_INTERVAL
+    stage2_pass_windows: int = 2
+    deploy_gate: bool = False
+    loaded05_full_p_min: float = .75
+    deploy_formal_evals_used: int = 0
+    deploy_extension_used: int = 0
+    deploy_cmd_bounces_used: int = 0
+    deploy_consumed_eval_blocks: list[str] = field(default_factory=list)
+    deploy_stop_reason: str | None = None
+    cmd_cosine_min = .82
+    cmd_action_rms_max = .19
+
+    def enable_deploy_gate(self, saved, version):
+        """Only pre-v6 checkpoints may start without a ledger."""
+        if version >= 6:
+            required = {k for k in self.__dataclass_fields__ if k.startswith("deploy_")}
+            if required - saved.keys() or saved["deploy_gate"] is not True:
+                raise ValueError("missing v6 deploy gate budget or inactive deploy gate")
+        blocks = self.deploy_consumed_eval_blocks
+        if (not isinstance(blocks, list) or not all(isinstance(b, str) and b for b in blocks)
+                or len(set(blocks)) != len(blocks) or len(blocks) != self.deploy_formal_evals_used
+                or any(type(n) is not int or not 0 <= n <= cap for n, cap in (
+                    (self.deploy_formal_evals_used, 2), (self.deploy_cmd_bounces_used, 2),
+                    (self.deploy_extension_used, 1)))
+                or self.deploy_extension_used > self.deploy_formal_evals_used
+                or (self.deploy_stop_reason is not None and not isinstance(self.deploy_stop_reason, str))):
+            raise ValueError("invalid deploy gate budget")
+        self.deploy_consumed_eval_blocks = blocks.copy()
+        self.deploy_gate = True
+
+    def _observe_deploy(self, iteration, result):
+        status, block = result.get("status"), result.get("block_id")
+        if self.deploy_stop_reason is not None:
+            return "deploy_halt"
+        if status == "cmd_regressed":
+            if self.deploy_cmd_bounces_used < 2:
+                self.deploy_cmd_bounces_used += 1
+                return self._move(1, 0, iteration, "deploy_cmd_regressed")
+            self.deploy_stop_reason = "deploy_cmd_bounces_exhausted"
+            return "deploy_halt"
+        if self.deploy_formal_evals_used >= 2:
+            self.deploy_stop_reason = "deploy_formal_evals_exhausted"
+            return "deploy_halt"
+        if isinstance(block, str) and block:
+            self.deploy_consumed_eval_blocks.append(block)
+            self.deploy_formal_evals_used += 1
+        elif status != "hard_fail":
+            raise ValueError("formal deploy evaluation requires a block_id")
+        if status == "pass":
+            return self._move(2, 0, iteration, "deploy_warmup_passed")
+        if status == "marginal" and self.deploy_extension_used < 1 and self.deploy_formal_evals_used < 2:
+            self.deploy_extension_used += 1
+            self.stage1_5_extra_iters = WM_WARMUP_EXTENSION
+            return "deploy_warmup_extended"
+        cause = "deploy_extension_exhausted" if status == "marginal" else "deploy_hard_fail"
+        self.deploy_stop_reason = " / ".join([cause, *result.get("reasons", [])])
+        return "deploy_halt"
 
     @property
     def schedule(self):
@@ -106,7 +168,7 @@ class GateController:
         if self.stage == 1.5:
             return self.stage1_5_step >= self.stage1_5_iters + self.stage1_5_extra_iters
         return self.stage == 2 and elapsed > 0 and (
-            elapsed % RUNG_STEPS == 0 or (self.model_b and elapsed % GATE_INTERVAL == 0)
+            elapsed % self.rung_steps == 0 or (self.model_b and elapsed % self.gate_interval == 0)
         )
 
     @property
@@ -131,6 +193,11 @@ class GateController:
             warmup = min(1., self.stage1_5_step / (WM_WARMUP_STEPS - 1))
             return 0., WM_PEAK_LR * warmup
         if self.stage == 3:
+            if self.stage3_decay_iters > 0 and self.stage3_lr_min < 2e-5:
+                start = self.entered if self.stage3_decay_start is None else self.stage3_decay_start
+                progress = min(1., max(0., (iteration - start) / self.stage3_decay_iters))
+                rate = self.stage3_lr_min + (2e-5 - self.stage3_lr_min) * .5 * (1 + math.cos(math.pi * progress))
+                return rate, rate
             return 2e-5, 2e-5
 
         def decay(start, high):
@@ -140,6 +207,13 @@ class GateController:
         pi_lr = decay(self.stage2_entered + self.pi_warmup_iters - 1, pi_peak)
         pi_lr *= min(1., self.pi_warmup_step / max(1, self.pi_warmup_total - 1))
         return pi_lr, decay(self.stage2_entered, WM_PEAK_LR)
+
+    def stage3_cmd_bptt_lr(self, iteration, pi_lr, *, warmup_iters: int = 50) -> float:
+        if self.stage != 3:
+            return 0.
+        start = self.entered if self.stage3_decay_start is None else self.stage3_decay_start
+        warmup = min(1., (max(0, iteration - start) + 1) / max(1, warmup_iters))
+        return pi_lr * warmup
 
     def reward_blend(self, iteration, command_reward):
         if self.model_b:
@@ -163,6 +237,12 @@ class GateController:
         return reason
 
     def observe(self, iteration, metrics, *, shadow_migration=False):
+        if self.deploy_gate and "deploy_eval" in metrics:
+            evaluation = metrics["deploy_eval"]
+            block = evaluation.get("block_id")
+            if evaluation.get("status") != "cmd_regressed" and block in self.deploy_consumed_eval_blocks:
+                raise ValueError(f"duplicate deploy evaluation block {block}")
+
         def passes(key, test):
             value = metrics.get(key)
             return value is not None and math.isfinite(value) and test(value)
@@ -177,6 +257,8 @@ class GateController:
                 if self.passed_windows >= 2:
                     return self._move(1.5, 0, iteration, "shadow_alignment_passed")
             elif self.stage == 1.5 and self.stage1_5_step >= self.stage1_5_iters + self.stage1_5_extra_iters:
+                if self.deploy_gate:
+                    return self._observe_deploy(iteration, metrics["deploy_eval"])
                 finite_critic = _within(metrics, "v_loss")
                 if finite_critic and wm_ready(metrics):
                     return self._move(2, 0, iteration, "critic_warmup_passed")
@@ -187,11 +269,16 @@ class GateController:
                     return "critic_warmup_extended"
                 return self._move(1, 0, iteration, "critic_warmup_failed")
             elif self.stage == 2:
-                if (passes("a_drop", lambda x: x > .015)
+                unsafe = self.deploy_gate and (
+                    metrics.get("nonfinite_failed") not in (None, 0)
+                    or (metrics.get("safety_survival") is not None and not _within(metrics, "safety_survival", .85))
+                )
+                if (unsafe or passes("a_drop", lambda x: x > .015)
                         or passes("real_vs_imag_gap", lambda x: abs(x) > .15)):
                     stage, rung = (2, self.rung - 1) if self.rung else (1, 0)
                     return self._move(stage, rung, iteration, "regression")
-                if iteration - self.entered < RUNG_STEPS or (iteration - self.entered) % RUNG_STEPS:
+                elapsed = iteration - self.entered
+                if elapsed < self.rung_steps or elapsed % self.rung_steps:
                     return "hold"
                 ready = (passes("a_drop", lambda x: x <= .015)
                          and passes("real_vs_imag_gap", lambda x: abs(x) <= .15)
@@ -203,8 +290,25 @@ class GateController:
                          and passes("physical_survival", lambda x: x >= .92)
                          and (self.tracking_gate_min <= 0.
                               or passes("student_tracking_success", lambda x: x >= self.tracking_gate_min)))
+                if self.deploy_gate and self.rung == len(RUNGS) - 1:
+                    # Global completion remains legacy. Loaded standing uses full-clip unified P.
+                    if self.loaded05_full_p_min > 0 or "unified_loaded05_rollouts" in metrics:
+                        ready = (ready and metrics.get("unified_loaded05_rollouts") == 16
+                                 and _within(metrics, "unified_loaded05_pass_rate", self.loaded05_full_p_min, 1.))
+                    ready = (ready and not metrics.get("fast_subset", False)
+                             and _within(metrics, "student_tracking_success", self.tracking_gate_min, 1.)
+                             and _within(metrics, "safety_survival", .90, 1.)
+                             and metrics.get("nonfinite_failed") == 0
+                             and metrics.get("stage_3_rollouts") == 30
+                             and metrics.get("05_empty_rollouts") == 16
+                             and metrics.get("loaded05_rollouts") == 16
+                             and _within(metrics, "stage_3_task_failed", 0, 2)
+                             and metrics.get("stage_3_safety_failed") == 0
+                             and metrics.get("05_empty_task_failed") == 0
+                             and metrics.get("loaded05_acquire_failed") == 0
+                             and metrics.get("loaded05_nonfinite_failed") == 0)
                 self.passed_windows = self.passed_windows + 1 if ready else 0
-                if self.passed_windows == 2:
+                if self.passed_windows >= self.stage2_pass_windows:
                     return self._move(3, self.rung, iteration, "specialization_passed")
             return "hold"
 
@@ -258,12 +362,19 @@ def action_mse(actions, targets, mask, weight=None):
     if weight is not None:
         per_step = per_step * torch.where(error_mask, weight, 0.)
     per_traj = per_step.sum(0)
-    return per_traj.sum() / mask.any(0).sum().clamp_min(1)
+    return per_traj.sum() / error_mask.any(0).sum().clamp_min(1)
 
 
-def imagined_dagger(actions, targets, valid, teacher_done, use_student, *, initial_in_domain=None):
+def imagined_dagger(actions, targets, valid, teacher_done, use_student, *, initial_in_domain=None, step_scale=None):
     mask = valid & use_student.unsqueeze(0)
-    return action_mse(actions, targets, mask, track_survival(teacher_done, initial_in_domain))
+    weight = track_survival(teacher_done, initial_in_domain)
+    # Preserve the unscaled legacy objective for callers without online commands.
+    if step_scale is None:
+        safe = torch.where((mask & (weight != 0))[..., None], actions - targets.detach(), 0.)
+        return (safe.square().mean(-1) * weight).sum(0).sum() / mask.any(0).sum().clamp_min(1)
+    else:
+        weight = weight * step_scale
+    return action_mse(actions, targets, mask, weight)
 
 
 def teacher_domain_after_step(in_domain, is_student, teacher_done):

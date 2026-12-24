@@ -158,6 +158,14 @@ def check_label_boundaries():
             raise AssertionError(f"Invalid {key} must identify the affected clip")
     assert reference_modes(dict(row, recovery_complete="False"), {}, 4).tolist() == [3] * 4
     assert reference_modes(dict(row, stage="02_carry_move"), {}, 4).tolist() == [2] * 4
+    zero = dict(stage="05_zero_stand")
+    for flag, has_object, expected in (("yes", False, Mode.CARRY_MOVE), ("1", False, Mode.CARRY_MOVE),
+                                       ("False", True, Mode.FREE_MOVE), ("", True, Mode.CARRY_MOVE),
+                                       (None, False, Mode.FREE_MOVE)):
+        data = {"object_pos_w": np.zeros((4, 3))} if has_object else {}
+        record = zero if flag is None else dict(zero, has_box=flag)
+        assert (reference_modes(record, data, 4) == expected).all()
+    print("OK: zero-stand free/carry labels and manifest priority")
     print("OK: source-frame mapping, precise recovery boundary and incomplete recovery")
 
 

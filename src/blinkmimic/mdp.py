@@ -13,7 +13,7 @@ import torch
 from .box_carry import BOX_FEATURE_DIM, CARRY_TERMINATION_BODIES, box_features
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
 
@@ -109,7 +109,9 @@ def inv_dim(J: int) -> int:
 
 class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
-                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg()):  # fmt: skip
+                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(),
+                 xi_slices: dict[str, slice] | None = None):
+        self.xi_slices = (xi_slices or {}) if sensing.imu is None else {}
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.default_q = default_q
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
@@ -135,11 +137,19 @@ class MDP:
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
         """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
         p, R, v, w, q, qd = S[:6]
+        # Stateful IMU configurations already apply their own sensor transform.
+        slices = self.xi_slices if xi.shape[-1] == self.xi_dim else {}
+        if "imu_tilt" in slices:
+            rp = xi[..., slices["imu_tilt"]]
+            R = mm3(R, so3_exp(torch.cat((rp, torch.zeros_like(rp[..., :1])), -1)))
         Rt = R.transpose(-1, -2)
+        ang_vel = mv3(Rt, w)
+        if "gyro_bias" in slices:
+            ang_vel = ang_vel + xi[..., slices["gyro_bias"]]
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
-        obs = torch.cat((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel), -1)
+        obs = torch.cat((q - self.default_q - dq0, qd, ang_vel, g_b, a_prev, rel), -1)
         return self.with_box_features(obs, S, f)
 
     def with_box_features(self, features, S, f):

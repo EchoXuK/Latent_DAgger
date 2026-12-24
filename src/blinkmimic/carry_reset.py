@@ -1,5 +1,7 @@
 """Collision-aware reset perturbations for the G1 carry scene."""
 
+import math
+
 import mujoco
 import torch
 
@@ -13,10 +15,64 @@ STUDENT_STAGE_FLOORS = (0.17, 0.36, 0.24, 0.06, 0.07)
 STUDENT_STAGE_CAPS = (0.24, 0.46, 0.30, 0.09, 0.08)
 
 
+def capped_softmax(logits: torch.Tensor, cap: float) -> torch.Tensor:
+    """Cap individual bin probabilities while preserving softmax ratios in the tail."""
+    if cap == 0.:
+        return torch.softmax(logits, dim=0)
+    n = logits.numel()
+    if not n or not math.isfinite(cap) or not 1. / n <= cap <= 1.:
+        raise ValueError("expected 1 / num_bins <= cap <= 1")
+    if cap >= 1.:
+        return torch.softmax(logits, dim=0)
+    if cap <= 1. / n + 1e-12:
+        return torch.full_like(logits, 1. / n)
+
+    v, order = torch.sort(logits.double(), descending=True)
+    # Relative gaps retain precision for huge equal logits. Use them only to find the split.
+    diffs = (v[:-1] - v[1:]).clamp_max(64.)
+    v_rel = torch.cat((v.new_zeros(1), -torch.cumsum(diffs, 0)))
+    L = torch.logcumsumexp(v_rel.flip(0), 0).flip(0)
+    k = torch.arange(n, device=logits.device, dtype=torch.float64)
+    R = 1. - k * cap
+    last_split = (k + 1.) * cap >= 1. - 1e-12
+    feasible = (R > 1e-12) & ((R * torch.exp(v_rel - L) <= cap + 1e-15) | last_split)
+    first_k = feasible.to(torch.int64).argmax()
+    idx = torch.arange(n, device=logits.device)
+    tail_mask = idx >= first_k
+    tail = torch.softmax(torch.where(tail_mask, v, v.new_full((), -torch.inf)), dim=0)
+    # Gather R[first_k] without converting a device scalar to a host index.
+    remaining = R.gather(0, first_k)
+    q_sorted = torch.where(tail_mask, (remaining * tail).clamp_max(cap), v.new_full((), cap))
+    q = torch.empty_like(q_sorted)
+    q.scatter_(0, order, q_sorted)
+    return q.to(logits.dtype)
+
+
 def stage_floor_targets(stage_counts):
     """Minimum reset mass for the rare stages represented in the library."""
     floors = [0.08 if s in ("04_locomotion", "05_stand_up") else 0. for s in STAGES]
     return torch.tensor(floors, device=stage_counts.device, dtype=torch.float32) * (stage_counts > 0)
+
+
+def teacher_stage_bounds(stage_counts, stage04_cap=None):
+    floor = stage_floor_targets(stage_counts)
+    cap = torch.ones_like(floor)
+    if stage04_cap is not None:
+        cap[STAGES.index("04_locomotion")] = stage04_cap
+    return floor, cap
+
+
+def apply_subgroup_reset_floor(probs, bin_subgroup, subgroup_counts, subgroup_floor):
+    """Absolute floors. A negative subgroup id excludes bins from the transfer."""
+    selected = bin_subgroup >= 0
+    ids = bin_subgroup.clamp_min(0)
+    base = torch.where(selected, probs.double(), 0.)
+    floor = subgroup_floor.double() * (subgroup_counts > 0)
+    # The parent stage budget has already been raised to cover its children.
+    floor = floor * (base.sum() / floor.sum().clamp_min(1e-15)).clamp_max(1.)
+    moved = apply_stage_reset_floor(base, ids, subgroup_counts, floor)
+    # Excluded rows must receive neither reductions nor per-bin additions.
+    return torch.where(selected, moved.to(probs.dtype), probs)
 
 
 def student_stage_bounds(stage_counts):

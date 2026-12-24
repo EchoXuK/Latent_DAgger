@@ -1,6 +1,0 @@
-{
-  "num_envs": 4096,
-  "reason": "User selected 4096 after its successful full-loop benchmark",
-  "measured_steps_per_second": 19003.401767831736,
-  "gpu": 6
-}

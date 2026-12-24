@@ -1,4 +1,2 @@
 *.pt filter=lfs diff=lfs merge=lfs -text
-
-# Preserve original CSV line endings for the Model B audit checksums.
-logs/model_b_alternating_10d_2h_s0_20261216_1352/student_trend/*.csv -text whitespace=cr-at-eol
+*.onnx filter=lfs diff=lfs merge=lfs -text

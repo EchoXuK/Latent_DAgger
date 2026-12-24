@@ -9,22 +9,47 @@ from collections import defaultdict
 
 import torch
 
-from .box_carry import STAGES
+from .box_carry import STAGES, stage_index
 from .carry_camera import CarryCamera
-from .carry_task import CarryPhysicalStats, CarryStudentTask
+from .carry_task import CarryPhysicalStats, CarryStudentTask, UnifiedFiveTaskStats
+from .deploy_gate import paired_survival_scores
 from .env import TrackingSim, make_sim
 from .mdp import unflatten_state
 from .tri_latent import P2_VARIANT, TriLatentPolicy, command_alignment, init_depth_gate, step_depth_gate
 
 
 LONG_CLIPS = 32
+PROBE_COUNT_PREFIXES = ("loaded05_", "stage_3_", "05_empty_")
+
+
+FIVE_TASK_GROUPS = (*STAGES[:4], "empty05", "loaded05")
+
+
+def score_five_task_snapshot(unified_summary, *, hard_nonfinite=0, min_safety=.90, targets=None):
+    """Rank completed samples only. Equal provisional targets keep the weakest raw rate decisive."""
+    groups = unified_summary.get("per_stage", unified_summary)
+    targets = {key: .5 for key in FIVE_TASK_GROUPS} | (targets or {})
+    rates, total, unsafe, nonfinite = {}, 0, 0, hard_nonfinite
+    for key in FIVE_TASK_GROUPS:
+        row = groups.get(key, {})
+        n = row.get("n", 0)
+        if n <= 0 or not 0 <= row.get("Y", -1) <= n:
+            return dict(safe=False, worst_margin=None, mean_Y=None, per_task_Y={}, missing_group=key)
+        rates[key] = row["Y"] / n
+        nonfinite += row.get("nonfinite", 0)
+        total += n
+        unsafe += row.get("unsafe", row.get("hard_failure", 0) + row.get("fail_streak_s2", 0))
+    safety = 1 - unsafe / total
+    return dict(safe=nonfinite == 0 and safety >= min_safety, safety=safety, nonfinite=nonfinite,
+                worst_margin=min(rates[k] - targets[k] for k in rates), mean_Y=sum(rates.values()) / len(rates),
+                per_task_Y=rates, targets=targets)
 
 
 def stratified_gate_clips(stages, length_order, count):
-    """Include all no-box clips, then sample evenly across stages and clip lengths."""
+    """Include all clips from slots 4 and 5, then sample evenly across stages and clip lengths."""
     groups = [[] for _ in STAGES]
     for clip in length_order:
-        groups[STAGES.index(stages[clip])].append(clip)
+        groups[stage_index(stages[clip])].append(clip)
     selected = groups[3] + groups[4]
     if not len(selected) <= count <= len(length_order):
         return None
@@ -44,7 +69,8 @@ def stratified_gate_clips(stages, length_order, count):
 
 class CarryGateProbe:
     def __init__(self, robot, motion, mdp, device, goal_frames, hist, *, chunk_envs=256, steps=None,
-                 use_graph=True):
+                 use_graph=True, dynamics_actions=None):
+        self.dynamics_actions = dynamics_actions
         self.robot, self.motion, self.device = robot, motion, device
         self.mdp = copy.copy(mdp)
         # The trainer compiles these methods for its own batch sizes. The probe captures its own fixed-size step.
@@ -89,8 +115,10 @@ class CarryGateProbe:
         self.history = torch.zeros(count, self.hist, policy.body_dim, device=self.device)
         self.alpha = torch.zeros(count, 1, device=self.device)
         self.actions = torch.zeros(count, len(self.robot.joint_names), device=self.device)
+        self.raw_action_finite = torch.ones(count, dtype=torch.bool, device=self.device)
         cmd_dim = getattr(getattr(self.motion, "commands", None), "cmd_dim", 7)
         self.commands = torch.zeros(count, cmd_dim, device=self.device)
+        self.actor_errors = torch.zeros(2, dtype=torch.float64, device=self.device)
         self.totals = torch.zeros(5, dtype=torch.float64, device=self.device)
         self.scale = torch.ones(policy.latent_dims[-1], device=self.device)
         self.physical = CarryPhysicalStats(self.task, self.worlds.new_zeros(count))
@@ -113,13 +141,13 @@ class CarryGateProbe:
         self.chunks = ()
         self.fast_clips = self.fast_steps = None
         self.history = self.alpha = self.totals = self.scale = None
-        self.actions = self.commands = None
+        self.actions = self.raw_action_finite = self.commands = None
         self.worlds = self.ends = self.valid = self.tracking_failed = self.physical_failed = None
 
     def _snapshot(self, source, commands):
         if commands not in self.models:
-            self.models[commands] = TriLatentPolicy(self.hist, source.variant, with_commands=commands,
-                                                     predict_rel_root=commands and source.predict_rel_root,
+            self.models[commands] = TriLatentPolicy(self.hist, source.variant, with_commands=bool(commands),
+                                                     predict_rel_root=bool(commands) and source.predict_rel_root,
                                                      cmd_dim=getattr(source, "cmd_dim", 7) if commands else 7,
                                                      ).to(self.device).eval().requires_grad_(False)
         model = self.models[commands]
@@ -145,14 +173,13 @@ class CarryGateProbe:
         self.history.copy_(body[:, None].expand_as(self.history))
         if motion.commands is not None:
             self.alpha.copy_(init_depth_gate(motion.commands.sample_cmd(env.f, train=False)))
+        physical.recovery.copy_(self.task.recovery_clips[clips])
         physical.stages.copy_(self.task.stages[clips])
         physical.scenes.copy_(motion.scenes[clips])
         physical.ends.copy_(self.ends)
         physical.recovery_complete.copy_(motion.recovery_complete[clips])
-        physical.active.copy_(self.valid & deploy)
-        physical.failed.zero_()
-        physical.completed.zero_()
-        physical.lifted.zero_()
+        self.raw_action_finite.fill_(True)
+        physical.reset_inplace(self.valid & deploy, clips=clips)
 
     def _score(self, state, frame, action, previous):
         return self.totals.new_zeros(frame.shape, dtype=torch.float32), self.mdp.termination(state, frame), None
@@ -165,26 +192,36 @@ class CarryGateProbe:
         depth = self.camera.eval_depth()
         if deploy or alignment:
             cmd = self.motion.commands.sample_cmd(env.f, train=False)
-        if deploy:
             self.alpha.copy_(step_depth_gate(self.alpha, cmd))
+        if deploy:
             self.commands.copy_(cmd)
-            action = policy.forward_deploy(self.history, depth, cmd, self.alpha)
+            action, raw_finite = policy.forward_deploy(self.history, depth, cmd, self.alpha, return_raw_finite=True)
         else:
             priv = policy.privileged(observed, self.goal(env.f, self.goal_frames))
-            action = policy(self.history, depth, priv).clamp(-20, 20)
+            raw = policy(self.history, depth, priv)
+            raw_finite = torch.isfinite(raw).all(-1)
+            action = raw.clamp(-20, 20)
         if alignment:
             _, latent, cosine, action_mse, depth_cosine = command_alignment(
                 self.models[True], policy, self.history, depth, cmd, priv, self.scale,
-                shared_depth=policy.causal_carry,
+                shared_depth=policy.causal_carry, alpha_d=self.alpha,
             )
+            if hasattr(self, "actor_errors"):
+                for i, key in enumerate((True, "ema")):
+                    if key in self.models:
+                        mse = command_alignment(
+                            self.models[True], policy, self.history, depth, cmd, priv, self.scale,
+                            shared_depth=policy.causal_carry, alpha_d=self.alpha, live_actor_policy=self.models[key])[3]
+                        self.actor_errors[i].add_(torch.where(~env.done_eval, mse, 0.).sum(dtype=torch.float64))
             values = torch.stack((latent, cosine, action_mse, depth_cosine, torch.ones_like(latent)), -1)
             self.totals.add_(torch.where(~env.done_eval[:, None], values, 0.).sum(0, dtype=torch.float64))
+        self.raw_action_finite.copy_(raw_finite)
         self.actions.copy_(action)
         env._obs = None
 
     def _simulate(self):
         env = self.env
-        finite = torch.isfinite(self.actions).all(-1)
+        finite = self.raw_action_finite & torch.isfinite(self.actions).all(-1)
         action = torch.where(finite[:, None], self.actions, 0.)
         out = env.step_core(action, score=self._score)
         failure = out["term"] | ~finite
@@ -192,7 +229,7 @@ class CarryGateProbe:
         env.failed_eval.logical_or_(failure & ~env.done_eval)
         env.done_eval.logical_or_(out["done"] | ~finite)
         state = unflatten_state(out["s1"], object_state=True)
-        self.physical.add(state, self.camera.contacts(), self.commands, out["f"])
+        self.physical.add(state, self.camera.contacts(), self.commands, out["f"], action_finite=finite)
         self.physical_failed.copy_(torch.where(self.physical.failed, self.physical_failed.minimum(env.ep_step),
                                                 self.physical_failed))
         f, ep_step, a_prev = self.live_state
@@ -244,15 +281,17 @@ class CarryGateProbe:
         state, previous, f = env.state(), env.a_prev, env.f
         scene = motion.scene(f)
         xi = normalize_xi(env.xi)
+        route = getattr(self, "dynamics_actions", None)
         depth = policy.encode_depth(self.camera.eval_depth())
         history, alpha = self.history, self.alpha
         alive = torch.ones_like(f, dtype=torch.float32)
-        recovery = self.physical.stages == 4
+        recovery = self.physical.recovery
         for _ in range(horizon):
             cmd = motion.commands.sample_cmd(f, train=False)
             alpha = step_depth_gate(alpha, cmd)
             action = policy.command_encoded(history, depth, cmd, alpha).clamp(-20, 20)
-            next_state, _ = world.step_carry(state, action, previous, xi, scene)
+            a_dyn, ap_dyn = route(action, previous, xi) if route is not None else (action, previous)
+            next_state, _ = world.step_carry(state, a_dyn, ap_dyn, xi, scene)
             depth = world.step_depth(state, next_state, scene, depth)
             f = (f + 1).minimum(self.ends - 1)
             obs = self.mdp.obs(next_state, action, env.xi, f)
@@ -263,7 +302,7 @@ class CarryGateProbe:
         return alive
 
     @torch.inference_mode()
-    def run(self, policy, branch, *, student=None, command_scale=None, steps=None, fast_subset=False,
+    def run(self, policy, branch, *, student=None, ema_actor=None, command_scale=None, steps=None, fast_subset=False,
             world=None, horizon=32, normalize_xi=None):
         started = time.perf_counter()
         if not len(self.motion.names):
@@ -281,6 +320,10 @@ class CarryGateProbe:
         policy = self._snapshot(policy, deploy)
         if alignment:
             self._snapshot(student, True)
+            self.actor_errors.zero_()
+            self.has_ema = ema_actor is not None
+            if self.has_ema:
+                self._snapshot(ema_actor, "ema")
             self.scale.copy_(command_scale)
         self.totals.zero_()
         counts = defaultdict(float)
@@ -288,7 +331,8 @@ class CarryGateProbe:
         if steps is None and not fast_subset and not alignment and self.long_chunk is not None:
             if self.long_probe is None:
                 self.long_probe = CarryGateProbe(self.robot, self.motion, self.mdp, self.device, self.goal_frames,
-                                                 self.hist, chunk_envs=LONG_CLIPS, use_graph=self.use_graph)
+                                                 self.hist, chunk_envs=LONG_CLIPS, use_graph=self.use_graph,
+                                                 dynamics_actions=self.dynamics_actions)
                 self.long_probe._initialize(policy)
             # Both graphs read the parent's fixed-address model snapshot. Merge
             # raw counts before dividing, including horizon-eligible pairs.
@@ -300,17 +344,104 @@ class CarryGateProbe:
         result.update(control_steps=control_steps, seconds=time.perf_counter() - started)
         return result
 
+    @torch.inference_mode()
+    def run_five_task_snapshot(self, weights, *, steps=None):
+        """Complete the same stratified cohort for every candidate. Never score padded rows."""
+        if self.env is None:
+            self._initialize(weights)
+        policy = self._snapshot(weights, True)
+        chunks = self.chunks if self.fast_clips is None else [(self.fast_clips, self.fast_steps)]
+        groups = {key: defaultdict(int) for key in FIVE_TASK_GROUPS}
+        for clips, length in chunks:
+            if steps is not None:
+                clips = clips[self.motion.clip_len[clips] - 1 <= steps]
+                if not len(clips):
+                    continue
+                length = int(self.motion.clip_len[clips].max()) - 1
+            self._reset(clips, deploy=True)
+            stats = UnifiedFiveTaskStats(self.task, clips)
+            n = len(clips)
+            for _ in range(length):
+                frame = self.env.f[:n].clone()
+                self._predict(policy, deploy=True, alignment=False)
+                self._simulate()
+                state = self.env.state(slice(0, n))
+                stats.add(state, self.camera.contacts()[:n], self.commands[:n], frame,
+                          action_finite=self.raw_action_finite[:n])
+            result = stats.summary(self.env.failed_eval[:n])
+            for key, group in groups.items():
+                for metric, value in result["per_stage"].get(key, {}).items():
+                    group[metric] += value
+        return dict(per_stage={k: dict(v) for k, v in groups.items()})
+
+    @torch.inference_mode()
+    def run_loaded05_full(self, weights, branch="student"):
+        """Replay just the loaded stands in one independent, full-length batch."""
+        if branch != "student":
+            raise ValueError("loaded05 safety requires the student branch")
+        motion = self.motion
+        loaded = (motion.clip_stage == 4) & ~motion.is_recovery_stage & motion.scenes[:, 0].bool()
+        clips = loaded.nonzero().flatten()
+        if not len(clips):
+            return dict(n_clips=0, full_rollout=False)
+        transitions = motion.clip_len[clips] - 1
+        if len(clips) != 16 or not bool((transitions == 299).all()):
+            raise ValueError("loaded05_full_299 expects 16 loaded stands of 300 frames each")
+        devices = [torch.device(self.device)] if torch.device(self.device).type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            probe = CarryGateProbe(self.robot, motion, self.mdp, self.device, self.goal_frames, self.hist,
+                                   chunk_envs=len(clips), use_graph=False, dynamics_actions=self.dynamics_actions)
+            try:
+                probe._initialize(weights)
+                policy = probe._snapshot(weights, True)
+                steps = probe._run_chunks([(clips, int(transitions.max()))], defaultdict(float), policy,
+                                          deploy=True, alignment=False, steps=None, world=None,
+                                          horizon=32, normalize_xi=None)
+                if bool(probe.physical.active.any()):
+                    raise RuntimeError("loaded05 full replay ended with active clips")
+                return dict(full_rollout=True, control_steps=steps, **probe.physical.loaded05_summary(full_rollout=True))
+            finally:
+                probe.close()
+
+    def _physical_counts(self, *, full_rollout):
+        p = self.physical
+        counts = dict(physical_failed=p.failed.sum(), safety_failed=p.safety_failed.sum(),
+                      nonfinite_failed=p.nonfinite_failed.sum())
+        if full_rollout:
+            counts.update(physical_completed=p.completed.sum(),
+                          physical_completed_legacy_strict=p.completed_legacy_strict.sum())
+        labels = {"n_clips": "rollouts", "task_failed_union": "task_failed"}
+        for key, value in p.loaded05_counts(full_rollout=full_rollout).items():
+            # Keep the gate's flat metrics unchanged. Diagnostics live in the independent summary.
+            if key in ("phys_failed", "cmd_comp_slip_failed", "vel_slip_failed"):
+                continue
+            counts[f"loaded05_{labels.get(key, key)}"] = value
+        empty05 = (p.stages == 4) & ~p.recovery & ~p.scenes[..., 0].bool()
+        for name, group in (("stage_3", p.stages == 3), ("05_empty", empty05)):
+            mask = self.valid & group
+            counts[f"{name}_rollouts"] = mask.sum()
+            counts[f"{name}_tracking_failed"] = (mask & self.env.failed_eval).sum()
+            counts[f"{name}_safety_failed"] = (mask & p.safety_failed).sum()
+            if full_rollout:
+                counts[f"{name}_completed"] = (mask & p.completed).sum()
+                counts[f"{name}_task_failed"] = (mask & ~p.completed).sum()
+        return counts
+
     def _run_chunks(self, chunks, counts, policy, deploy, alignment, steps, world, horizon, normalize_xi):
         control_steps = 0
         predict = lambda: self._predict(policy, deploy=deploy, alignment=alignment)
-        mode = deploy, alignment
+        mode = deploy, alignment, alignment and "ema" in self.models
         for clips, full_steps in chunks:
             self._reset(clips, deploy)
             max_steps = min(steps, full_steps) if steps is not None else full_steps
             if world is not None:
                 eligible = self.valid & (self.ends - self.env.f >= horizon)
                 imagined = self._imagined_survival(policy, world, horizon, normalize_xi)
+            n = len(clips)
+            unified = UnifiedFiveTaskStats(self.task, clips) if deploy and steps is None else None
             for tick in range(max_steps):
+                if unified is not None:
+                    frame = self.env.f[:n].clone()
                 if self.use_graph and not self.env.pipe.stateful and tick >= 3:
                     if mode not in self.graphs:
                         self.graphs[mode] = self._capture(predict)
@@ -321,24 +452,38 @@ class CarryGateProbe:
                 else:
                     predict()
                     self._simulate()
+                if unified is not None:
+                    unified.add(self.env.state(slice(0, n)), self.camera.contacts()[:n], self.commands[:n],
+                                frame, action_finite=self.raw_action_finite[:n])
                 control_steps += 1
                 if steps is None and (tick + 1) % 32 == 0:
                     active = ~self.env.done_eval
                     if deploy:
-                        active = active | self.physical.active
+                        active = (active | self.physical.active)[:n] | unified.active
                     if not bool(active.any()):
                         break
+            if unified is not None:
+                summary = unified.summary(self.env.failed_eval[:n])
+                # Count only completed 299-transition stands toward the deploy cohort.
+                counts["loaded_full"] += int((unified.loaded & ~unified.active &
+                                              (unified.end - unified.start == 299)).sum())
+                groups = counts.setdefault("groups", {})
+                for name, row in summary["per_stage"].items():
+                    group = groups.setdefault(name, defaultdict(int))
+                    for key in ("n", "P", "T_A", "T_B", "Y"):
+                        group[key] += row[key]
             n50 = self.valid & (self.motion.clip_len[self.motion.clip_id[self.env.f]] > 50)
-            stats = [self.env.failed_eval.sum(), n50.sum(), (n50 & (self.tracking_failed > 50)).sum()]
-            keys = ["failed", "n50", "survived50"]
+            stats = dict(failed=self.env.failed_eval.sum(), n50=n50.sum(),
+                         survived50=(n50 & (self.tracking_failed > 50)).sum())
             if deploy:
-                stats.extend((self.physical.failed.sum(), self.physical.completed.sum()))
-                keys.extend(("physical_failed", "physical_completed"))
+                stats.update(self._physical_counts(full_rollout=steps is None))
             if world is not None:
-                stats.extend((eligible.sum(), (eligible & (self.physical_failed > horizon)).sum(),
-                              torch.where(eligible, imagined, 0.).sum()))
-                keys.extend(("paired", "real", "imagined"))
-            for key, value in zip(keys, torch.stack(stats).tolist()):
+                stats.update(paired=eligible.sum(), real=(eligible & (self.physical_failed > horizon)).sum(),
+                             imagined=torch.where(eligible, imagined, 0.).sum())
+                # Pool eligible trajectories (including long-probe chunks) before computing BSS.
+                counts.setdefault("real_pairs", []).append((self.physical_failed > horizon)[eligible])
+                counts.setdefault("imag_pairs", []).append(imagined[eligible])
+            for key, value in zip(stats, torch.stack(tuple(stats.values())).tolist()):
                 counts[key] += value
         return control_steps
 
@@ -348,18 +493,62 @@ class CarryGateProbe:
             result["survival_50"] = counts["survived50"] / counts["n50"]
         if deploy:
             result["physical_survival"] = 1. - counts["physical_failed"] / n
+            result["safety_survival"] = 1. - counts["safety_failed"] / n
+            result.update({key: int(value) for key, value in counts.items()
+                           if key.startswith(PROBE_COUNT_PREFIXES) or key in ("safety_failed", "nonfinite_failed")})
             if steps is None:
                 result["physical_success"] = counts["physical_completed"] / n
+                result["physical_completed_legacy_strict"] = int(counts["physical_completed_legacy_strict"])
+                groups = counts.get("groups", {})
+                if groups:
+                    # summary includes a stage-05 aggregate alongside the two zero-stand subsets.
+                    # Keep a disjoint partition, including recovery clips in mixed datasets.
+                    groups = dict(groups)
+                    if {"05_zero_stand", "empty05", "loaded05"} <= groups.keys():
+                        aggregate = groups.pop("05_zero_stand")
+                        recovery = {k: v - groups["empty05"][k] - groups["loaded05"][k]
+                                    for k, v in aggregate.items()}
+                        if recovery["n"]:
+                            groups["05_stand_up"] = recovery
+                    if sum(row["n"] for row in groups.values()) != n:
+                        raise ValueError("unified stage counts do not cover the rollout cohort")
+                    stages = {k: dict(v, rollouts=v["n"], passed=v["P"]) for k, v in groups.items()}
+                    result.update(gate_scorer_version="legacy_v1+unified_v1", unified_per_stage=stages)
+                    for key in ("P", "Y", "T_A", "T_B"):
+                        total = sum(row[key] for row in stages.values())
+                        result["unified_" + ("physical_success" if key == "P" else key)] = total / n
+                    for tag, name in (("loaded05", "loaded05"), ("02", "02_carry_move")):
+                        group = stages.get(name, {})
+                        size, passed = group.get("n", 0), group.get("P", 0)
+                        if tag == "loaded05" and counts["loaded_full"] != size:
+                            size, passed = 0, 0
+                        for key, value in dict(rollouts=size, passed=passed, failed=size - passed,
+                                               pass_rate=passed / size if size else None).items():
+                            result[f"unified_{tag}_{key}"] = value
         if alignment:
             latent, cosine, mse, depth, samples = self.totals.tolist()
+            live_mse, ema_mse = self.actor_errors.tolist()
+            if samples and self.has_ema:
+                result["action_rms_ema"] = (ema_mse / samples) ** .5
             result["alignment_samples"] = int(samples)
             if samples:
                 result.update(latent_loss=latent / samples, cosine=cosine / samples,
+                              action_rms_frozen=(mse / samples) ** .5, action_rms_live=(live_mse / samples) ** .5,
                               action_rms=(mse / samples) ** .5, depth_cosine=depth / samples)
         if world is not None:
             count = counts["paired"]
             result.update(paired_rollouts=int(count), real_survival_b=counts["real"] / count if count else None,
                           imag_survival_b=counts["imagined"] / count if count else None)
+            result.update(paired_brier=None, paired_failed_count=int(count - counts["real"]), paired_failed_mae=None,
+                          paired_bss=None, paired_bss_status="INSUFFICIENT_FAILURES")
+            if count:
+                try:
+                    pairs = paired_survival_scores(torch.cat(counts["real_pairs"]), torch.cat(counts["imag_pairs"]))
+                except ValueError:
+                    # Preserve the legacy aggregates. Deploy admission requires valid paired scores.
+                    result["paired_bss_status"] = "INVALID"
+                else:
+                    result.update({k: v for k, v in pairs.items() if k.startswith("paired_")})
         return result
 
 

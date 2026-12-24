@@ -1,7 +1,0 @@
-﻿stage,number,clip,video_from_s,video_to_s,baseline_success,best_success,final_success,baseline_end_s,best_end_s,final_end_s,reference_s
-05_stand_up,1,05_stand_up/fallAndGetUp3_subject1,0.0,102.8,1,1,1,102.16,102.16,102.16,102.16
-05_stand_up,2,05_stand_up/fallAndGetUp1_subject5,102.8,189.4,0,0,0,85.96,68.12,68.12,168.2
-05_stand_up,3,05_stand_up/fallAndGetUp2_subject3,189.4,353.96,1,0,0,163.9,121.02,121.02,163.9
-05_stand_up,4,05_stand_up/fallAndGetUp1_subject1,353.96,477.44,0,0,0,86.84,122.82,122.82,168.2
-05_stand_up,5,05_stand_up/fallAndGetUp2_subject2,477.44,605.4,0,0,0,127.32,79.98,79.98,163.9
-05_stand_up,6,05_stand_up/fallAndGetUp1_subject4,605.4,774.24,0,1,1,7.7,168.2,168.2,168.2
