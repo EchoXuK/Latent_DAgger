@@ -1,0 +1,1166 @@
+{
+  "run": "teacher_joint16_v3_f0_s0",
+  "iteration_cutoff": 6500,
+  "trace": [
+    "Training schedule: iterations=8000, lr_decay_iters=8000, wm_only_iters=400, pi_lr_mult=3.0, pi_ema=0.995",
+    "box_carry: 820 clips, 251674 frames at 50 Hz",
+    "Parameters {'policy': 10004109, 'world': 4417536, 'decoders': 1694939, 'critic': 368129, 'failure': 360705}",
+    "Warp 1.14.0 initialized:",
+    "     \"cuda:0\"   : \"NVIDIA GeForce RTX 4090\" (47 GiB, sm_89, mempool enabled)",
+    "--eprobe: 128 probe worlds (tiles of 150 frames)",
+    "Frozen WM box scale {'stage': 0, 'total': 75168, 'boxed': 61323, 'weight': 1.2257717332811506}",
+    "cuda_graph: captured wm_update in 0.5 s, 17.8 GB reserved",
+    "policy updates start at iteration 400",
+    "cuda_graph: captured actor_update in 1.1 s, 24.2 GB reserved",
+    "cuda_graph: captured critic_update in 0.1 s, 26.0 GB reserved",
+    "--lr_decay_ret: deadline --lr_decay_by 1400 at it 1400: policy LR x3.0 -> x1 over 300 its"
+  ],
+  "attempts": {
+    "teacher_joint16_v3_f0_s0_oom_132430": {
+      "args_identical": true,
+      "effective_args_identical": true,
+      "error": "RuntimeError: Graph creation error: Warp CUDA error 2: out of memory (in function wp_cuda_graph_create_exec, /builds/omniverse/warp/warp/native/warp.cu:3430)",
+      "calls": [
+        "_contextlib.py, line 124, in decorate_context",
+        "train.py, line 3086, in collect_tri_step",
+        "env.py, line 922, in step_core",
+        "sim.py, line 496, in step",
+        "context.py, line 10482, in capture_launch"
+      ]
+    },
+    "teacher_joint16_v3_f0_s0_oom_132807": {
+      "args_identical": true,
+      "effective_args_identical": true,
+      "error": "RuntimeError: Graph creation error: Warp CUDA error 2: out of memory (in function wp_cuda_graph_create_exec, /builds/omniverse/warp/warp/native/warp.cu:3430)",
+      "calls": [
+        "_contextlib.py, line 124, in decorate_context",
+        "train.py, line 3086, in collect_tri_step",
+        "env.py, line 922, in step_core",
+        "sim.py, line 496, in step",
+        "context.py, line 10482, in capture_launch"
+      ]
+    }
+  },
+  "checkpoints": {
+    "ckpt_006452.pt": {
+      "iteration": 6452,
+      "sim_steps": 33296384,
+      "saved_at": "2026-12-25 14:55:28",
+      "sha256": "a099e4e6f8ca1edd9d17ee422c159c612112991e37a5bab63a13055a9a3b79d5",
+      "size_bytes": 40049825,
+      "keys": [
+        "args",
+        "iteration",
+        "pi",
+        "saved_at",
+        "sim_steps",
+        "wall_time"
+      ],
+      "network_finite": {
+        "pi": true
+      }
+    },
+    "full_I003500.pt": {
+      "iteration": 3500,
+      "sim_steps": 18182144,
+      "saved_at": "2026-12-25 14:23:00",
+      "sha256": "fea3af8dbaba344822aebaf062baccba07211f1c8891a95cbeb4e45050ad0426",
+      "size_bytes": 223092925,
+      "keys": [
+        "args",
+        "critic",
+        "critic_input_version",
+        "ctrl",
+        "decoders",
+        "fail_head",
+        "iteration",
+        "nonfinite",
+        "opt_fail",
+        "opt_pi",
+        "opt_v",
+        "opt_wm",
+        "pi",
+        "pi_avg",
+        "pi_live",
+        "saved_at",
+        "sim_steps",
+        "wall_time",
+        "wm",
+        "wm_arch_version",
+        "wrist_schedule",
+        "xi_slices"
+      ],
+      "network_finite": {
+        "pi": true,
+        "wm": true,
+        "critic": true,
+        "decoders": true,
+        "fail_head": true,
+        "pi_live": true
+      },
+      "wrist_schedule": {
+        "index": 0,
+        "updates": 3100,
+        "baseline": 0.00019876137375831603,
+        "previous": 0.8547409842101428,
+        "rejected": 14,
+        "last_p99": 0.0036688777804374695,
+        "last_lost3": 0.010230127693410064,
+        "last_invalid": 0.0,
+        "baseline_rate": 0.8547409842101428
+      }
+    }
+  },
+  "history_layout": {
+    "frame_batch_bytes": 4718592,
+    "depth_ring_length": 4,
+    "full_history_bytes": 13589544960,
+    "compact_tail_bytes": 28311552
+  },
+  "input_prefix_sha256": {
+    "args.json": "aaf885e6f5d867695ffca3f313a08f3feb27f0125cbe48897d2c5f199bc9efd8",
+    "effective_args_diff.json": "bc10c4696c21c86de0920492c7cedb8c1e8decebbdcbd435778982932a4f39d5",
+    "policy_start.txt": "e4df891c484d7abb985dadf539fa1883a646dab6337af5cae4159c587b7050cc",
+    "train_log.csv": "089fa304c011dfc8cfceb6e2725a732c12506777b37ca4ba87b8552f50613454",
+    "tri_metrics.csv": "93666ebcf0cb7a507728acb6da7dca0dc283848f3d67fe801139b510952e3b36",
+    "depth_geometry.csv": "3de7393ba1063c8421cc289a2a80aca982bfa4af02aea89b5b048f4e8cf410a7",
+    "v3_metrics.jsonl": "9309a3f679143e0d4fdb9cf544e8300edaeb16caf342c94b99ce40bc0066fb47",
+    "joint_replay.jsonl": "ccfd0e798fc9c7ee9e6d4da741fc6bd7d8e9879f65a9b579e14f90fc65fae4ab",
+    "stdout.log": "6fc6960d0d54627c4d82ec9c8354e281a5c7d3c471a10dff5990b6030149094f"
+  },
+  "config": {
+    "dr_profile": "deploy_v1",
+    "wm_joint_wrist_contact": true,
+    "wm_wrist_contact_modes": false,
+    "wm_joint_contact_modes": true,
+    "wm_lag_mode": "layer2_structural",
+    "task": "box_carry",
+    "policy_mode": "tri_latent",
+    "tri_variant": "direct_body_p2",
+    "render_mesh_dedup": "on",
+    "render_reset_subset": "on",
+    "tri_actor_input": "reencoded",
+    "student_mode": "off",
+    "warm_start_ckpt": null,
+    "freeze_teacher_backbones": false,
+    "full_at_iters": "400,1500,2500,3500,8000",
+    "teacher_hold_scale": 1.5,
+    "teacher_nonboth_add": 0.6,
+    "teacher_pd_agg": "mean",
+    "joint_replay_proposal": "support",
+    "joint_replay_kappa": 4.0,
+    "joint_replay_mode_score": "rsqrt",
+    "wm_joint_prior_head": true,
+    "wm_prior_detach_multistep": true,
+    "wm_aux_event_detach": false,
+    "actor_wrist_geom_grad": true,
+    "teacher_stage04_cap": 0.12,
+    "teacher_loaded05_floor": 0.06,
+    "contact_fail_reset_share": 0.0,
+    "teacher_streak_scale": 0.0,
+    "wm_aux_event_weight": 0.1,
+    "wm_prior_loss_weight": 0.3,
+    "wm_mode_supervision_weight": 0.1,
+    "teacher_pd_scale": 1.0,
+    "teacher_pd_u0": 0.8,
+    "teacher_pd_vel_scale": 3.0,
+    "teacher_geom_scale": 0.0,
+    "teacher_geom_tip_weight": 0.25,
+    "teacher_pd_tail_cap": 8.0,
+    "teacher_loaded05_still_scale": 0.0,
+    "reset_soft_bin_cap": 0.005,
+    "teacher_warmup_gate": false,
+    "teacher_warmup_gate_min_pos": 20,
+    "no_detach_wrist_state": false,
+    "migrate_deploy_gate_teacher": null,
+    "expected_teacher_sha256": null,
+    "expected_student_sha256": null,
+    "joint_decay_end": null,
+    "deploy_teacher_tapes": null,
+    "deploy_eval_envs": 256,
+    "deploy_eval_steps": 80,
+    "deploy_gate_only": false,
+    "teacher_ckpt": null,
+    "stage1_wm_updates": null,
+    "stage1_5_iters": null,
+    "pi_warmup_iters": null,
+    "pi_lr": null,
+    "anchor_weight": null,
+    "dagger_weight": null,
+    "stage2_cmd_bptt_lr": null,
+    "rung_steps": null,
+    "gate_interval": null,
+    "stage2_pass_windows": null,
+    "gate_chunk_envs": null,
+    "stage3_safety_every": 0,
+    "stage3_unfreeze_depth": null,
+    "stage3_lr_min": null,
+    "stage3_decay_iters": null,
+    "stage3_decay_start": null,
+    "alternating_test": null,
+    "cmd_lr": null,
+    "cmd_lr_min": null,
+    "cmd_action_weight": null,
+    "predict_rel_root": false,
+    "replay_policy_depth": true,
+    "safe_yaw_cmd": false,
+    "approach_tilt_mode": "fixed",
+    "approach_tilt_margin": 0.25,
+    "approach_start_boost": 0.0,
+    "table_pen_weight": 0.0,
+    "loaded05_slip_weight": 0.0,
+    "loaded05_detach_weight": 0.0,
+    "loaded05_box_still_weight": 0.0,
+    "loaded05_start_boost": 0.0,
+    "cmd_dim": 7,
+    "zero_cmd_stab_weight": null,
+    "student_reward_blend": null,
+    "student_track_term": null,
+    "stage3_dagger_weight": null,
+    "tracking_gate_min": null,
+    "student_reward": "soft_track",
+    "carry_nconmax": null,
+    "depth_chunk": 512,
+    "robot": "g1",
+    "num_envs": 4096,
+    "iterations": 8000,
+    "buffer_steps": 320,
+    "utd": 0.8,
+    "horizon": 32,
+    "goal_frames": 10,
+    "hist": 10,
+    "wm_window": 8,
+    "wm_batches": 5,
+    "actor_updates": 1,
+    "critic_cadence": "actor",
+    "wrist_sampling": "joint_importance",
+    "wm_batch": 2048,
+    "pi_batch": 2048,
+    "lr": 0.0004,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "action_noise": 0.1,
+    "critic_epochs": 5,
+    "critic_minibatches": 4,
+    "wm_hidden": "1024,1024,1024",
+    "enc_hidden": "2048,1024,512,256",
+    "dec_hidden": "2048,1024,512,256",
+    "no_sync": true,
+    "fail_reset": 0.3,
+    "fused_adam": true,
+    "pi_beta1": 0.9,
+    "pi_clip_value": 0.1,
+    "fused_rot": true,
+    "compile_more": true,
+    "pi_ema": 0.995,
+    "warmup_steps": 64,
+    "contact_reward": 0.6,
+    "wm_structured": true,
+    "wm_mirror": 0.5,
+    "pi_opt": "muon",
+    "wm_opt": "muon",
+    "wm_only_iters": 400,
+    "bin_fix": true,
+    "pi_lr_mult": 3.0,
+    "lr_decay_ret": 0.75,
+    "lr_decay_len": 300,
+    "lr_decay_by": 1400,
+    "ref_contact_fix": true,
+    "pi_ref_skip": false,
+    "eprobe_share": 0.15,
+    "eprobe_tile": 150,
+    "eprobe_lead_min": 30,
+    "eprobe_lead_max": 75,
+    "eprobe_every": 250,
+    "eprobe_start": 1000,
+    "eprobe_win": 10,
+    "eprobe_decay": 0.5,
+    "eprobe_graph": false,
+    "eprobe_async": 0,
+    "collect_graph": false,
+    "reset_masked": false,
+    "graph_early": true,
+    "cuda_graph": true,
+    "lr_decay_iters": 8000,
+    "full_at_updates": [],
+    "ckpt_every": 100000,
+    "ckpt_light": true,
+    "rolling_full": true,
+    "ckpt_minutes": 5.0,
+    "max_hours": null,
+    "throughput_every": 0,
+    "log_every": 100,
+    "motion_dir": "box_carry_three_stage_v2/augmented_zero_stand_v2",
+    "log_dir": "logs/teacher_joint16_v3_f0_s0",
+    "seed": 0,
+    "resume": null,
+    "amp": "bf16",
+    "l05_dagger_scale": 1.0,
+    "l05_fit_latent_scale": 1.0,
+    "l05_fit_act_scale": 1.0,
+    "place_tilt_mode": "fixed",
+    "place_tilt_margin": 0.25,
+    "student_local_term_stages": "",
+    "online_override_pure_cmd": false,
+    "online_zero_cmd_prob": 0.0,
+    "online_zero_hold_steps": 100,
+    "zero_cmd_cont_stab_weight": 0.0,
+    "causal_ramp_aug_prob": 0.0,
+    "causal_ramp_supervise": false,
+    "cmd_norm_include_online": false,
+    "imagine_sensor_delay": false,
+    "aux_geom_at_img_time": false,
+    "student_causal_heading": false,
+    "student_keep_local_safety": false,
+    "cmd_align_live_actor": false,
+    "student_unified_cmd_opt": false,
+    "student_wrist_pd_scale": 0.0,
+    "student_wrist_pd_tail_cap": 0.0,
+    "student_wrist_pd_u0": 0.8,
+    "student_wrist_pd_agg": "lse",
+    "branch_a_hold_scale": 0.0,
+    "branch_a_nonboth_add": 0.0,
+    "branch_a_pd_scale": 0.0,
+    "branch_a_pd_u0": 0.8,
+    "branch_a_pd_vel_scale": 3.0,
+    "branch_a_pd_tail_cap": 0.0,
+    "branch_a_pd_agg": "lse",
+    "student_cmd_fit_weight": 1.0,
+    "student_cmd_rl_weight": 1.0,
+    "stage2_loaded05_p_min": 0.75,
+    "wrist_geom_eta": null,
+    "pd_leak_slope": 0.05,
+    "student_cap_mode": "legacy",
+    "student_soft_reg_mode": "fixed",
+    "student_ctx_dim": 0,
+    "moving_command_override": 0.0,
+    "replay_classes": 20,
+    "parent_split": "scripts/parent_folds_v3.json",
+    "fold": 0,
+    "solid_tables": true,
+    "grip_reset": true,
+    "causal_velocity": false,
+    "stratify04": false,
+    "recover_heading": true,
+    "teacher_sensor_queue": true,
+    "freeze_box_weight": true,
+    "diagnostic_fork": false,
+    "v3_carry": true,
+    "eta_smoke": false,
+    "paired_critic": true,
+    "exact_soles": true,
+    "local_velocity": true,
+    "anisotropic_feet": true,
+    "adaptive_stand_height": false,
+    "sole_stability": false,
+    "eq_weight": 0.0,
+    "acceleration_weight": 0.0,
+    "position_weight": 0.0,
+    "swing_weight": 0.0,
+    "foot_xy_std": 0.09,
+    "foot_z_std": 0.045,
+    "critic_prev_action": true,
+    "critic_mask_unboxed": false,
+    "student_local_term_mask": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "detach_wrist_state": true,
+    "split_digest": "02695e051efd818e08a10c532688ce5e66c81f7f3737f2dbdcf4af0a6d29ac0f"
+  },
+  "effective_args_diff": [
+    {
+      "key": "actor_updates",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 1
+    },
+    {
+      "key": "actor_wrist_geom_grad",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "anisotropic_feet",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "approach_start_boost",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "approach_tilt_margin",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.25
+    },
+    {
+      "key": "approach_tilt_mode",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "fixed"
+    },
+    {
+      "key": "bin_fix",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "branch_a_hold_scale",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "branch_a_nonboth_add",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "branch_a_pd_agg",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "lse"
+    },
+    {
+      "key": "branch_a_pd_scale",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "branch_a_pd_tail_cap",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "branch_a_pd_u0",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.8
+    },
+    {
+      "key": "branch_a_pd_vel_scale",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 3.0
+    },
+    {
+      "key": "buffer_steps",
+      "source": "preset",
+      "default": 1000,
+      "prior": null,
+      "final": 320
+    },
+    {
+      "key": "ckpt_every",
+      "source": "preset",
+      "default": 2000,
+      "prior": null,
+      "final": 100000
+    },
+    {
+      "key": "ckpt_light",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "ckpt_minutes",
+      "source": "preset",
+      "default": 3.0,
+      "prior": null,
+      "final": 5.0
+    },
+    {
+      "key": "cmd_dim",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 7
+    },
+    {
+      "key": "compile_more",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "contact_reward",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.6
+    },
+    {
+      "key": "critic_cadence",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "actor"
+    },
+    {
+      "key": "cuda_graph",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "detach_wrist_state",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "dr_profile",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "deploy_v1"
+    },
+    {
+      "key": "eprobe_every",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 250
+    },
+    {
+      "key": "eprobe_lead_max",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 75
+    },
+    {
+      "key": "eprobe_lead_min",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 30
+    },
+    {
+      "key": "eprobe_share",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": 0.15
+    },
+    {
+      "key": "eprobe_start",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 1000
+    },
+    {
+      "key": "eprobe_tile",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 150
+    },
+    {
+      "key": "exact_soles",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "fail_reset",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.3
+    },
+    {
+      "key": "fold",
+      "source": "cli",
+      "default": 0,
+      "prior": null,
+      "final": 0
+    },
+    {
+      "key": "foot_z_std",
+      "source": "preset",
+      "default": 0.09,
+      "prior": null,
+      "final": 0.045
+    },
+    {
+      "key": "freeze_box_weight",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "full_at_iters",
+      "source": "cli",
+      "default": "",
+      "prior": null,
+      "final": "400,1500,2500,3500,8000"
+    },
+    {
+      "key": "fused_adam",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "fused_rot",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "graph_early",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "grip_reset",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "iterations",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": 8000
+    },
+    {
+      "key": "joint_replay_kappa",
+      "source": "cli",
+      "default": 4.0,
+      "prior": null,
+      "final": 4.0
+    },
+    {
+      "key": "joint_replay_proposal",
+      "source": "cli",
+      "default": "legacy",
+      "prior": null,
+      "final": "support"
+    },
+    {
+      "key": "loaded05_box_still_weight",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "loaded05_detach_weight",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "loaded05_slip_weight",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "loaded05_start_boost",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "local_velocity",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "log_dir",
+      "source": "preset",
+      "default": "logs/run",
+      "prior": null,
+      "final": "logs/teacher_joint16_v3_f0_s0"
+    },
+    {
+      "key": "log_every",
+      "source": "preset",
+      "default": 50,
+      "prior": null,
+      "final": 100
+    },
+    {
+      "key": "lr",
+      "source": "preset",
+      "default": 0.0002,
+      "prior": null,
+      "final": 0.0004
+    },
+    {
+      "key": "lr_decay_by",
+      "source": "preset",
+      "default": 0,
+      "prior": null,
+      "final": 1400
+    },
+    {
+      "key": "lr_decay_iters",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": 8000
+    },
+    {
+      "key": "lr_decay_ret",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.75
+    },
+    {
+      "key": "motion_dir",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": "box_carry_three_stage_v2/augmented_zero_stand_v2"
+    },
+    {
+      "key": "no_sync",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "paired_critic",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "parent_split",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "scripts/parent_folds_v3.json"
+    },
+    {
+      "key": "pd_leak_slope",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.05
+    },
+    {
+      "key": "pi_batch",
+      "source": "preset",
+      "default": 4096,
+      "prior": null,
+      "final": 2048
+    },
+    {
+      "key": "pi_ema",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.995
+    },
+    {
+      "key": "pi_lr_mult",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 3.0
+    },
+    {
+      "key": "pi_opt",
+      "source": "preset",
+      "default": "adam",
+      "prior": null,
+      "final": "muon"
+    },
+    {
+      "key": "policy_mode",
+      "source": "preset",
+      "default": "legacy",
+      "prior": null,
+      "final": "tri_latent"
+    },
+    {
+      "key": "predict_rel_root",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": false
+    },
+    {
+      "key": "recover_heading",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "ref_contact_fix",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "render_mesh_dedup",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "on"
+    },
+    {
+      "key": "render_reset_subset",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "on"
+    },
+    {
+      "key": "replay_classes",
+      "source": "preset",
+      "default": 16,
+      "prior": null,
+      "final": 20
+    },
+    {
+      "key": "replay_policy_depth",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "reset_soft_bin_cap",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.005
+    },
+    {
+      "key": "rolling_full",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "seed",
+      "source": "cli",
+      "default": 0,
+      "prior": null,
+      "final": 0
+    },
+    {
+      "key": "solid_tables",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "split_digest",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "02695e051efd818e08a10c532688ce5e66c81f7f3737f2dbdcf4af0a6d29ac0f"
+    },
+    {
+      "key": "stage3_safety_every",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0
+    },
+    {
+      "key": "student_local_term_mask",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "key": "student_mode",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "off"
+    },
+    {
+      "key": "student_reward",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "soft_track"
+    },
+    {
+      "key": "student_track_term",
+      "source": "preset",
+      "default": "==SUPPRESS==",
+      "prior": null,
+      "final": null
+    },
+    {
+      "key": "table_pen_weight",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": 0.0
+    },
+    {
+      "key": "task",
+      "source": "cli",
+      "default": "tracking",
+      "prior": null,
+      "final": "box_carry"
+    },
+    {
+      "key": "teacher_hold_scale",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 1.5
+    },
+    {
+      "key": "teacher_loaded05_floor",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.06
+    },
+    {
+      "key": "teacher_nonboth_add",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.6
+    },
+    {
+      "key": "teacher_pd_agg",
+      "source": "preset",
+      "default": "lse",
+      "prior": null,
+      "final": "mean"
+    },
+    {
+      "key": "teacher_pd_scale",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 1.0
+    },
+    {
+      "key": "teacher_pd_tail_cap",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 8.0
+    },
+    {
+      "key": "teacher_pd_u0",
+      "source": "cli",
+      "default": 0.8,
+      "prior": null,
+      "final": 0.8
+    },
+    {
+      "key": "teacher_pd_vel_scale",
+      "source": "cli",
+      "default": 3.0,
+      "prior": null,
+      "final": 3.0
+    },
+    {
+      "key": "teacher_sensor_queue",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "teacher_stage04_cap",
+      "source": "cli",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.12
+    },
+    {
+      "key": "tri_actor_input",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "reencoded"
+    },
+    {
+      "key": "tri_variant",
+      "source": "preset",
+      "default": null,
+      "prior": null,
+      "final": "direct_body_p2"
+    },
+    {
+      "key": "utd",
+      "source": "preset",
+      "default": 0.4,
+      "prior": null,
+      "final": 0.8
+    },
+    {
+      "key": "v3_carry",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "wm_aux_event_detach",
+      "source": "preset",
+      "default": true,
+      "prior": null,
+      "final": false
+    },
+    {
+      "key": "wm_aux_event_weight",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.1
+    },
+    {
+      "key": "wm_batches",
+      "source": "preset",
+      "default": 10,
+      "prior": null,
+      "final": 5
+    },
+    {
+      "key": "wm_hidden",
+      "source": "preset",
+      "default": "2048,2048,2048",
+      "prior": null,
+      "final": "1024,1024,1024"
+    },
+    {
+      "key": "wm_joint_contact_modes",
+      "source": "cli",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "wm_joint_prior_head",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "wm_joint_wrist_contact",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "wm_lag_mode",
+      "source": "cli",
+      "default": "auto",
+      "prior": null,
+      "final": "layer2_structural"
+    },
+    {
+      "key": "wm_mirror",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.5
+    },
+    {
+      "key": "wm_mode_supervision_weight",
+      "source": "preset",
+      "default": 0.0,
+      "prior": null,
+      "final": 0.1
+    },
+    {
+      "key": "wm_only_iters",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": 400
+    },
+    {
+      "key": "wm_opt",
+      "source": "preset",
+      "default": "adam",
+      "prior": null,
+      "final": "muon"
+    },
+    {
+      "key": "wm_structured",
+      "source": "preset",
+      "default": false,
+      "prior": null,
+      "final": true
+    },
+    {
+      "key": "wrist_sampling",
+      "source": "cli",
+      "default": null,
+      "prior": null,
+      "final": "joint_importance"
+    }
+  ]
+}
