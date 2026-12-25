@@ -1,0 +1,1229 @@
+scope:
+- 本机静态快照。参数量按各网络 weight 和 bias 计，含 LayerNorm，逐张量 L2 使用 FP64。
+- 检查所列网络全部张量。pi 为部署视图，未重复统计 pi_live、EMA 缓存、优化器或历史最佳副本。
+- teacher_pi 为学生文件内的冻结参考，和独立教师分列。缺失的网络未随该权重保存。
+- RunningNorm 记录各维均值和方差的范围及平均值。深度门控为外部标量乘法，参数量 0。
+- ONNX 检查器核对图，CPU ORT 运行导出脚本 samples() 的 64 组固定探针，种子 8500。
+- synthetic_range 为探针极值，布尔量按 0/1 记。相对根残差为相对单位旋转 6D 表示的预测增量，非真实误差。
+- 关节顺序与六组电机元数据已逐项比对，数值见 04。两图均源于旧学生 8500。
+interface:
+  body_history: 10 × 93，原始本体帧没有统一硬边界
+  depth_image: 0..1，近远裁剪和归一化见 deploy/sim/depth_sensor.py
+  command: 三速度、四模式位、三姿态量，速度人工输入限幅见 04
+  alpha_d: 0..1，每个策略周期步进 0.1
+  actions: 截幅 -20..20，目标弧度为 Q0 + SCALE * actions
+  latent_z_b: cmd_ln 后 tanh，-1..1
+  raw_finite: 原始动作与潜变量全部有限时为真
+  raw_max_abs: 未截幅动作绝对峰值，允许 0..20
+checkpoints:
+  fold0_teacher_snapshot:
+    path: logs/teacher_joint16_v3_f0_s0/last.pt
+    bytes: 223092925
+    sha256: 16b68480704e3e041ea42d361d9756a2b91f81ec221c32a9b3f67fd462d19147
+    iteration: 1500
+    saved_at: '2026-12-25 14:01:11'
+    sim_steps: 7942144
+    nonfinite_counter: 0
+    has_nan_or_inf: false
+    networks:
+      wm:
+        parameters: 4417536
+        finite: true
+        running_norm:
+          in_norm: {size: 351, count: 7925823.0, mean_range: [-1.4341638088226318, 1.076604962348938], mean_avg: 0.00019002913117261035, variance_range: [1.6504392988281325e-05, 9.322362899780273], variance_avg: 0.6830795267824551}
+          out_norm: {size: 70, count: 7925823.0, mean_range: [-0.023985404521226883, 0.031178414821624756], mean_avg: 0.0010882920070425938, variance_range: [3.646310986482604e-08, 6.066090106964111], variance_avg: 0.8191431221444296}
+          inc_norm: {size: 70, count: 7925823.0, mean_range: [-0.023985404521226883, 0.031178414821624756], mean_avg: 0.00133196483626047, variance_range: [2.2931801140657626e-05, 6.066090106964111], variance_avg: 0.8197195891554656}
+          box_in_norm: {size: 24, count: 6639447.0, mean_range: [-1.0046664476394653, 0.9743704795837402], mean_avg: 0.013148846085338542, variance_range: [0.0002538536209613085, 2.173213481903076], variance_avg: 0.6346096996179161}
+          box_out_norm: {size: 12, count: 6639447.0, mean_range: [-0.04368043318390846, 0.06093356013298035], mean_avg: 0.0021711433846410464, variance_range: [5.698263549902549e-08, 0.6202571392059326], variance_avg: 0.12283142611002103}
+          box_inc_norm: {size: 12, count: 6639447.0, mean_range: [-0.04368043318390846, 0.06093356013298035], mean_avg: 0.002054887022192512, variance_range: [1.180455456051277e-05, 0.6202571392059326], variance_avg: 0.12299709748769298}
+        buffers:
+          z_mean:
+          - -0.9624380469322205
+          - 0.952437162399292
+          z_std:
+          - 0.06195281445980072
+          - 0.619407057762146
+          dz_std:
+          - 0.019020752981305122
+          - 0.12277553975582123
+        modules:
+          prior_head:
+            parameters: 16400
+            weight_l2_range:
+            - 13.20362563
+            - 13.20362563
+            layers:
+              prior_head.weight: {shape: [16, 1024], l2: 13.20362563, finite: true}
+              prior_head.bias: {shape: [16], l2: 0.09847894, finite: true}
+          net:
+            parameters: 2491392
+            weight_l2_range:
+            - 26.791171864
+            - 36.711166285
+            layers:
+              net.0.weight: {shape: [1024, 376], l2: 26.791171864, finite: true}
+              net.0.bias: {shape: [1024], l2: 3.594658918, finite: true}
+              net.1.weight: {shape: [1024], l2: 30.051632651, finite: true}
+              net.1.bias: {shape: [1024], l2: 2.381654578, finite: true}
+              net.3.weight: {shape: [1024, 1024], l2: 36.700115342, finite: true}
+              net.3.bias: {shape: [1024], l2: 0.692928787, finite: true}
+              net.4.weight: {shape: [1024], l2: 32.627047357, finite: true}
+              net.4.bias: {shape: [1024], l2: 1.243273477, finite: true}
+              net.6.weight: {shape: [1024, 1024], l2: 36.711166285, finite: true}
+              net.6.bias: {shape: [1024], l2: 0.729498801, finite: true}
+              net.7.weight: {shape: [1024], l2: 36.116828813, finite: true}
+              net.7.bias: {shape: [1024], l2: 1.14669985, finite: true}
+          dynamics_head:
+            parameters: 1344800
+            weight_l2_range:
+            - 46.115045136
+            - 46.115045136
+            layers:
+              dynamics_head.weight: {shape: [1312, 1024], l2: 46.115045136, finite: true}
+              dynamics_head.bias: {shape: [1312], l2: 0.219558383, finite: true}
+          wrist_head:
+            parameters: 135824
+            weight_l2_range:
+            - 5.161020398
+            - 14.419500225
+            layers:
+              wrist_head.0.weight: {shape: [128, 1042], l2: 14.27048851, finite: true}
+              wrist_head.0.bias: {shape: [128], l2: 0.216312437, finite: true}
+              wrist_head.1.weight: {shape: [128], l2: 14.419500225, finite: true}
+              wrist_head.1.bias: {shape: [128], l2: 1.228188693, finite: true}
+              wrist_head.3.weight: {shape: [16, 128], l2: 5.161020398, finite: true}
+              wrist_head.3.bias: {shape: [16], l2: 0.30579058, finite: true}
+          depth_dynamics:
+            parameters: 429120
+            weight_l2_range:
+            - 6.743126041
+            - 27.492595957
+            layers:
+              depth_dynamics.0.weight: {shape: [512, 256], l2: 17.170257465, finite: true}
+              depth_dynamics.0.bias: {shape: [512], l2: 1.70278293, finite: true}
+              depth_dynamics.1.weight: {shape: [512], l2: 23.301019168, finite: true}
+              depth_dynamics.1.bias: {shape: [512], l2: 2.738888616, finite: true}
+              depth_dynamics.3.weight: {shape: [512, 512], l2: 22.337116013, finite: true}
+              depth_dynamics.3.bias: {shape: [512], l2: 0.57390269, finite: true}
+              depth_dynamics.4.weight: {shape: [512], l2: 27.492595957, finite: true}
+              depth_dynamics.4.bias: {shape: [512], l2: 3.070878048, finite: true}
+              depth_dynamics.6.weight: {shape: [64, 512], l2: 6.743126041, finite: true}
+              depth_dynamics.6.bias: {shape: [64], l2: 0.015350063, finite: true}
+      pi:
+        parameters: 10004109
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 6925860.5, mean_range: [-1.293760895729065, 0.9871701598167419], mean_avg: -0.01212331018412975, variance_range: [0.002535393461585045, 10.375893592834473], variance_avg: 1.5051616584562293}
+          priv_norm: {size: 905, count: 6925860.5, mean_range: [-0.8248985409736633, 0.9976581335067749], mean_avg: 0.045445207410536384, variance_range: [4.831866590393474e-06, 1.91704523563385], variance_avg: 0.07557420912483982}
+          depth_norm: {size: 576, count: 6925860.5, mean_range: [0.30786675214767456, 0.8093225359916687], mean_avg: 0.6176264851043621, variance_range: [0.016634726896882057, 0.10189525038003922], variance_avg: 0.059800220342973866}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 10.278508329
+            - 22.234367785
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 22.234367785, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 0.826621022, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.225889054, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.440361977, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 10.278508329, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.350208288, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.125501689
+            - 8.669221779
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.125501689, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.155292206, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.460067392, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.269277588, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 8.669221779, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.03874407, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.603024197, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.509066013, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 2.745952283
+            - 89.453939692
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 89.453939692, finite: true}
+              actor.0.bias: {shape: [2048], l2: 1.211680033, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 40.958105147, finite: true}
+              actor.2.bias: {shape: [1024], l2: 0.805786021, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 24.623502269, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.672486101, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 13.211034004, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.629002131, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 2.745952283, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.168930544, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 8.045609739
+            - 8.045609739
+            layers:
+              depth_ln.weight: {shape: [64], l2: 8.045609739, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.069249222, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.560922532
+            - 15.560922532
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.560922532, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.109687084, finite: true}
+      critic:
+        parameters: 368129
+        finite: true
+        running_norm:
+          a_prev_norm: {size: 29, count: 71188240.0, mean_range: [-1.9374998807907104, 1.442071557044983], mean_avg: -0.13633112726203198, variance_range: [0.15759143233299255, 4.908188343048096], variance_avg: 1.5319261175805126}
+          norm: {size: 1279, count: 71188240.0, mean_range: [-0.8469755053520203, 0.9974760413169861], mean_avg: 0.03633286995520165, variance_range: [0.0, 6.089673042297363], variance_avg: 0.17652381979299842}
+        buffers: {}
+        modules:
+          net:
+            parameters: 368129
+            weight_l2_range:
+            - 1.453252528
+            - 67.00531381
+            layers:
+              net.0.weight: {shape: [256, 1308], l2: 67.00531381, finite: true}
+              net.0.bias: {shape: [256], l2: 4.695960942, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 16.481809071, finite: true}
+              net.2.bias: {shape: [128], l2: 2.053310714, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 1.453252528, finite: true}
+              net.4.bias: {shape: [1], l2: 0.130702481, finite: true}
+      decoders:
+        parameters: 1694939
+        finite: true
+        running_norm: {}
+        buffers: {}
+        modules:
+          contact_event_head:
+            parameters: 3075
+            weight_l2_range:
+            - 4.985456226
+            - 4.985456226
+            layers:
+              contact_event_head.weight: {shape: [3, 1024], l2: 4.985456226, finite: true}
+              contact_event_head.bias: {shape: [3], l2: 0.07067034, finite: true}
+          priv:
+            parameters: 1584521
+            weight_l2_range:
+            - 21.123997771
+            - 46.822660743
+            layers:
+              priv.0.weight: {shape: [512, 256], l2: 21.123997771, finite: true}
+              priv.0.bias: {shape: [512], l2: 0.867099697, finite: true}
+              priv.2.weight: {shape: [1024, 512], l2: 29.671804167, finite: true}
+              priv.2.bias: {shape: [1024], l2: 0.847173328, finite: true}
+              priv.4.weight: {shape: [905, 1024], l2: 46.822660743, finite: true}
+              priv.4.bias: {shape: [905], l2: 0.648842497, finite: true}
+          depth:
+            parameters: 97217
+            weight_l2_range:
+            - 1.184062173
+            - 30.12125857
+            layers:
+              depth.0.weight: {shape: [1280, 64], l2: 30.12125857, finite: true}
+              depth.0.bias: {shape: [1280], l2: 2.802637172, finite: true}
+              depth.3.weight: {shape: [32, 32, 3, 3], l2: 9.641191822, finite: true}
+              depth.3.bias: {shape: [32], l2: 0.307878297, finite: true}
+              depth.5.weight: {shape: [32, 16, 3, 3], l2: 6.909624565, finite: true}
+              depth.5.bias: {shape: [16], l2: 0.256461045, finite: true}
+              depth.7.weight: {shape: [1, 16, 3, 3], l2: 1.184062173, finite: true}
+              depth.7.bias: {shape: [1], l2: 0.061921239, finite: true}
+          depth_box_head:
+            parameters: 10126
+            weight_l2_range:
+            - 3.552627409
+            - 7.12120543
+            layers:
+              depth_box_head.0.weight: {shape: [128, 64], l2: 7.12120543, finite: true}
+              depth_box_head.0.bias: {shape: [128], l2: 0.847284916, finite: true}
+              depth_box_head.2.weight: {shape: [14, 128], l2: 3.552627409, finite: true}
+              depth_box_head.2.bias: {shape: [14], l2: 0.19765596, finite: true}
+      fail_head:
+        parameters: 360705
+        finite: true
+        running_norm:
+          norm: {size: 1279, count: 26245344.0, mean_range: [-0.822824239730835, 0.997734785079956], mean_avg: 0.039636321015090854, variance_range: [0.0, 7.250946044921875], variance_avg: 0.18109053401043457}
+        buffers: {}
+        modules:
+          net:
+            parameters: 360705
+            weight_l2_range:
+            - 1.47105928
+            - 18.722057469
+            layers:
+              net.0.weight: {shape: [256, 1279], l2: 18.722057469, finite: true}
+              net.0.bias: {shape: [256], l2: 1.068115505, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 9.924435549, finite: true}
+              net.2.bias: {shape: [128], l2: 0.671052755, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 1.47105928, finite: true}
+              net.4.bias: {shape: [1], l2: 0.038051728, finite: true}
+    policy_parameter_counts:
+      privileged: 2769408
+      command: 0
+      depth: 1788016
+      shared_actor: 5446685
+      relative_root: 0
+    matching_milestone: logs/teacher_joint16_v3_f0_s0/full_I001500.pt
+  paired_teacher:
+    path: logs/p56_r2_teacher/last.pt
+    bytes: 223049217
+    sha256: 11a8cd300873ec0e60c37f31d29e0f6cb3dd4589dc52ba4990879c77b0ff19af
+    iteration: 8400
+    saved_at: '2026-12-25 12:09:49'
+    sim_steps: 41510912
+    nonfinite_counter: 0
+    has_nan_or_inf: false
+    networks:
+      wm:
+        parameters: 4417536
+        finite: true
+        running_norm:
+          in_norm: {size: 351, count: 41046392.0, mean_range: [-1.7921972274780273, 1.6792137622833252], mean_avg: -0.007421996770221703, variance_range: [1.937404547902588e-08, 9.390286445617676], variance_avg: 0.6597046121940398}
+          out_norm: {size: 70, count: 41046392.0, mean_range: [-0.0024294336326420307, 0.0052490802481770515], mean_avg: 0.000212978575875208, variance_range: [2.317333702706037e-08, 5.302931785583496], variance_avg: 0.6621330503956807}
+          inc_norm: {size: 70, count: 41046392.0, mean_range: [-0.0024294336326420307, 0.0052490802481770515], mean_avg: 0.00034528943134911775, variance_range: [1.2748875633405987e-05, 5.302931785583496], variance_avg: 0.6625272410652152}
+          box_in_norm: {size: 24, count: 37552848.0, mean_range: [-0.8745564818382263, 0.9870896339416504], mean_avg: 0.020836708378434803, variance_range: [0.00024305509577970952, 1.4471676349639893], variance_avg: 0.458283585575676}
+          box_out_norm: {size: 12, count: 37552848.0, mean_range: [-0.0071393707767128944, 0.011183242313563824], mean_avg: 0.0004397444527636611, variance_range: [4.563658251299785e-08, 0.37495800852775574], variance_avg: 0.07267969382638}
+          box_inc_norm: {size: 12, count: 37552848.0, mean_range: [-0.0071393707767128944, 0.011183242313563824], mean_avg: 0.0007534557526393352, variance_range: [1.0119358194060624e-05, 0.37495800852775574], variance_avg: 0.07274205788659553}
+        buffers:
+          z_mean:
+          - -0.9769924283027649
+          - 0.929383397102356
+          z_std:
+          - 0.037338048219680786
+          - 0.6419984102249146
+          dz_std:
+          - 0.011815609410405159
+          - 0.12037636339664459
+        modules:
+          prior_head:
+            parameters: 16400
+            weight_l2_range:
+            - 1.622355098
+            - 1.622355098
+            layers:
+              prior_head.weight: {shape: [16, 1024], l2: 1.622355098, finite: true}
+              prior_head.bias: {shape: [16], l2: 0.035590664, finite: true}
+          net:
+            parameters: 2491392
+            weight_l2_range:
+            - 28.804632494
+            - 51.564542523
+            layers:
+              net.0.weight: {shape: [1024, 376], l2: 31.588991878, finite: true}
+              net.0.bias: {shape: [1024], l2: 7.646038566, finite: true}
+              net.1.weight: {shape: [1024], l2: 28.804632494, finite: true}
+              net.1.bias: {shape: [1024], l2: 2.866350909, finite: true}
+              net.3.weight: {shape: [1024, 1024], l2: 51.216186049, finite: true}
+              net.3.bias: {shape: [1024], l2: 0.793750178, finite: true}
+              net.4.weight: {shape: [1024], l2: 33.352447325, finite: true}
+              net.4.bias: {shape: [1024], l2: 2.115342598, finite: true}
+              net.6.weight: {shape: [1024, 1024], l2: 51.564542523, finite: true}
+              net.6.bias: {shape: [1024], l2: 0.777744928, finite: true}
+              net.7.weight: {shape: [1024], l2: 38.42638783, finite: true}
+              net.7.bias: {shape: [1024], l2: 1.897642683, finite: true}
+          dynamics_head:
+            parameters: 1344800
+            weight_l2_range:
+            - 74.064142706
+            - 74.064142706
+            layers:
+              dynamics_head.weight: {shape: [1312, 1024], l2: 74.064142706, finite: true}
+              dynamics_head.bias: {shape: [1312], l2: 0.441106827, finite: true}
+          wrist_head:
+            parameters: 135824
+            weight_l2_range:
+            - 7.576209364
+            - 18.751331149
+            layers:
+              wrist_head.0.weight: {shape: [128, 1042], l2: 18.751331149, finite: true}
+              wrist_head.0.bias: {shape: [128], l2: 0.230679932, finite: true}
+              wrist_head.1.weight: {shape: [128], l2: 16.237917952, finite: true}
+              wrist_head.1.bias: {shape: [128], l2: 1.484887654, finite: true}
+              wrist_head.3.weight: {shape: [16, 128], l2: 7.576209364, finite: true}
+              wrist_head.3.bias: {shape: [16], l2: 0.2925031, finite: true}
+          depth_dynamics:
+            parameters: 429120
+            weight_l2_range:
+            - 14.886463938
+            - 32.201239468
+            layers:
+              depth_dynamics.0.weight: {shape: [512, 256], l2: 20.488085231, finite: true}
+              depth_dynamics.0.bias: {shape: [512], l2: 2.925372176, finite: true}
+              depth_dynamics.1.weight: {shape: [512], l2: 23.357538847, finite: true}
+              depth_dynamics.1.bias: {shape: [512], l2: 4.761869416, finite: true}
+              depth_dynamics.3.weight: {shape: [512, 512], l2: 30.643324267, finite: true}
+              depth_dynamics.3.bias: {shape: [512], l2: 0.707576766, finite: true}
+              depth_dynamics.4.weight: {shape: [512], l2: 32.201239468, finite: true}
+              depth_dynamics.4.bias: {shape: [512], l2: 6.65694408, finite: true}
+              depth_dynamics.6.weight: {shape: [64, 512], l2: 14.886463938, finite: true}
+              depth_dynamics.6.bias: {shape: [64], l2: 0.196547085, finite: true}
+      pi:
+        parameters: 10004109
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 41258716.0, mean_range: [-1.7963522672653198, 1.681957721710205], mean_avg: -0.03505025516179475, variance_range: [0.0013087602565065026, 9.497772216796875], variance_avg: 1.2648955052800834}
+          priv_norm: {size: 905, count: 41258716.0, mean_range: [-0.7982419729232788, 0.9820225834846497], mean_avg: 0.0435365298588086, variance_range: [4.993802576791495e-06, 1.365620732307434], variance_avg: 0.07421175088704873}
+          depth_norm: {size: 576, count: 41258716.0, mean_range: [0.2645424008369446, 0.8082760572433472], mean_avg: 0.6245687649481826, variance_range: [0.021489767357707024, 0.11110804975032806], variance_avg: 0.06674209868005063}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 11.577042811
+            - 21.820159804
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 21.820159804, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 1.062684519, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.452049498, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.490462092, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 11.577042811, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.412386693, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.107727182
+            - 11.96084385
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.107727182, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.142531544, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.918337626, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.272727685, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 11.96084385, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.0431424, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.635319283, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.548365189, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 3.190502987
+            - 127.676369656
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 127.676369656, finite: true}
+              actor.0.bias: {shape: [2048], l2: 2.418411087, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 53.151807531, finite: true}
+              actor.2.bias: {shape: [1024], l2: 1.221836189, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 29.900559658, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.884097163, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 15.022707689, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.717377506, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 3.190502987, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.214859286, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 7.987546219
+            - 7.987546219
+            layers:
+              depth_ln.weight: {shape: [64], l2: 7.987546219, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.13077757, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.095717299
+            - 15.095717299
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.095717299, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.517995, finite: true}
+      critic:
+        parameters: 368129
+        finite: true
+        running_norm:
+          a_prev_norm: {size: 29, count: 200024816.0, mean_range: [-1.8635741472244263, 1.7973661422729492], mean_avg: -0.1966251953312292, variance_range: [0.11576393246650696, 5.107325553894043], variance_avg: 1.4045523800726594}
+          norm: {size: 1279, count: 200024816.0, mean_range: [-0.8007271885871887, 0.9896494746208191], mean_avg: 0.036421456235345075, variance_range: [0.0, 4.970436096191406], variance_avg: 0.15821083829202875}
+        buffers: {}
+        modules:
+          net:
+            parameters: 368129
+            weight_l2_range:
+            - 2.302878298
+            - 89.246239242
+            layers:
+              net.0.weight: {shape: [256, 1308], l2: 89.246239242, finite: true}
+              net.0.bias: {shape: [256], l2: 13.800678782, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 24.961176178, finite: true}
+              net.2.bias: {shape: [128], l2: 5.366085703, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 2.302878298, finite: true}
+              net.4.bias: {shape: [1], l2: 0.256880194, finite: true}
+      decoders:
+        parameters: 1694939
+        finite: true
+        running_norm: {}
+        buffers: {}
+        modules:
+          contact_event_head:
+            parameters: 3075
+            weight_l2_range:
+            - 0.850327532
+            - 0.850327532
+            layers:
+              contact_event_head.weight: {shape: [3, 1024], l2: 0.850327532, finite: true}
+              contact_event_head.bias: {shape: [3], l2: 0.025945646, finite: true}
+          priv:
+            parameters: 1584521
+            weight_l2_range:
+            - 25.180648338
+            - 59.983236459
+            layers:
+              priv.0.weight: {shape: [512, 256], l2: 25.180648338, finite: true}
+              priv.0.bias: {shape: [512], l2: 0.866720677, finite: true}
+              priv.2.weight: {shape: [1024, 512], l2: 34.490295371, finite: true}
+              priv.2.bias: {shape: [1024], l2: 0.843105342, finite: true}
+              priv.4.weight: {shape: [905, 1024], l2: 59.983236459, finite: true}
+              priv.4.bias: {shape: [905], l2: 1.057972465, finite: true}
+          depth:
+            parameters: 97217
+            weight_l2_range:
+            - 1.376262432
+            - 46.283057901
+            layers:
+              depth.0.weight: {shape: [1280, 64], l2: 46.283057901, finite: true}
+              depth.0.bias: {shape: [1280], l2: 2.974442356, finite: true}
+              depth.3.weight: {shape: [32, 32, 3, 3], l2: 13.581322021, finite: true}
+              depth.3.bias: {shape: [32], l2: 0.392498686, finite: true}
+              depth.5.weight: {shape: [32, 16, 3, 3], l2: 11.940318907, finite: true}
+              depth.5.bias: {shape: [16], l2: 0.314879002, finite: true}
+              depth.7.weight: {shape: [1, 16, 3, 3], l2: 1.376262432, finite: true}
+              depth.7.bias: {shape: [1], l2: 0.096693493, finite: true}
+          depth_box_head:
+            parameters: 10126
+            weight_l2_range:
+            - 3.809817026
+            - 7.89977757
+            layers:
+              depth_box_head.0.weight: {shape: [128, 64], l2: 7.89977757, finite: true}
+              depth_box_head.0.bias: {shape: [128], l2: 0.873814973, finite: true}
+              depth_box_head.2.weight: {shape: [14, 128], l2: 3.809817026, finite: true}
+              depth_box_head.2.bias: {shape: [14], l2: 2.106145041, finite: true}
+      fail_head:
+        parameters: 360705
+        finite: true
+        running_norm:
+          norm: {size: 1279, count: 154776496.0, mean_range: [-0.798428475856781, 0.9941917657852173], mean_avg: 0.03709413678552188, variance_range: [0.0, 5.9214863777160645], variance_avg: 0.15844389103518267}
+        buffers: {}
+        modules:
+          net:
+            parameters: 360705
+            weight_l2_range:
+            - 1.46287165
+            - 26.365551556
+            layers:
+              net.0.weight: {shape: [256, 1279], l2: 26.365551556, finite: true}
+              net.0.bias: {shape: [256], l2: 1.601212102, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 11.38085023, finite: true}
+              net.2.bias: {shape: [128], l2: 1.222385854, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 1.46287165, finite: true}
+              net.4.bias: {shape: [1], l2: 0.114239313, finite: true}
+    policy_parameter_counts:
+      privileged: 2769408
+      command: 0
+      depth: 1788016
+      shared_actor: 5446685
+      relative_root: 0
+  paired_student:
+    path: logs/p56_r2_base/last.pt
+    bytes: 302632237
+    sha256: 0d99d86b134513a0c4bff266dbd4e51565e37f163b02fd657cb9f6877ea601ec
+    iteration: 8900
+    saved_at: '2026-12-25 12:30:31'
+    sim_steps: 44595200
+    nonfinite_counter: 0
+    has_nan_or_inf: false
+    networks:
+      wm:
+        parameters: 4417536
+        finite: true
+        running_norm:
+          in_norm: {size: 351, count: 70681984.0, mean_range: [-1.8257087469100952, 1.6779221296310425], mean_avg: -0.006482590968140745, variance_range: [8.745254298503369e-09, 11.018073081970215], variance_avg: 0.6139430909220961}
+          out_norm: {size: 70, count: 70681984.0, mean_range: [-0.0034195645712316036, 0.0037534350994974375], mean_avg: 0.00019771678794374534, variance_range: [1.8398845114120377e-08, 4.233619689941406], variance_avg: 0.52513812499163}
+          inc_norm: {size: 70, count: 70681984.0, mean_range: [-0.0034195645712316036, 0.004195008892565966], mean_avg: 0.0002957657659830407, variance_range: [1.1345894563419279e-05, 4.233619689941406], variance_avg: 0.5254395989205737}
+          box_in_norm: {size: 24, count: 65813760.0, mean_range: [-0.8480483293533325, 0.9876611828804016], mean_avg: 0.027185571554582566, variance_range: [0.0002445243881084025, 1.3558117151260376], variance_avg: 0.429780826443069}
+          box_out_norm: {size: 12, count: 65813760.0, mean_range: [-0.004056663252413273, 0.0066888886503875256], mean_avg: 0.00024663935004672527, variance_range: [3.302690032569444e-08, 0.2929169535636902], variance_avg: 0.056215790827233825}
+          box_inc_norm: {size: 12, count: 65813760.0, mean_range: [-0.004056663252413273, 0.0066888886503875256], mean_avg: 0.0005662593978286168, variance_range: [8.909035386750475e-06, 0.2929169535636902], variance_avg: 0.05626268462947337}
+        buffers:
+          z_mean:
+          - -0.9828720092773438
+          - 0.9772537350654602
+          z_std:
+          - 0.018679944798350334
+          - 0.7389395236968994
+          dz_std:
+          - 0.0054596527479588985
+          - 0.17542797327041626
+        modules:
+          prior_head:
+            parameters: 16400
+            weight_l2_range:
+            - 0.545815511
+            - 0.545815511
+            layers:
+              prior_head.weight: {shape: [16, 1024], l2: 0.545815511, finite: true}
+              prior_head.bias: {shape: [16], l2: 0.017556423, finite: true}
+          net:
+            parameters: 2491392
+            weight_l2_range:
+            - 28.574456572
+            - 52.329885069
+            layers:
+              net.0.weight: {shape: [1024, 376], l2: 31.923300677, finite: true}
+              net.0.bias: {shape: [1024], l2: 8.169330569, finite: true}
+              net.1.weight: {shape: [1024], l2: 28.574456572, finite: true}
+              net.1.bias: {shape: [1024], l2: 3.029774885, finite: true}
+              net.3.weight: {shape: [1024, 1024], l2: 51.812989299, finite: true}
+              net.3.bias: {shape: [1024], l2: 0.810341598, finite: true}
+              net.4.weight: {shape: [1024], l2: 33.382126418, finite: true}
+              net.4.bias: {shape: [1024], l2: 2.137269261, finite: true}
+              net.6.weight: {shape: [1024, 1024], l2: 52.329885069, finite: true}
+              net.6.bias: {shape: [1024], l2: 0.771567555, finite: true}
+              net.7.weight: {shape: [1024], l2: 38.762004226, finite: true}
+              net.7.bias: {shape: [1024], l2: 1.961366061, finite: true}
+          dynamics_head:
+            parameters: 1344800
+            weight_l2_range:
+            - 76.400488236
+            - 76.400488236
+            layers:
+              dynamics_head.weight: {shape: [1312, 1024], l2: 76.400488236, finite: true}
+              dynamics_head.bias: {shape: [1312], l2: 0.427862018, finite: true}
+          wrist_head:
+            parameters: 135824
+            weight_l2_range:
+            - 7.838236163
+            - 18.996776844
+            layers:
+              wrist_head.0.weight: {shape: [128, 1042], l2: 18.996776844, finite: true}
+              wrist_head.0.bias: {shape: [128], l2: 0.235676646, finite: true}
+              wrist_head.1.weight: {shape: [128], l2: 16.477078901, finite: true}
+              wrist_head.1.bias: {shape: [128], l2: 1.523201032, finite: true}
+              wrist_head.3.weight: {shape: [16, 128], l2: 7.838236163, finite: true}
+              wrist_head.3.bias: {shape: [16], l2: 0.292004987, finite: true}
+          depth_dynamics:
+            parameters: 429120
+            weight_l2_range:
+            - 16.050965429
+            - 32.868156532
+            layers:
+              depth_dynamics.0.weight: {shape: [512, 256], l2: 20.609724327, finite: true}
+              depth_dynamics.0.bias: {shape: [512], l2: 3.122304165, finite: true}
+              depth_dynamics.1.weight: {shape: [512], l2: 23.274764762, finite: true}
+              depth_dynamics.1.bias: {shape: [512], l2: 4.787704906, finite: true}
+              depth_dynamics.3.weight: {shape: [512, 512], l2: 30.972143817, finite: true}
+              depth_dynamics.3.bias: {shape: [512], l2: 0.664267705, finite: true}
+              depth_dynamics.4.weight: {shape: [512], l2: 32.868156532, finite: true}
+              depth_dynamics.4.bias: {shape: [512], l2: 6.624212966, finite: true}
+              depth_dynamics.6.weight: {shape: [64, 512], l2: 16.050965429, finite: true}
+              depth_dynamics.6.bias: {shape: [64], l2: 0.203633973, finite: true}
+      pi:
+        parameters: 12974251
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 40201740.0, mean_range: [-1.7934768199920654, 1.6824203729629517], mean_avg: -0.03552188743564366, variance_range: [0.001319895382039249, 9.294571876525879], variance_avg: 1.26690643623523}
+          priv_norm: {size: 905, count: 40201740.0, mean_range: [-0.7980858683586121, 0.9818650484085083], mean_avg: 0.04344221533312862, variance_range: [4.993978564016288e-06, 1.3639211654663086], variance_avg: 0.07415130591534762}
+          depth_norm: {size: 576, count: 40201740.0, mean_range: [0.26422324776649475, 0.8074521422386169], mean_avg: 0.6244865326314337, variance_range: [0.021574288606643677, 0.11119470745325089], variance_avg: 0.06685638642779344}
+          cmd_norm: {size: 6, count: 76397976.0, mean_range: [-0.05123702436685562, 0.7548693418502808], mean_avg: 0.18400572861074574, variance_range: [0.004886124283075333, 0.29451805353164673], variance_avg: 0.10967704591651757}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 11.572781765
+            - 21.826571626
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 21.826571626, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 1.058547773, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.451201569, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.49003033, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 11.572781765, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.411754991, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.107545697
+            - 11.960976062
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.107545697, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.143181391, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.916300167, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.272355525, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 11.960976062, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.043388114, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.634372117, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.549937017, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 3.145545771
+            - 127.689022638
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 127.689022638, finite: true}
+              actor.0.bias: {shape: [2048], l2: 2.457382748, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 53.203565658, finite: true}
+              actor.2.bias: {shape: [1024], l2: 1.225438658, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 29.753197599, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.881748578, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 14.866096821, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.716117902, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 3.145545771, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.2132201, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 7.982829331
+            - 7.982829331
+            layers:
+              depth_ln.weight: {shape: [64], l2: 7.982829331, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.129620562, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.097092844
+            - 15.097092844
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.097092844, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.514995349, finite: true}
+          cmd_encoder:
+            parameters: 2920960
+            weight_l2_range:
+            - 16.088558081
+            - 39.700083767
+            layers:
+              cmd_encoder.0.weight: {shape: [1536, 1004], l2: 39.700083767, finite: true}
+              cmd_encoder.0.bias: {shape: [1536], l2: 1.662713729, finite: true}
+              cmd_encoder.2.weight: {shape: [768, 1536], l2: 25.758094432, finite: true}
+              cmd_encoder.2.bias: {shape: [768], l2: 0.673943877, finite: true}
+              cmd_encoder.4.weight: {shape: [256, 768], l2: 16.088558081, finite: true}
+              cmd_encoder.4.bias: {shape: [256], l2: 0.610913467, finite: true}
+          cmd_ln:
+            parameters: 512
+            weight_l2_range:
+            - 14.745302647
+            - 14.745302647
+            layers:
+              cmd_ln.weight: {shape: [256], l2: 14.745302647, finite: true}
+              cmd_ln.bias: {shape: [256], l2: 1.101083121, finite: true}
+          hat_rel:
+            parameters: 48670
+            weight_l2_range:
+            - 1.295950822
+            - 11.501700229
+            layers:
+              hat_rel.0.weight: {shape: [128, 349], l2: 11.501700229, finite: true}
+              hat_rel.0.bias: {shape: [128], l2: 0.386271954, finite: true}
+              hat_rel.2.weight: {shape: [30, 128], l2: 1.295950822, finite: true}
+              hat_rel.2.bias: {shape: [30], l2: 0.041311808, finite: true}
+      teacher_pi:
+        parameters: 10004109
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 40201740.0, mean_range: [-1.7934768199920654, 1.6824203729629517], mean_avg: -0.03552188743564366, variance_range: [0.001319895382039249, 9.294571876525879], variance_avg: 1.26690643623523}
+          priv_norm: {size: 905, count: 40201740.0, mean_range: [-0.7980858683586121, 0.9818650484085083], mean_avg: 0.04344221533312862, variance_range: [4.993978564016288e-06, 1.3639211654663086], variance_avg: 0.07415130591534762}
+          depth_norm: {size: 576, count: 40201740.0, mean_range: [0.26422324776649475, 0.8074521422386169], mean_avg: 0.6244865326314337, variance_range: [0.021574288606643677, 0.11119470745325089], variance_avg: 0.06685638642779344}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 11.572781765
+            - 21.826571626
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 21.826571626, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 1.058547773, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.451201569, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.49003033, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 11.572781765, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.411754991, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.107545697
+            - 11.960976062
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.107545697, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.143181391, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.916300167, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.272355525, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 11.960976062, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.043388114, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.634372117, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.549937017, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 3.190654699
+            - 127.639485083
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 127.639485083, finite: true}
+              actor.0.bias: {shape: [2048], l2: 2.392816964, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 53.150647516, finite: true}
+              actor.2.bias: {shape: [1024], l2: 1.211850419, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 29.911718579, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.880028623, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 15.029832655, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.713138321, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 3.190654699, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.211752244, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 7.982829331
+            - 7.982829331
+            layers:
+              depth_ln.weight: {shape: [64], l2: 7.982829331, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.129620562, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.097092844
+            - 15.097092844
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.097092844, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.514995349, finite: true}
+      critic:
+        parameters: 740866
+        finite: true
+        running_norm:
+          a_prev_norm: {size: 29, count: 200024816.0, mean_range: [-1.8635741472244263, 1.7973661422729492], mean_avg: -0.1966251953312292, variance_range: [0.11576393246650696, 5.107325553894043], variance_avg: 1.4045523800726594}
+          norm: {size: 1279, count: 200024816.0, mean_range: [-0.8007271885871887, 0.9896494746208191], mean_avg: 0.036421456235345075, variance_range: [0.0, 4.970436096191406], variance_avg: 0.15821083829202875}
+          student_norm: {size: 1279, count: 200024816.0, mean_range: [-0.8007271885871887, 0.9896494746208191], mean_avg: 0.036421456235345075, variance_range: [0.0, 4.970436096191406], variance_avg: 0.15821083829202875}
+          student_cmd_norm: {size: 6, count: 200024288.0, mean_range: [-0.05554872378706932, 0.7521450519561768], mean_avg: 0.1925634432118386, variance_range: [0.005577131640166044, 0.25496917963027954], variance_avg: 0.09437550550016265}
+        buffers: {}
+        modules:
+          net:
+            parameters: 368129
+            weight_l2_range:
+            - 1.663326271
+            - 125.482824509
+            layers:
+              net.0.weight: {shape: [256, 1308], l2: 125.482824509, finite: true}
+              net.0.bias: {shape: [256], l2: 21.680899363, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 28.616326491, finite: true}
+              net.2.bias: {shape: [128], l2: 10.00046674, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 1.663326271, finite: true}
+              net.4.bias: {shape: [1], l2: 0.303495646, finite: true}
+          student_net:
+            parameters: 372737
+            weight_l2_range:
+            - 1.67459531
+            - 163.288949048
+            layers:
+              student_net.0.weight: {shape: [256, 1326], l2: 163.288949048, finite: true}
+              student_net.0.bias: {shape: [256], l2: 21.160226616, finite: true}
+              student_net.2.weight: {shape: [128, 256], l2: 39.446342256, finite: true}
+              student_net.2.bias: {shape: [128], l2: 8.388890369, finite: true}
+              student_net.4.weight: {shape: [1, 128], l2: 1.67459531, finite: true}
+              student_net.4.bias: {shape: [1], l2: 0.186404377, finite: true}
+      decoders:
+        parameters: 1765357
+        finite: true
+        running_norm: {}
+        buffers: {}
+        modules:
+          contact_event_head:
+            parameters: 3075
+            weight_l2_range:
+            - 0.308606291
+            - 0.308606291
+            layers:
+              contact_event_head.weight: {shape: [3, 1024], l2: 0.308606291, finite: true}
+              contact_event_head.bias: {shape: [3], l2: 0.010114272, finite: true}
+          priv:
+            parameters: 1584521
+            weight_l2_range:
+            - 25.16624592
+            - 59.964347627
+            layers:
+              priv.0.weight: {shape: [512, 256], l2: 25.16624592, finite: true}
+              priv.0.bias: {shape: [512], l2: 0.866369062, finite: true}
+              priv.2.weight: {shape: [1024, 512], l2: 34.476287472, finite: true}
+              priv.2.bias: {shape: [1024], l2: 0.842823842, finite: true}
+              priv.4.weight: {shape: [905, 1024], l2: 59.964347627, finite: true}
+              priv.4.bias: {shape: [905], l2: 1.057595686, finite: true}
+          depth:
+            parameters: 97217
+            weight_l2_range:
+            - 1.377660629
+            - 46.291415997
+            layers:
+              depth.0.weight: {shape: [1280, 64], l2: 46.291415997, finite: true}
+              depth.0.bias: {shape: [1280], l2: 2.947067581, finite: true}
+              depth.3.weight: {shape: [32, 32, 3, 3], l2: 13.55948431, finite: true}
+              depth.3.bias: {shape: [32], l2: 0.390155091, finite: true}
+              depth.5.weight: {shape: [32, 16, 3, 3], l2: 11.926540731, finite: true}
+              depth.5.bias: {shape: [16], l2: 0.314108112, finite: true}
+              depth.7.weight: {shape: [1, 16, 3, 3], l2: 1.377660629, finite: true}
+              depth.7.bias: {shape: [1], l2: 0.09719909, finite: true}
+          depth_box_head:
+            parameters: 10126
+            weight_l2_range:
+            - 4.136568562
+            - 8.579429774
+            layers:
+              depth_box_head.0.weight: {shape: [128, 64], l2: 8.579429774, finite: true}
+              depth_box_head.0.bias: {shape: [128], l2: 0.895569572, finite: true}
+              depth_box_head.2.weight: {shape: [14, 128], l2: 4.136568562, finite: true}
+              depth_box_head.2.bias: {shape: [14], l2: 2.122563786, finite: true}
+          cmd_aux_head:
+            parameters: 70418
+            weight_l2_range:
+            - 12.379967997
+            - 31.852335887
+            layers:
+              cmd_aux_head.0.weight: {shape: [256, 256], l2: 31.852335887, finite: true}
+              cmd_aux_head.0.bias: {shape: [256], l2: 1.377605744, finite: true}
+              cmd_aux_head.2.weight: {shape: [18, 256], l2: 12.379967997, finite: true}
+              cmd_aux_head.2.bias: {shape: [18], l2: 0.29335687, finite: true}
+      fail_head:
+        parameters: 360705
+        finite: true
+        running_norm:
+          norm: {size: 1279, count: 153791216.0, mean_range: [-0.7980126142501831, 0.9941917657852173], mean_avg: 0.03709683943351734, variance_range: [0.0, 5.922613143920898], variance_avg: 0.1585560794228282}
+        buffers: {}
+        modules:
+          net:
+            parameters: 360705
+            weight_l2_range:
+            - 1.490597589
+            - 26.412462196
+            layers:
+              net.0.weight: {shape: [256, 1279], l2: 26.412462196, finite: true}
+              net.0.bias: {shape: [256], l2: 1.664513616, finite: true}
+              net.2.weight: {shape: [128, 256], l2: 11.417705038, finite: true}
+              net.2.bias: {shape: [128], l2: 1.28266969, finite: true}
+              net.4.weight: {shape: [1, 128], l2: 1.490597589, finite: true}
+              net.4.bias: {shape: [1], l2: 0.115586303, finite: true}
+    policy_parameter_counts:
+      privileged: 2769408
+      command: 2921472
+      depth: 1788016
+      shared_actor: 5446685
+      relative_root: 48670
+  deployed_source:
+    path: logs/alternating_p2_deploy_v2_r3_s0/ckpt_008500.pt
+    bytes: 99032857
+    sha256: 77d7084b281f6730d77f4c6e9ec43ac7c4d50afc4053f905f62b33d75ab2a1f2
+    iteration: 8500
+    saved_at: '2026-12-23 17:49:42'
+    sim_steps: 44306432
+    nonfinite_counter: null
+    has_nan_or_inf: false
+    networks:
+      pi:
+        parameters: 12974251
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 40201740.0, mean_range: [-1.7934768199920654, 1.6824203729629517], mean_avg: -0.03552188743564366, variance_range: [0.001319895382039249, 9.294571876525879], variance_avg: 1.26690643623523}
+          priv_norm: {size: 905, count: 40201740.0, mean_range: [-0.7980858683586121, 0.9818650484085083], mean_avg: 0.04344221533312862, variance_range: [4.993978564016288e-06, 1.3639211654663086], variance_avg: 0.07415130591534762}
+          depth_norm: {size: 576, count: 40201740.0, mean_range: [0.26422324776649475, 0.8074521422386169], mean_avg: 0.6244865326314337, variance_range: [0.021574288606643677, 0.11119470745325089], variance_avg: 0.06685638642779344}
+          cmd_norm: {size: 6, count: 74283856.0, mean_range: [-0.051041558384895325, 0.7550735473632812], mean_avg: 0.18416960288915682, variance_range: [0.0048583513125777245, 0.29605844616889954], variance_avg: 0.11012521060183644}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 11.572781765
+            - 21.826571626
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 21.826571626, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 1.058547773, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.451201569, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.49003033, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 11.572781765, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.411754991, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.107545697
+            - 11.960976062
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.107545697, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.143181391, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.916300167, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.272355525, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 11.960976062, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.043388114, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.634372117, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.549937017, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 3.146111445
+            - 127.689520925
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 127.689520925, finite: true}
+              actor.0.bias: {shape: [2048], l2: 2.455907453, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 53.204384634, finite: true}
+              actor.2.bias: {shape: [1024], l2: 1.224461029, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 29.754950168, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.880750148, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 14.867662112, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.714766074, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 3.146111445, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.212790678, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 7.982829331
+            - 7.982829331
+            layers:
+              depth_ln.weight: {shape: [64], l2: 7.982829331, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.129620562, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.097092844
+            - 15.097092844
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.097092844, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.514995349, finite: true}
+          cmd_encoder:
+            parameters: 2920960
+            weight_l2_range:
+            - 16.088722421
+            - 39.699207871
+            layers:
+              cmd_encoder.0.weight: {shape: [1536, 1004], l2: 39.699207871, finite: true}
+              cmd_encoder.0.bias: {shape: [1536], l2: 1.662476808, finite: true}
+              cmd_encoder.2.weight: {shape: [768, 1536], l2: 25.757767846, finite: true}
+              cmd_encoder.2.bias: {shape: [768], l2: 0.673907234, finite: true}
+              cmd_encoder.4.weight: {shape: [256, 768], l2: 16.088722421, finite: true}
+              cmd_encoder.4.bias: {shape: [256], l2: 0.610906098, finite: true}
+          cmd_ln:
+            parameters: 512
+            weight_l2_range:
+            - 14.745747652
+            - 14.745747652
+            layers:
+              cmd_ln.weight: {shape: [256], l2: 14.745747652, finite: true}
+              cmd_ln.bias: {shape: [256], l2: 1.100905307, finite: true}
+          hat_rel:
+            parameters: 48670
+            weight_l2_range:
+            - 1.295999813
+            - 11.501226908
+            layers:
+              hat_rel.0.weight: {shape: [128, 349], l2: 11.501226908, finite: true}
+              hat_rel.0.bias: {shape: [128], l2: 0.386372591, finite: true}
+              hat_rel.2.weight: {shape: [30, 128], l2: 1.295999813, finite: true}
+              hat_rel.2.bias: {shape: [30], l2: 0.041472198, finite: true}
+      teacher_pi:
+        parameters: 10004109
+        finite: true
+        running_norm:
+          body_norm: {size: 99, count: 40201740.0, mean_range: [-1.7934768199920654, 1.6824203729629517], mean_avg: -0.03552188743564366, variance_range: [0.001319895382039249, 9.294571876525879], variance_avg: 1.26690643623523}
+          priv_norm: {size: 905, count: 40201740.0, mean_range: [-0.7980858683586121, 0.9818650484085083], mean_avg: 0.04344221533312862, variance_range: [4.993978564016288e-06, 1.3639211654663086], variance_avg: 0.07415130591534762}
+          depth_norm: {size: 576, count: 40201740.0, mean_range: [0.26422324776649475, 0.8074521422386169], mean_avg: 0.6244865326314337, variance_range: [0.021574288606643677, 0.11119470745325089], variance_avg: 0.06685638642779344}
+        buffers: {}
+        modules:
+          priv_encoder:
+            parameters: 2768896
+            weight_l2_range:
+            - 11.572781765
+            - 21.826571626
+            layers:
+              priv_encoder.0.weight: {shape: [1536, 905], l2: 21.826571626, finite: true}
+              priv_encoder.0.bias: {shape: [1536], l2: 1.058547773, finite: true}
+              priv_encoder.2.weight: {shape: [768, 1536], l2: 16.451201569, finite: true}
+              priv_encoder.2.bias: {shape: [768], l2: 0.49003033, finite: true}
+              priv_encoder.4.weight: {shape: [256, 768], l2: 11.572781765, finite: true}
+              priv_encoder.4.bias: {shape: [256], l2: 0.411754991, finite: true}
+          depth_encoder:
+            parameters: 1787888
+            weight_l2_range:
+            - 3.107545697
+            - 11.960976062
+            layers:
+              depth_encoder.0.weight: {shape: [32, 1, 3, 3], l2: 3.107545697, finite: true}
+              depth_encoder.0.bias: {shape: [32], l2: 1.143181391, finite: true}
+              depth_encoder.2.weight: {shape: [48, 32, 3, 3], l2: 4.916300167, finite: true}
+              depth_encoder.2.bias: {shape: [48], l2: 0.272355525, finite: true}
+              depth_encoder.5.weight: {shape: [64, 27648], l2: 11.960976062, finite: true}
+              depth_encoder.5.bias: {shape: [64], l2: 0.043388114, finite: true}
+              depth_encoder.7.weight: {shape: [64, 64], l2: 4.634372117, finite: true}
+              depth_encoder.7.bias: {shape: [64], l2: 0.549937017, finite: true}
+          actor:
+            parameters: 5446685
+            weight_l2_range:
+            - 3.190654699
+            - 127.639485083
+            layers:
+              actor.0.weight: {shape: [2048, 1310], l2: 127.639485083, finite: true}
+              actor.0.bias: {shape: [2048], l2: 2.392816964, finite: true}
+              actor.2.weight: {shape: [1024, 2048], l2: 53.150647516, finite: true}
+              actor.2.bias: {shape: [1024], l2: 1.211850419, finite: true}
+              actor.4.weight: {shape: [512, 1024], l2: 29.911718579, finite: true}
+              actor.4.bias: {shape: [512], l2: 0.880028623, finite: true}
+              actor.6.weight: {shape: [256, 512], l2: 15.029832655, finite: true}
+              actor.6.bias: {shape: [256], l2: 0.713138321, finite: true}
+              actor.8.weight: {shape: [29, 256], l2: 3.190654699, finite: true}
+              actor.8.bias: {shape: [29], l2: 0.211752244, finite: true}
+          depth_ln:
+            parameters: 128
+            weight_l2_range:
+            - 7.982829331
+            - 7.982829331
+            layers:
+              depth_ln.weight: {shape: [64], l2: 7.982829331, finite: true}
+              depth_ln.bias: {shape: [64], l2: 0.129620562, finite: true}
+          priv_ln:
+            parameters: 512
+            weight_l2_range:
+            - 15.097092844
+            - 15.097092844
+            layers:
+              priv_ln.weight: {shape: [256], l2: 15.097092844, finite: true}
+              priv_ln.bias: {shape: [256], l2: 0.514995349, finite: true}
+      decoders:
+        parameters: 1761766
+        finite: true
+        running_norm: {}
+        buffers: {}
+        modules:
+          priv:
+            parameters: 1584521
+            weight_l2_range:
+            - 25.16624592
+            - 59.964347627
+            layers:
+              priv.0.weight: {shape: [512, 256], l2: 25.16624592, finite: true}
+              priv.0.bias: {shape: [512], l2: 0.866369062, finite: true}
+              priv.2.weight: {shape: [1024, 512], l2: 34.476287472, finite: true}
+              priv.2.bias: {shape: [1024], l2: 0.842823842, finite: true}
+              priv.4.weight: {shape: [905, 1024], l2: 59.964347627, finite: true}
+              priv.4.bias: {shape: [905], l2: 1.057595686, finite: true}
+          depth:
+            parameters: 97217
+            weight_l2_range:
+            - 1.377660629
+            - 46.291415997
+            layers:
+              depth.0.weight: {shape: [1280, 64], l2: 46.291415997, finite: true}
+              depth.0.bias: {shape: [1280], l2: 2.947067581, finite: true}
+              depth.3.weight: {shape: [32, 32, 3, 3], l2: 13.55948431, finite: true}
+              depth.3.bias: {shape: [32], l2: 0.390155091, finite: true}
+              depth.5.weight: {shape: [32, 16, 3, 3], l2: 11.926540731, finite: true}
+              depth.5.bias: {shape: [16], l2: 0.314108112, finite: true}
+              depth.7.weight: {shape: [1, 16, 3, 3], l2: 1.377660629, finite: true}
+              depth.7.bias: {shape: [1], l2: 0.09719909, finite: true}
+          depth_box_head:
+            parameters: 9610
+            weight_l2_range:
+            - 3.79752449
+            - 7.807521914
+            layers:
+              depth_box_head.0.weight: {shape: [128, 64], l2: 7.807521914, finite: true}
+              depth_box_head.0.bias: {shape: [128], l2: 0.857499967, finite: true}
+              depth_box_head.2.weight: {shape: [10, 128], l2: 3.79752449, finite: true}
+              depth_box_head.2.bias: {shape: [10], l2: 0.154012219, finite: true}
+          cmd_aux_head:
+            parameters: 70418
+            weight_l2_range:
+            - 12.383996018
+            - 31.85419249
+            layers:
+              cmd_aux_head.0.weight: {shape: [256, 256], l2: 31.85419249, finite: true}
+              cmd_aux_head.0.bias: {shape: [256], l2: 1.379839684, finite: true}
+              cmd_aux_head.2.weight: {shape: [18, 256], l2: 12.383996018, finite: true}
+              cmd_aux_head.2.bias: {shape: [18], l2: 0.293883502, finite: true}
+    policy_parameter_counts:
+      privileged: 2769408
+      command: 2921472
+      depth: 1788016
+      shared_actor: 5446685
+      relative_root: 48670
+    synthetic_relative_root_residual:
+      shape:
+      - 64
+      - 5
+      - 6
+      mean: -0.036483343690633774
+      rms: 0.13445556163787842
+      abs_max: 0.950425922870636
+      range:
+      - -0.950425922870636
+      - 0.37786349654197693
+onnx:
+  v3:
+    path: deploy/models/g1_student_8500_v3.onnx
+    sha256: ac428065722ac50044064efc32f8df5a7b595c9f1ea488eabc055c46bfcfbb9a
+    bytes: 40848475
+    ir: 8
+    opset:
+      ai.onnx: 18
+    nodes: 176
+    initializers: 40
+    checker_passed: true
+    initializers_finite: true
+    inputs:
+      body_history: {shape: [1, 10, 93], dtype: tensor(float), synthetic_range: [-4.069622993469238, 4.410225868225098], all_finite: true}
+      depth_image: {shape: [1, 1, 18, 32], dtype: tensor(float), synthetic_range: [9.79304313659668e-05, 0.9999932646751404], all_finite: true}
+      command: {shape: [1, 10], dtype: tensor(float), synthetic_range: [-0.4994931221008301, 1.4682098627090454], all_finite: true}
+      alpha_d: {shape: [1, 1], dtype: tensor(float), synthetic_range: [0.0, 1.0], all_finite: true}
+    outputs:
+      actions: {shape: [1, 29], dtype: tensor(float), synthetic_range: [-4.278213977813721, 4.61175012588501], all_finite: true}
+      latent_z_b: {shape: [1, 256], dtype: tensor(float), synthetic_range: [-1.0, 1.0], all_finite: true}
+      raw_finite: {shape: [1, 1], dtype: tensor(bool), synthetic_range: [1.0, 1.0], all_finite: true}
+      raw_max_abs: {shape: [1, 1], dtype: tensor(float), synthetic_range: [1.3726117610931396, 4.61175012588501], all_finite: true}
+    metadata:
+      control_dt: '0.02'
+      hist: '10'
+      body_dim: '93'
+      cmd_dim: '10'
+      camera_mount_pos: '[0.0487988662332928, 0.015, 0.4378029937970051]'
+      camera_mount_quat: '[0.9135367613482678, 0.004363309284746571, 0.4067366430758002, 0.0]'
+      camera_fov_xy: '[87, 58]'
+      sensor_near: '0.12'
+      sensor_far: '2.0'
+      source_ckpt: logs/alternating_p2_deploy_v2_r3_s0/ckpt_008500.pt
+      iteration: '8500'
+      tri_variant: direct_body_p2
+      predict_rel_root: 'true'
+      depth_crop_pad: '2'
+      depth_raw_hw: '[27, 48]'
+      depth_out_hw: '[18, 32]'
+      use_best_deploy: 'false'
+    joint_order_and_motors_match_deploy_config: true
+  legacy:
+    path: deploy/models/g1_student_8500.onnx
+    sha256: f5a1b81faebc954a410433b1ec428162effe450a1440de773404a2f42619999e
+    bytes: 40846438
+    ir: 8
+    opset:
+      ai.onnx: 18
+    nodes: 148
+    initializers: 40
+    checker_passed: true
+    initializers_finite: true
+    inputs:
+      body_history: {shape: [1, 10, 93], dtype: tensor(float), synthetic_range: [-4.069622993469238, 4.410225868225098], all_finite: true}
+      depth_image: {shape: [1, 1, 18, 32], dtype: tensor(float), synthetic_range: [9.79304313659668e-05, 0.9999932646751404], all_finite: true}
+      command: {shape: [1, 10], dtype: tensor(float), synthetic_range: [-0.4994931221008301, 1.4682098627090454], all_finite: true}
+      alpha_d: {shape: [1, 1], dtype: tensor(float), synthetic_range: [0.0, 1.0], all_finite: true}
+    outputs:
+      actions: {shape: [1, 29], dtype: tensor(float), synthetic_range: [-4.278213977813721, 4.61175012588501], all_finite: true}
+      latent_z_b: {shape: [1, 256], dtype: tensor(float), synthetic_range: [-1.0, 1.0], all_finite: true}
+    metadata:
+      control_dt: '0.02'
+      hist: '10'
+      body_dim: '93'
+      cmd_dim: '10'
+      camera_mount_pos: '[0.0487988662332928, 0.015, 0.4378029937970051]'
+      camera_mount_quat: '[0.9135367613482678, 0.004363309284746571, 0.4067366430758002, 0.0]'
+      camera_fov_xy: '[87, 58]'
+      sensor_near: '0.12'
+      sensor_far: '2.0'
+      source_ckpt: logs/alternating_p2_deploy_v2_r3_s0/ckpt_008500.pt
+      iteration: '8500'
+      tri_variant: direct_body_p2
+      predict_rel_root: 'true'
+      depth_crop_pad: '2'
+      depth_raw_hw: '[27, 48]'
+      depth_out_hw: '[18, 32]'
+      use_best_deploy: 'false'
+    joint_order_and_motors_match_deploy_config: true

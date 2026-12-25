@@ -1,0 +1,190 @@
+{
+  "root": "/home/daji/Xukuan/Engineer/blinkmimic/box_carry_three_stage_v2",
+  "manifest_rows": 2246,
+  "placement_rows": 812,
+  "source_placement_rows": 469,
+  "augmented_placement_rows": 343,
+  "support_type_counts": {
+    "floor_like_support": 272,
+    "elevated_or_unresolved": 198,
+    "recorded_table_support": 342
+  },
+  "height_quality_counts": {
+    "medium": 393,
+    "low": 222,
+    "high": 197
+  },
+  "low_kinematic_foot_stability_rows": 222,
+  "tables_available_counts": {
+    "False": 469,
+    "True": 343
+  },
+  "official_foot_contact_positive_rows": 0,
+  "official_foot_contact_positive_fraction": 0.0,
+  "placement_height_above_ankle_m": {
+    "source": {
+      "count": 469,
+      "min": 0.007972059352714805,
+      "median": 0.02505311149637829,
+      "max": 0.6516892089561246
+    },
+    "augmented": {
+      "count": 343,
+      "min": -0.04383824020624158,
+      "median": 0.047275553156142514,
+      "max": 0.6691362941891791
+    }
+  },
+  "method": {
+    "body_indices": {
+      "left_ankle": 25,
+      "right_ankle": 26,
+      "torso": 11
+    },
+    "quat_order": "wxyz",
+    "foot_proxy": "both ankle links stationary in recovery window; horizontal speed <= 0.15 m/s and vertical speed <= 0.04 m/s",
+    "placement_surface": "median over recovery window of object_pos_w.z minus oriented-box vertical half extent",
+    "box_geometry": "carry_data.py selected size / filename / documented source mesh bounds",
+    "official_foot_contact": "contact_info columns 0:2 are retained and audited, but are not treated as foot-ground force labels"
+  },
+  "support_surface_assignment": {
+    "floor_threshold_m": 0.08,
+    "box_bottom_to_table2_gap_median": 0.010002683,
+    "source_level_count": 8,
+    "source_floor_count": 272,
+    "source_high_count": 197,
+    "source_levels": [
+      {
+        "level": 1,
+        "support_surface_z_m": 0.10893,
+        "box_bottom_center_z_m": 0.118932,
+        "box_bottom_min_z_m": 0.114499,
+        "box_bottom_max_z_m": 0.12365,
+        "count": 14,
+        "box_bottom_residual_p90_m": 0.004294
+      },
+      {
+        "level": 2,
+        "support_surface_z_m": 0.218195,
+        "box_bottom_center_z_m": 0.228198,
+        "box_bottom_min_z_m": 0.195586,
+        "box_bottom_max_z_m": 0.279675,
+        "count": 39,
+        "box_bottom_residual_p90_m": 0.042524
+      },
+      {
+        "level": 3,
+        "support_surface_z_m": 0.324793,
+        "box_bottom_center_z_m": 0.334796,
+        "box_bottom_min_z_m": 0.321435,
+        "box_bottom_max_z_m": 0.35159,
+        "count": 14,
+        "box_bottom_residual_p90_m": 0.01636
+      },
+      {
+        "level": 4,
+        "support_surface_z_m": 0.383482,
+        "box_bottom_center_z_m": 0.393485,
+        "box_bottom_min_z_m": 0.376788,
+        "box_bottom_max_z_m": 0.399816,
+        "count": 24,
+        "box_bottom_residual_p90_m": 0.00629
+      },
+      {
+        "level": 5,
+        "support_surface_z_m": 0.462601,
+        "box_bottom_center_z_m": 0.472604,
+        "box_bottom_min_z_m": 0.435972,
+        "box_bottom_max_z_m": 0.479317,
+        "count": 40,
+        "box_bottom_residual_p90_m": 0.006674
+      },
+      {
+        "level": 6,
+        "support_surface_z_m": 0.513484,
+        "box_bottom_center_z_m": 0.523487,
+        "box_bottom_min_z_m": 0.501305,
+        "box_bottom_max_z_m": 0.538637,
+        "count": 17,
+        "box_bottom_residual_p90_m": 0.020911
+      },
+      {
+        "level": 7,
+        "support_surface_z_m": 0.612495,
+        "box_bottom_center_z_m": 0.622497,
+        "box_bottom_min_z_m": 0.597929,
+        "box_bottom_max_z_m": 0.640824,
+        "count": 34,
+        "box_bottom_residual_p90_m": 0.001398
+      },
+      {
+        "level": 8,
+        "support_surface_z_m": 0.674754,
+        "box_bottom_center_z_m": 0.684756,
+        "box_bottom_min_z_m": 0.682782,
+        "box_bottom_max_z_m": 0.685757,
+        "count": 15,
+        "box_bottom_residual_p90_m": 0.000976
+      }
+    ],
+    "source_assignment_counts": {
+      "source_floor": 272,
+      "source_inferred_level_05": 40,
+      "source_inferred_level_02": 39,
+      "source_inferred_level_07": 34,
+      "source_inferred_level_03": 14,
+      "source_inferred_level_08": 15,
+      "source_inferred_level_04": 24,
+      "source_inferred_level_06": 17,
+      "source_inferred_level_01": 14
+    },
+    "augmented_assignment_counts": {
+      "augmented_table2_recorded": 342,
+      "augmented_inferred_support": 1
+    },
+    "augmented_unmatched_inference": {
+      "assigned_support_type": "augmented_inferred_support",
+      "method": "box bottom minus median box/table2 gap, then nearest recorded table2 height",
+      "count": 1
+    }
+  },
+  "terminal_init_cleanup": {
+    "audited_clips": 2246,
+    "retained_clips": 2246,
+    "trimmed_clips": 266,
+    "quarantined_clips": 0,
+    "trimmed_by_stage_variant": {
+      "03_lower_place/source": 140,
+      "03_lower_place/augmented": 126
+    },
+    "removed_frames": 9777,
+    "removed_seconds": 195.54,
+    "overlapping_recovery_clips": 115,
+    "endpoint_reasons": {
+      "arm_clearance_limit_during_recovery": 57,
+      "near_upright_during_overlap": 59,
+      "near_upright_before_init": 150
+    },
+    "report": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111",
+    "backup": "/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111/backup",
+    "policy": "keep_as_much_recovery_as_possible_before_visible_arm_spread",
+    "settings": {
+      "full_roll_rad": 0.9,
+      "full_hand_separation_m": 0.85,
+      "partial_roll_rad": 0.5,
+      "partial_hand_separation_m": 0.58,
+      "minimum_event_s": 0.06,
+      "minimum_contact_s": 0.12,
+      "roll_rate_rad_s": 0.25,
+      "separation_rate_m_s": 0.08,
+      "minimum_roll_increase_rad": 0.13,
+      "minimum_separation_increase_m": 0.08,
+      "maximum_box_displacement_m": 0.035,
+      "retained_recovery_tilt_deg": 25.0,
+      "overlap_max_bilateral_outward_roll_rad": 0.75,
+      "overlap_max_hand_separation_m": 0.72,
+      "overlap_max_hand_height_relative_pelvis_m": 0.02
+    },
+    "source_boundaries": "source_frame_index is authoritative; end_frame_exclusive=floor(last retained source index)+1; end_frame_exclusive_exact is the next 50 Hz source-grid index"
+  }
+}
