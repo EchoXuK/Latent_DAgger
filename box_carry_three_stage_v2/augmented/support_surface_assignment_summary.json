@@ -1,0 +1,13 @@
+{
+  "variant": "augmented",
+  "box_bottom_to_table2_gap_median": 0.010002683,
+  "assignment_counts": {
+    "augmented_table2_recorded": 342,
+    "augmented_inferred_support": 1
+  },
+  "unmatched_inference": {
+    "assigned_support_type": "augmented_inferred_support",
+    "method": "box bottom minus median box/table2 gap, then nearest recorded table2 height",
+    "count": 1
+  }
+}

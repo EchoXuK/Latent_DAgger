@@ -1,0 +1,16 @@
+{
+  "source": "box_carry_three_stage_v2/augmented/manifest.json",
+  "original_bytes": 2347174,
+  "sha256": "8dad5e40cc293da20ff5cd54f89910a7609456320be806ede906b8a7b042864c",
+  "rows": 1036,
+  "by_stage": {
+    "02_carry_move": 501,
+    "03_lower_place": 343,
+    "01_approach_lift": 156,
+    "04_locomotion": 30,
+    "05_stand_up": 6
+  },
+  "by_split": {
+    "train": 1036
+  }
+}

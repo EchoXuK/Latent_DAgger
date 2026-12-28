@@ -1,0 +1,15 @@
+{
+  "variant": "augmented",
+  "checked_npz": 1036,
+  "total_output_frames": 351958,
+  "total_bytes": 645527742,
+  "trimmed_terminal_init_npz": 126,
+  "removed_tail_frames": 4830,
+  "removed_tail_seconds": 96.6,
+  "complete_recovery_npz": 217,
+  "truncated_recovery_npz": 126,
+  "retained_npz": 1036,
+  "quarantined_npz": 0,
+  "bounded_recovery_overlap_ramps": 42,
+  "all_checks_passed": true
+}

@@ -1,0 +1,13 @@
+{
+  "canonical_layout": "augmented/<stage>/train/*.npz",
+  "variant_first_layouts": [
+    "augmented/<stage>/train/*.npz"
+  ],
+  "payload_policy": "self-contained NPZ files",
+  "variants": {
+    "augmented": {
+      "manifest": "augmented/manifest.csv",
+      "rows": 1036
+    }
+  }
+}
