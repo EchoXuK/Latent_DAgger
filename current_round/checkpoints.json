@@ -1,0 +1,38 @@
+{
+  "logs/teacher_joint16_v2_sugar_s0/last.pt": {
+    "bytes": 222879775,
+    "sha256": "8f013f7dc9545805eeecdf57cd77996a81271dafbf401f3ac6c332503f453bec",
+    "iteration": 8000,
+    "sim_steps": 41222144
+  },
+  "logs/teacher_joint16_v2_sugar_s0/full_I008000.pt": {
+    "bytes": 222879775,
+    "sha256": "8f013f7dc9545805eeecdf57cd77996a81271dafbf401f3ac6c332503f453bec",
+    "iteration": 8000,
+    "sim_steps": 41222144
+  },
+  "logs/teacher_joint16_v2_sugar_s0/ckpt_008000.pt": {
+    "bytes": 40048737,
+    "sha256": "fda1206fc1fac4566cd1d94aca40c3680b7d5c8bfa1ef1b7f0facfe9d7e8289c",
+    "iteration": 8000,
+    "sim_steps": 41222144
+  },
+  "logs/alternating_p2_deploy_v2_sugar_abcd_s0/last.pt": {
+    "bytes": 515209105,
+    "sha256": "7ba8d4bcb64dfcb4012fd2fd600a2f5581c0f7875b30ba98040de1a98e20d75e",
+    "iteration": 8500,
+    "sim_steps": 43782144
+  },
+  "logs/alternating_p2_deploy_v2_sugar_abcd_s0/ckpt_008500.pt": {
+    "bytes": 99032985,
+    "sha256": "191926c69d45160b29645f10dbbcb3a4ce19d23e3f9f2f9881c8ebfba35aaf53",
+    "iteration": 8500,
+    "sim_steps": 43782144
+  },
+  "logs/alternating_p2_deploy_v2_sugar_abcd_s0/ckpt_007750.pt": {
+    "bytes": 99032985,
+    "sha256": "b9fd49592aa28140c89cfef7d9108022d00325a2ecdda23365af13bc5d795ff7",
+    "iteration": 7750,
+    "sim_steps": 39940096
+  }
+}

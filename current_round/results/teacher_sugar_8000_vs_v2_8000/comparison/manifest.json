@@ -1,0 +1,87 @@
+{
+  "models": {
+    "logs/teacher_joint16_v2_s0/full_I008000.pt": {
+      "iteration": 8000,
+      "sim_steps": 41222144,
+      "saved_at": "2026-12-23 12:55:00",
+      "bytes": 222879519,
+      "sha256": "2cdfc08bddc02ae9695b788befc9eaba7c43d67ed8c75aea58d510f364f7daf5",
+      "finite": {
+        "pi": true,
+        "pi_live": true,
+        "wm": true,
+        "critic": true,
+        "decoders": true,
+        "fail_head": true
+      },
+      "sugar_gait": false,
+      "horizon": 32,
+      "seed": 0
+    },
+    "logs/teacher_joint16_v2_sugar_s0/full_I008000.pt": {
+      "iteration": 8000,
+      "sim_steps": 41222144,
+      "saved_at": "2026-12-28 21:22:09",
+      "bytes": 222879775,
+      "sha256": "8f013f7dc9545805eeecdf57cd77996a81271dafbf401f3ac6c332503f453bec",
+      "finite": {
+        "pi": true,
+        "pi_live": true,
+        "wm": true,
+        "critic": true,
+        "decoders": true,
+        "fail_head": true
+      },
+      "sugar_gait": true,
+      "horizon": 32,
+      "seed": 0
+    },
+    "logs/teacher_joint16_v2_sugar_s0/ckpt_008000.pt": {
+      "iteration": 8000,
+      "sim_steps": 41222144,
+      "saved_at": "2026-12-28 21:22:09",
+      "bytes": 40048737,
+      "sha256": "fda1206fc1fac4566cd1d94aca40c3680b7d5c8bfa1ef1b7f0facfe9d7e8289c",
+      "finite": {
+        "pi": true
+      },
+      "sugar_gait": true,
+      "horizon": 32,
+      "seed": 0
+    },
+    "logs/teacher_joint16_v2_sugar_s0/last.pt": {
+      "iteration": 8000,
+      "sim_steps": 41222144,
+      "saved_at": "2026-12-28 21:22:09",
+      "bytes": 222879775,
+      "sha256": "8f013f7dc9545805eeecdf57cd77996a81271dafbf401f3ac6c332503f453bec",
+      "finite": {
+        "pi": true,
+        "pi_live": true,
+        "wm": true,
+        "critic": true,
+        "decoders": true,
+        "fail_head": true
+      },
+      "sugar_gait": true,
+      "horizon": 32,
+      "seed": 0
+    }
+  },
+  "source_sha256": {
+    "src/blinkmimic/mdp.py": "247b0a8c880cc650acfa22350cdc73c4d4137e0a961bf0d18262fbe9fff6253c",
+    "src/blinkmimic/train.py": "f56d1cf32c6cb0190536977cc8b257e0b1a747b1bcc5288926cc22caa806bb33",
+    "src/blinkmimic/box_carry.py": "2aa358c8bfc8d5148c63fe49d38f0d36bb31a40b896af3b19ec0259ef630cea0",
+    "src/blinkmimic/carry_task.py": "3f172e8142b92e56bb52f34bcfdbe1e2209f74e2d670c65f1820381d2a313522",
+    "src/blinkmimic/tri_training.py": "b7b9a2a6fe758ece4f3a6840e93cda625085634801531ca64d88dd73a530a935",
+    "tools/full_library_metrics.py": "20391c3cb1cc4ee50cd501a4be939750d1fc2391e1c0b4b7104d8049a96bcdf3",
+    "tools/full_library_rollout.py": "480fd80f3af4daf456da24b5bfa08ce44ec4ae20fb8da0b49a9ef979a06aaaa2",
+    "data/g1_carry/g1_29dof.xml": "b05ca6cda636d09c1c72cbdb7a9d42273fa3e356a394485c8070d08ca17c8bcd",
+    "box_carry_three_stage_v2/augmented_zero_stand_v2/manifest.csv": "c826d48ad1f6a793321d369fc7d159517df4c6f70140f60e6c2443fc625ea09d"
+  },
+  "reference": "6c45d6f",
+  "video_sha256": {
+    "G1_8000_highlights.mp4": "78236b1223cdccbdf3666924d79447ef904efc2d080d027ccbb8b3dc880324ad",
+    "G1_8000_five_skills.mp4": "bc285f8148edfd2fb14714a6a0136d8fff241cb1c9b8957838299528e1681b2a"
+  }
+}
