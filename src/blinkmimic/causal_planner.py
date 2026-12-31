@@ -5,29 +5,46 @@ from torch.nn import functional as F
 
 from .cmd_gen import CommandMode as Mode, _active_velocity
 from .motion import CONTROL_DT
+from .table_geom import scene_tables
 from .rotations import causal_clip_yaw_mat, mv3, so3_exp, so3_log
 
 
-def causal_velocity_mode(motion, frame):
+def causal_velocity_mode(motion, frame, *, cmd_causal_align=None):
     """Average up to eight trailing transitions, each in its own causal heading."""
+    if cmd_causal_align is None:
+        cmd_causal_align = bool(getattr(getattr(motion, "commands", None), "cmd_causal_align", False))
     first = motion.clip_start[motion.clip_id[frame]]
     k = (frame[:, None] - torch.arange(8, device=frame.device)).maximum(first[:, None])
     prev = (k - 1).maximum(first[:, None])
     if hasattr(motion, "causal_yaw"):
         # MotionLib precomputes full prefixes. The captured path only gathers headings.
         heading = motion.causal_yaw[k]
+        if cmd_causal_align:
+            heading_prev = motion.causal_yaw[prev]
     else:
         # Small fixture motions without clip lengths. Clamp each row before reading rotations.
         t = torch.arange(len(motion.root_R), device=frame.device)
         prefix = (first + t[:, None]).minimum(frame)
         headings = causal_clip_yaw_mat(motion.root_R[prefix])
-        heading = headings[k - first[:, None], torch.arange(len(frame), device=frame.device)[:, None]]
+        batch = torch.arange(len(frame), device=frame.device)[:, None]
+        heading = headings[k - first[:, None], batch]
+        if cmd_causal_align:
+            heading_prev = headings[prev - first[:, None], batch]
     delta = motion.root_p[k, :2] - motion.root_p[prev, :2]
     xy = mv3(heading.transpose(-1, -2), F.pad(delta, (0, 1)))[..., :2]
-    wz = so3_log(motion.root_R[k] @ motion.root_R[prev].transpose(-1, -2))[..., 2:3]
+    if cmd_causal_align:
+        dH = heading @ heading_prev.transpose(-1, -2)
+        wz = torch.atan2(dH[..., 1, 0], dH[..., 0, 0]).unsqueeze(-1)
+    else:
+        wz = so3_log(motion.root_R[k] @ motion.root_R[prev].transpose(-1, -2))[..., 2:3]
     valid = k > prev
     total = torch.where(valid[..., None], torch.cat((xy, wz), -1), 0.).sum(1)
-    velocity = total / (valid.sum(1, keepdim=True).clamp_min(1) * CONTROL_DT)
+    count = valid.sum(1, keepdim=True).clamp_min(1)
+    if cmd_causal_align:
+        # CommandLib includes one zero yaw-rate sample at the clip start.
+        yaw_count = (frame - first + 1).clamp_max(8)[:, None]
+        count = torch.cat((count, count, yaw_count), -1)
+    velocity = total / (count * CONTROL_DT)
     moving = _active_velocity(velocity, xy_min=.015, yaw_min=.02)
     return torch.where(moving, velocity, 0.), motion.commands.mode_id[frame].long()
 
@@ -228,12 +245,14 @@ class SchemeBCausalPlanner:
             velocity = torch.where(zero[:, None], 0., velocity)
             mode = torch.where(zero, torch.where(loaded, int(Mode.CARRY_MOVE), int(Mode.FREE_MOVE)), mode)
         # Simulated front ROI sensor: use current geometry only when the depth camera sees it.
-        top = scene[:, 9] + .01
-        floor = top <= .04
+        tables = (env.motion.table_meta[env.motion.clip_id[env.f]] if hasattr(env.motion, "table_meta")
+                  else scene_tables(scene))
+        top = tables.top[:, 1]
+        floor = ~tables.active[:, 1]
         support = torch.where(floor, 0., top) + (state[7][:, 2].abs() * scene[:, 1:4]).sum(-1)
         heights = torch.stack((state[6][:, 2], support), 1)
         box_range = (state[6][:, :2] - state[0][:, :2]).norm(dim=-1)
-        table_range = torch.where(floor, 0., (scene[:, 7:9] - state[0][:, :2]).norm(dim=-1))
+        table_range = torch.where(floor, 0., (tables.center[:, 1, :2] - state[0][:, :2]).norm(dim=-1))
         ranges = torch.stack((box_range, table_range), 1)
         visible = torch.stack((targets.visible, targets.table_visible | floor), 1) & scene[:, :1].bool()
         tilt = env.layout.get(env.xi, "imu_tilt") if "imu_tilt" in env.layout.slices else None

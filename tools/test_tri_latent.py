@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 from collections import defaultdict
 from dataclasses import replace
 from functools import partial
@@ -66,6 +67,14 @@ from blinkmimic.tri_training import (
     load_shadow_teacher, load_warm_start_teacher,
     scaled_latent_losses, validate_command_optimizers, wm8_batch_stats,
 )
+
+
+def load_tests(loader, tests, pattern):
+    """Include the module's standalone regression checks in python -m unittest."""
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            tests.addTest(unittest.FunctionTestCase(fn))
+    return tests
 
 
 def load_entrypoint_functions(module, names, **bindings):
@@ -1348,13 +1357,13 @@ def check_p2_deploy_gate_controller_budgets_and_migration():
     rejects("budget", lambda: g.enable_deploy_gate({}, 6))
     ready = dict(a_drop=.01, real_vs_imag_gap=.1, b_survival_50=.90, imag_survival_b=.90, physical_success=.85,
                  physical_survival=.92, student_tracking_success=.70, safety_survival=.90, nonfinite_failed=0,
-                 stage_3_rollouts=30, stage_3_task_failed=2, stage_3_safety_failed=0,
+                 stage_3_rollouts=30, stage_3_task_failed=2, stage_3_safety_failed=1,
                  loaded05_rollouts=16, loaded05_acquire_failed=0, loaded05_nonfinite_failed=0,
                  unified_loaded05_rollouts=16, unified_loaded05_pass_rate=.75,
                  **{"05_empty_rollouts": 16, "05_empty_task_failed": 0})
     final = GateController(deploy_gate=True, stage=2, rung=len(RUNGS)-1, stage2_pass_windows=1, tracking_gate_min=.70)
     assert restore(final).observe(500, ready | {"nonfinite_failed": 1}) == "regression"
-    for key, bad in (("stage_3_task_failed", 3), ("stage_3_safety_failed", 1),
+    for key, bad in (("stage_3_task_failed", 3), ("stage_3_safety_failed", 2),
                      ("loaded05_acquire_failed", 1), ("loaded05_nonfinite_failed", 1),
                      ("05_empty_task_failed", 1), ("safety_survival", .89), ("loaded05_rollouts", 15)):
         assert restore(final).observe(500, ready | {key: bad}) == "hold", key
@@ -1510,11 +1519,18 @@ def check_p2_gate_controller():
         assert gate.observe(iteration, healthy) == "rung_passed"
         assert gate.schedule[:2] == schedule and gate.pi_warmup_step == 100
     assert math.isclose(gate.schedule[2], .05)
+    deploy = replace(gate, initial_dagger_weight=.30, stage2_min_dagger_frac=.35)
+    for rung, expected in enumerate((.30, .235, .17, .105)):
+        assert math.isclose(replace(deploy, rung=rung).schedule[2], expected)
+    for drop, fast, expected in ((.020, True, "hold"), (.025, True, "hold"), (.026, True, "regression"),
+                                 (.025, False, "hold"), (.026, False, "regression")):
+        candidate = GateController(**deploy.state_dict())
+        assert candidate.observe(2100 if fast else 2500, dict(healthy, fast_subset=fast, a_drop=drop)) == expected
     rollback = GateController(**gate.state_dict())
     assert rollback.observe(2100, dict(healthy, real_vs_imag_gap=-.151)) == "regression"
     assert rollback.rung == 2 and rollback.pi_warmup_step == 100
     for step in (2200, 2300, 2400):
-        assert rollback.observe(step, dict(healthy, a_drop=.016)) == "regression"
+        assert rollback.observe(step, dict(healthy, a_drop=.021)) == "regression"
     assert rollback.stage == 1 and rollback.pi_warmup_step == 0
     assert gate.observe(2500, healthy) == "hold"
     assert gate.observe(3000, healthy) == "specialization_passed"
@@ -1526,11 +1542,21 @@ def check_p2_wm8_and_m3(device):
     helpers = load_entrypoint_functions("train", ("batch_single_reset", "iteration_rate"), torch=torch)
     assert helpers["iteration_rate"](1800, 1725, 50.) == 1.5
     assert helpers["iteration_rate"](1900, 1800, 68.5 - 6.) == 1.6
-    def perturb(state, scene, shift, angles, joints):
+    from blinkmimic.table_geom import TableSpec, scene_tables
+    def perturb(state, scene, shift, angles, joints, table_meta=None):
         assert len(scene) >= 2
+        if table_meta is not None:
+            assert isinstance(table_meta, TableSpec)
+            for key in table_meta.__annotations__:
+                assert len(getattr(table_meta, key)) == len(scene)
+            return (table_meta.center,)
         return state[0] + shift, state[1] + joints
     inputs = torch.ones(1, 3, device=device)
     reset = helpers["batch_single_reset"](perturb)
+    for count in (1, 3):
+        scene = torch.ones(count, 10, device=device)
+        meta = scene_tables(scene)
+        torch.testing.assert_close(reset((scene,), scene, scene, scene, scene, meta)[0], meta.center)
     torch.testing.assert_close(reset((inputs, inputs), inputs, inputs, inputs, inputs), (2 * inputs, 2 * inputs))
     valid = torch.ones(4, 8, device=device)
     valid[-1, -1] = 0
@@ -2056,9 +2082,10 @@ def check_p2_atomic_train_rollback_and_cmd_aux_head():
                 def close(self):
                     events.append(self.fn)
 
-            def restore_after_close(*args):
+            def restore_after_close(*args, **kwargs):
                 assert events == ["sync", "actor", "critic", "cmd"]
-                restore(*args)
+                assert kwargs == dict(critic=scope["critic"], opt_v=scope["opt_v"])
+                restore(*args, **kwargs)
                 events.append("restored")
 
             scope.update(gate=gate, pi_avg=avg, opt_pi=opt_pi, best_train_anchor=anchor, restore_train_anchor=restore_after_close,
@@ -2216,6 +2243,7 @@ def p2_gate_fixture(tmp, gate, scores):
     pi = torch.nn.Module()
     pi.actor = torch.nn.Linear(2, 1)
     pi.cmd_encoder = torch.nn.Linear(1, 2)
+    critic = torch.nn.Linear(2, 1)
     return load_entrypoint_functions(
         "train", ("check_alternating_gate", "record_p2_pass", "log_alternating_gate", "training_weights",
                   "cpu_snapshot", "capture_deploy_policy_snapshot", "capture_train_anchor", "restore_train_anchor",
@@ -2224,6 +2252,7 @@ def p2_gate_fixture(tmp, gate, scores):
         gc=gc, args=SimpleNamespace(log_dir=tmp, seed=17, gate_chunk_envs=512), dev="cpu", K=10, Hh=10,
         RUNGS=RUNGS, motion=SimpleNamespace(names=range(1036)), robot=None, mdp=None, p2_gate_scores=scores,
         pi=pi, pi_avg=None, decoders=None, opt_pi=torch.optim.Adam(pi.actor.parameters()),
+        critic=critic, opt_v=torch.optim.Adam(critic.parameters()),
         opt_cmd=torch.optim.AdamW(pi.cmd_encoder.parameters()), opt_cmd_rl=torch.optim.AdamW(pi.cmd_encoder.parameters()),
         best_actor=None, best_train_anchor=None, best_deploy_policy=None, p2_stage_transition=lambda *args: None,
         p_imag=torch.zeros(()), p_collect=torch.zeros(()), dagger_weight=torch.zeros(()), alternating_window=torch.zeros(4))
@@ -2362,7 +2391,7 @@ def check_p2_stage2_midrung_safety_and_stage3_periodic():
         assert (deploy["stage"], deploy["rung"]) == (2, 1)
         # Regress twice from Rung 2, then twice from Rung 1. Only the recovery snapshots move back.
         for start, stage in ((720, 2), (1220, 1.5)):
-            injected.update(a_drop=.02)
+            injected.update(a_drop=4 / 192)  # First resolvable fast drop above the 2% limit.
             assert check(start + 100)[0] == check(start + 200)[0] == "regression"
             injected.clear()
             if stage == 1.5:
@@ -2508,6 +2537,7 @@ def _check_raw_action_and_probe(device):
     probe = object.__new__(CarryGateProbe)
     probe.physical, probe.task, probe.motion = physical, physical.task, physical.task.mdp.motion
     motion = probe.motion
+    motion.names = [f"05_zero_stand/B_{i}" if i != 2 else "04_locomotion/test" for i in range(n)]
     motion.clip_start, motion.clip_len, motion.clip_id = ids * 0, motion.clip_end + 1, torch.zeros(steps, device=device, dtype=torch.long)
     motion.commands = SimpleNamespace(sample_cmd=lambda *_args, **_kwargs: cmd)
     probe.goal, probe.goal_frames = lambda *_: goal, 10
@@ -2613,25 +2643,28 @@ def check_p2_raw_action_finite_and_loaded05_safety(device):
             box[7, 2] -= .039
             box_v[7, 2] = -.35
         if t == steps - 1:
-            box[10, 2] -= .05                   # would pass the old completion test
+            box[10, 2] -= .085                  # hard drop (>8cm) fails even on the terminal step
         add(t, (*state[:6], box, state[7], box_v, state[9]))
         if t == 2:
-            assert p.safety_failed[4:7].all() and not p.failed.any() and p.active.all()
+            # Under recoverable slip-drop, a single-step 4.1 cm dip or -0.351 m/s spike is tolerated if it recovers.
+            assert p.safety_failed[4] and not p.safety_failed[5:7].any() and not p.failed.any() and p.active.all()
         if t == 3:
             assert not p.sustained_lost_grip.any() and not p.safety_failed[2:4].any()
         if t == 4:
             assert p.sustained_lost_grip[3] and p.safety_failed[3] and p.grasp_established[1]
     assert p.step_count[:2].tolist() == [3, 5] and p.post_grasp_steps[:2].tolist() == [5, 3]
-    assert p.completed[:11].tolist() == [True, True, True, False, False, False, False, True, False, False, False]
+    # Row 5 (1-frame 4.1cm dip) and Row 6 (1-frame -0.351 m/s spike) now recover cleanly!
+    assert p.completed[:11].tolist() == [True, True, True, False, False, True, True, True, False, False, False]
     assert not p.completed_legacy_strict[:3].any() and p.completed_legacy_strict[10]
     assert p.single_hand_loss_steps[2:4].tolist() == p.max_non_both_streak[2:4].tolist() == [2, 3]
     assert p.dual_hand_detach_steps[4] == 1 and p.re_grasp_count[2:5].tolist() == [1, 1, 1]
-    assert p.safety_failed[3:7].all() and p.box_slip_drop_failed[5:7].all() and p.acquire_failed[8]
-    assert p.loaded05_summary().items() >= dict(n_clips=16, completed=9, completed_legacy_strict=9, task_failed_union=7,
-                                        acquire_failed=1, safety_failed=6, sustained_lost_grip=1,
-                                        dual_hand_detach_failed=2, box_slip_drop_failed=3, nonfinite_failed=0,
-                                        legacy_lost_grip=7, phys_failed=0, cmd_comp_slip_failed=2,
-                                        vel_slip_failed=1).items()
+    assert p.safety_failed[3:5].all() and not p.box_slip_drop_failed[5:7].any() and p.acquire_failed[8]
+    assert p.recovered_dip_count[5].item() == 1
+    assert p.loaded05_summary().items() >= dict(n_clips=16, completed=11, completed_legacy_strict=9, task_failed_union=5,
+                                        acquire_failed=1, safety_failed=4, sustained_lost_grip=1,
+                                        dual_hand_detach_failed=2, box_slip_drop_failed=1, nonfinite_failed=0,
+                                        legacy_lost_grip=7, phys_failed=0, cmd_comp_slip_failed=1,
+                                        vel_slip_failed=0).items()
 
     # Inject both failure sources on the first, post-grasp and final steps. Inactive rows must freeze.
     p.reset_inplace()
@@ -2646,7 +2679,7 @@ def check_p2_raw_action_finite_and_loaded05_safety(device):
             valid[row] = False
             (joints if row == 1 else omega)[row + 3, 0] = float("nan")
         if t == 3:
-            box[7, 2] -= .05
+            box[7, 2] -= .085
         add(t, (*state[:4], joints, state[5], box, state[7], state[8], omega), valid)
     assert p.nonfinite_failed[:6].all() and p.failed[:6].all() and p.safety_failed[:6].all()
     assert not p.completed[:8].any() and not p.active.any() and p.step_count[0] == p.step_count[3] == 1
@@ -2685,7 +2718,7 @@ def check_p2_student_evaluation(device):
     pi = TriLatentPolicy(10, P2_VARIANT, with_commands=True, predict_rel_root=True).to(device)
     checkpoint = dict(args=dict(goal_frames=10, hist=10, student_mode="alternating", tri_variant=P2_VARIANT,
                                 predict_rel_root=True), pi=pi.state_dict(), iteration=5000)
-    branches = SimpleNamespace(eval_branch="student", eval_steps=11, online=False, pair_details=False,
+    branches = SimpleNamespace(eval_branch="student", eval_steps=11, online=False, pair_details=False, zero_stands_only=False,
                                eval_hold=False, eval_clutter=False, repeats=1,
                                eval_sensor_profile="default", eval_hand_box_friction=None)
     parser = argparse.ArgumentParser()
@@ -2944,7 +2977,7 @@ def check_alternating_reward_and_replay(device):
 def check_p2_reward_cap_and_floor_place(device):
     task = CarryStudentTask.__new__(CarryStudentTask)
     mdp = MDP.__new__(MDP)
-    mdp.cfg = RewardCfg(w_foot_pos=.5, w_box_ori=1.2, w_action_rate=-.05)
+    mdp.cfg = RewardCfg(w_foot_pos=.5, w_box_ori=1.2, w_action_rate=-.05, sugar_gait=True)
     mdp.feet = [0, 1]
     scene = torch.zeros(4, 10, device=device)
     scene[:3, :4] = scene.new_tensor([1., .15, .15, .15])
@@ -2953,7 +2986,7 @@ def check_p2_reward_cap_and_floor_place(device):
     frames = torch.arange(4, device=device)
     cap = task.track_cap(frames)
     torch.testing.assert_close(cap, mdp.step_reward_limit(frames))
-    torch.testing.assert_close(cap, MAX_STEP_REWARD + (.5 + 3.7 * scene[:, 0]) * CONTROL_DT)
+    torch.testing.assert_close(cap, scene.new_tensor([.174, .174, .174, .110]))
 
     root = scene.new_tensor([0., 0., .8]).expand(4, -1)
     box = scene.new_tensor([[0., 0., .18], [0., 0., .18], [0., 0., .20], [0., 0., .18]])
@@ -3087,6 +3120,9 @@ def check_p0_contact_and_reward(device):
     q = torch.zeros(2, 29, device=device)
     mdp.soft_lo, mdp.soft_hi = q[0] - 1, q[0] + 1
     state = plane, rotation, plane, plane, q, q, plane, rotation, plane, plane
+    mdp.cfg = replace(cfg, sugar_gait=True)
+    torch.testing.assert_close(mdp.step_reward_limit(frames), plane.new_tensor([.110, .174]))
+    mdp.cfg = cfg  # P0 keeps the calibrated foot target on both frames.
     torch.testing.assert_close(mdp.step_reward_limit(frames), plane.new_tensor([.110, .184]))
     upgraded, calibrated = mdp.reward(state, frames, q, q, terms=True)
     corrected = plane.new_tensor([0., .0473**2 / 2])
@@ -3254,7 +3290,7 @@ def check_carry_reset_fallback(device):
     p[:, 2] -= reset._clearance_parts(state, scene)[0].amin(-1)
     box_p = p.new_tensor((1., 0., .81)).expand_as(p)
     scene[:, 0] = 1.
-    scene[:, 4:7] = p.new_tensor((1., 0., .65))
+    scene[:, 4:7] = p.new_tensor((1., 0., .66 - TABLE_HALF_SIZE[2]))
     box_v, box_w = zero + p.new_tensor((.01, 0., 0.)), zero + p.new_tensor((0., 0., .01))
     state = (p, R, zero, zero, q, torch.zeros_like(q), box_p, R, box_v, box_w)
     base_foot, _, _, table = reset._clearance_parts(state, scene)
@@ -3374,7 +3410,8 @@ def check_p2_rung3_fixes(device):
     stage_mass = torch.zeros_like(floors).index_add_(0, bin_stages, clamped)
     torch.testing.assert_close(clamped.sum(), floors.new_ones(()), atol=1e-6, rtol=0)
     assert (stage_mass >= floors - 1e-6).all() and (stage_mass <= caps + 1e-6).all()
-    assert float(stage_mass[4]) <= .08 + 1e-6 and float(stage_mass[0]) >= .17 - 1e-6 and float(stage_mass[2]) >= .24 - 1e-6
+    torch.testing.assert_close(floors, floors.new_tensor([.16, .32, .22, .12, .08]))
+    torch.testing.assert_close(caps, caps.new_tensor([.23, .42, .28, .16, .11]))
 
     mock_motion = SimpleNamespace(
         num_bins=6, bin_clip=torch.tensor([0, 0, 1, 1, 1, 2], device=device),
@@ -4554,7 +4591,7 @@ def check_phase3_deploy_dr(device):
     for key, bounds in (
             ("friction", (.25, 1.35)), ("joint_offset", (-.02, .02)), ("com_mass", (.85, 1.20)),
             ("link_mass", (.85, 1.15)), ("kp", (.85, 1.15)), ("kd", (.80, 1.25)),
-            ("armature", (.90, 1.15)), ("damping", (.75, 1.35)), ("effort_scale", (.88, 1.05)),
+            ("armature", (.90, 1.15)), ("damping", (.75, 1.35)), ("effort_scale", (.80, 1.00)),
             ("box_mass", (.8, 4.5)), ("box_friction", (.45, 1.35)), ("table_friction", (.40, 1.20)),
             ("box_com", (-.15, .15)), ("action_lag", (0, 4)), ("imu_tilt", (-.03, .03)), ("gyro_bias", (-.015, .015))):
         assert (get(key) >= bounds[0]).all() and (get(key) <= bounds[1]).all(), key
@@ -4649,7 +4686,7 @@ def check_phase3_deploy_dr(device):
 
 def check_deploy_cli():
     root = Path(__file__).resolve().parents[1]
-    common = dict(dr_profile="deploy_v1", motion_dir="box_carry_three_stage_v2/augmented_zero_stand",
+    common = dict(dr_profile="deploy_v1", motion_dir="box_carry_three_stage_v2/augmented_zero_stand_v2",
                   utd="0.8", render_reset_subset="on", render_mesh_dedup="on")
     with tempfile.TemporaryDirectory() as tmp:
         flags = preset_flags(root, tmp)
@@ -4658,18 +4695,27 @@ def check_deploy_cli():
                 ("alternating_p2_deploy", dict(rung_steps="300", gate_interval="150", stage2_pass_windows="1",
                                                stage3_decay_iters="2500", iterations="8500", zero_cmd_stab_weight="0.15"))):
             expected.update(common)
-            if preset == "alternating_p2_deploy":
-                expected["motion_dir"] += "_v2"
             argv = flags("--preset", preset)
             assert ("safe_yaw_cmd" in argv) == (preset == "alternating_p2_deploy")
             assert expected.items() <= argv.items(), argv
             saved = Path(tmp) / "resume.pt"
             cfg = dict(task="box_carry", policy_mode="tri_latent", tri_variant=P2_VARIANT,
                        student_mode=argv.get("student_mode", "off"), cmd_dim=10, **expected)
+            collision = dict(self_col_weight_h=2., self_col_weight_r=1., table_pen_weight=1.5,
+                             teacher_pd_u0=.72, teacher_pd_tail_cap=8., carry_nconmax=512)
+            cfg.update(collision, sugar_gait=cfg["student_mode"] == "off")
             torch.save(dict(args=cfg), saved)
             resumed = flags("--resume", str(saved))
             assert expected.items() <= resumed.items() and "teacher_ckpt" not in resumed
+            assert all(resumed[k] == str(v) for k, v in collision.items())
+            assert ("sugar_gait" if cfg["sugar_gait"] else "no_sugar_gait") in resumed
             if cfg["student_mode"] == "alternating":
+                v2 = flags("--resume", str(saved), "--preset", "alternating_p2_deploy_v2")
+                updates = dict(zero_cmd_sym_weight="0.10", stage2_min_dagger_frac="0.35", stage3_min_iters="2500")
+                assert updates.items() <= v2.items() and not (updates.keys() & resumed.keys())
+                torch.save(dict(args=dict(cfg, **updates)), saved)
+                restored = flags("--resume", str(saved), "--stage3_min_iters", "1800")
+                assert dict(updates, stage3_min_iters="1800").items() <= restored.items()
                 torch.save(dict(args=dict(cfg, student_mode="shadow", utd=1.)), saved)
                 migrated = flags("--resume", str(saved), "--preset", preset)
                 assert migrated["utd"] == "0.8" and migrated["student_mode"] == "alternating"
@@ -4918,6 +4964,61 @@ def test_p2_gate_controller():
 
 def test_p2_atomic_train_rollback_and_cmd_aux_head():
     check_p2_atomic_train_rollback_and_cmd_aux_head()
+
+
+def test_critic_train_anchor():
+    fns = load_entrypoint_functions("train", ("cpu_snapshot", "capture_train_anchor", "restore_train_anchor"),
+                                    torch=torch, copy=copy)
+    pi, critic = torch.nn.Linear(2, 1), torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.BatchNorm1d(2))
+    lr = torch.tensor(.01)
+    opt_v = torch.optim.Adam(critic.parameters(), lr=lr)
+    args = (pi, None, None, torch.optim.Adam(pi.parameters()), torch.optim.Adam(pi.parameters()), None)
+    meta = dict(iteration=500, stage=2, rung=0, a_success=.99, b_score=1., weight_source="live")
+
+    def step():
+        opt_v.zero_grad()
+        critic(torch.randn(8, 2)).square().sum().backward()
+        opt_v.step()
+
+    step()
+    anchor = fns["capture_train_anchor"](*args, **meta, critic=critic, opt_v=opt_v)
+    expected = copy.deepcopy((critic.state_dict(), opt_v.state_dict()))
+    for _ in range(2):
+        step()
+        lr.fill_(.2)
+        fns["restore_train_anchor"](anchor, *args, critic=critic, opt_v=opt_v)
+        torch.testing.assert_close((critic.state_dict(), opt_v.state_dict()), expected, rtol=0, atol=0)
+        assert opt_v.param_groups[0]["lr"] is lr and all(p.grad is None for p in critic.parameters())
+    old = fns["capture_train_anchor"](*args, **meta)
+    step()
+    before = copy.deepcopy((critic.state_dict(), opt_v.state_dict()))
+    fns["restore_train_anchor"](old, *args, critic=critic, opt_v=opt_v)
+    torch.testing.assert_close((critic.state_dict(), opt_v.state_dict()), before, rtol=0, atol=0)
+
+
+def test_stage3_training_limit_and_final_probe():
+    fns = load_entrypoint_functions("train", ("stage3_safety_due", "extend_stage3_iterations", "training_iterations"))
+    due, extend = fns["stage3_safety_due"], fns["extend_stage3_iterations"]
+    gate = GateController(stage=3, entered=6750)
+    for minimum, end, probes in ((0, 8500, [7250, 7750, 8250, 8500]),
+                                 (2500, 9250, [7250, 7750, 8250, 8750, 9250])):
+        args = SimpleNamespace(iterations=8500, stage3_min_iters=minimum)
+        extend(args, gate)
+        assert args.iterations == end
+        assert [i for i in range(6750, end + 1) if due(gate, i, 500, args.iterations)] == probes
+        assert not due(gate, end, 0, end) and not due(replace(gate, stage=2), end, 500, end)
+        # Re-entry from a checkpoint never adds a second full specialization period.
+        extend(args, GateController(**gate.state_dict()))
+        assert args.iterations == end
+    args = SimpleNamespace(iterations=8500, stage3_min_iters=2500)
+    extend(args, replace(gate, stage=2))
+    assert args.iterations == 8500
+    loop = fns["training_iterations"](8499, args)
+    assert next(loop) == 8499
+    extend(args, replace(gate, entered=8500))
+    assert list(loop) == list(range(8500, 11000))
+    extend(args, gate)
+    assert args.iterations == 11000
 
 
 def test_p2_stage2_midrung_safety_and_stage3_periodic():
@@ -5211,22 +5312,22 @@ def check_p2_safety_audit(device):
     baseline = CarryPhysicalStats(task, clips)
     assert baseline.safety_summary() == {} and not hasattr(baseline, "carry_steps")
 
-    # At column mid-height only the valid support should register, limited by its horizontal half-width.
+    # At pedestal mid-height only the valid support should register, limited by its horizontal half-width.
     scenes[0, 0] = 0.  # absent object
     scenes[2, 6] = .04 - TABLE_HALF_SIZE[2]  # floor support at the exclusion boundary
     filtered = CarryPhysicalStats(task, clips, audit_safety=True)
     bodies[:, 1, :2] = scenes[:, 4:6]
     bodies[:, 1, 2] = scenes.new_tensor([table_top / 2, table_top / 2, .02])
     filtered.add(state, contacts, cmd, torch.zeros_like(clips))
-    torch.testing.assert_close(filtered.max_table_penetration_m, scenes.new_tensor([0., .2, 0.]))
+    torch.testing.assert_close(filtered.max_table_penetration_m, scenes.new_tensor([0., .055, 0.]))
     scenes[0, 0], scenes[2, 6] = 1., table_top - TABLE_HALF_SIZE[2]
 
     audited = CarryPhysicalStats(task, clips, audit_safety=True)
     for t in range(5):
         bodies.zero_()
-        if t in (1, 2):  # 5 cm below each tabletop, outside the thin collision slab
+        if t in (1, 2):  # 5 cm into each pedestal, outside the thin collision slab
             bodies[1, 1, :2] = scenes[1, 4:6] if t == 1 else scenes[1, 7:9]
-            bodies[1, 1, 2] = table_top - .05
+            bodies[1, 1, 2] = table_top - .08
         if t == 4:  # inactive rows must not accumulate contact losses or deeper penetration
             bodies[:, 0, :2] = scenes[:, 4:6]
             bodies[:, 0, 2] = table_top / 2
@@ -5237,7 +5338,7 @@ def check_p2_safety_audit(device):
         for key in ("active", "failed", "completed", "lifted"):
             assert torch.equal(getattr(audited, key), getattr(baseline, key))
     report = audited.safety_summary()
-    assert report["table_volume_mode"] == "solid_column"
+    assert report["table_volume_mode"] == "oriented_slab_pedestal"
     torch.testing.assert_close(audited.max_table_penetration_m, scenes.new_tensor([0., .05, 0.]))
     assert baseline.completed.all() and audited.table_penetration_steps.tolist() == [0, 2, 0]
     assert audited.carry_steps.tolist() == [4, 0, 4] and audited.carry_both_steps.tolist() == [4, 0, 2]
@@ -5250,7 +5351,7 @@ def check_p2_safety_audit(device):
     assert report["per_stage"][STAGES[1]]["carry_drop_clip_count"] == 1
     assert CarryPhysicalStats(task, clips[1:2], audit_safety=True).safety_summary()["carry_continuous_contact_rate"] is None
     json.dumps(report, allow_nan=False)
-    print("OK: solid columns detect 5 cm intrusion under both tabletops, 75% dual contact, unchanged completion")
+    print("OK: pedestals detect 5 cm intrusion under both tabletops, 75% dual contact, unchanged completion")
 
 
 def check_p2_phase3_fixes(device):

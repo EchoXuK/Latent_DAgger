@@ -25,7 +25,7 @@ class SafetySupervisor:
         self.nonfinite = 0
         self.torque_streak = 0
         self.torque_warnings = 0
-        self.torque_scale = float(cfg.get("torque_scale", 1.25))
+        self.torque_scale = float(cfg.get("torque_scale", 1.10))
         self.torque_streak_limit = int(cfg.get("torque_streak", 5))
         self.path = None
 

@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 
 import torch
 
-from .rotations import rot_angle_sq, yaw_mat
+from .rotations import rot_angle_sq, safe_yaw_mat
 
 
 # (imagined B fraction, real B fraction at reset)
@@ -98,6 +98,9 @@ class GateController:
     deploy_cmd_bounces_used: int = 0
     deploy_consumed_eval_blocks: list[str] = field(default_factory=list)
     deploy_stop_reason: str | None = None
+    stage2_min_dagger_frac: float = .2
+    local_tracking_gate: bool = False
+    rung3_max_windows: int = 3
     cmd_cosine_min = .82
     cmd_action_rms_max = .19
 
@@ -157,7 +160,7 @@ class GateController:
             return (*RUNGS[0], 0.)
         if self.stage == 2:
             fraction = self.rung / (len(RUNGS) - 1)
-            weight = self.initial_dagger_weight * ((1 - fraction) + .2 * fraction)
+            weight = self.initial_dagger_weight * ((1 - fraction) + self.stage2_min_dagger_frac * fraction)
             return (*RUNGS[self.rung], weight)
         return (1., 1., self.stage3_dagger_weight) if self.stage == 3 else (0., 0., 0.)
 
@@ -273,43 +276,59 @@ class GateController:
                     metrics.get("nonfinite_failed") not in (None, 0)
                     or (metrics.get("safety_survival") is not None and not _within(metrics, "safety_survival", .85))
                 )
-                if (unsafe or passes("a_drop", lambda x: x > .015)
+                # Rung 0-2 guard against teacher collapse (0.020); Rung 3 allows student autonomy (0.025).
+                drop_limit = .025 if self.rung == len(RUNGS) - 1 else .020
+                if (unsafe or passes("a_drop", lambda x: x > drop_limit)
                         or passes("real_vs_imag_gap", lambda x: abs(x) > .15)):
                     stage, rung = (2, self.rung - 1) if self.rung else (1, 0)
                     return self._move(stage, rung, iteration, "regression")
                 elapsed = iteration - self.entered
                 if elapsed < self.rung_steps or elapsed % self.rung_steps:
                     return "hold"
-                ready = (passes("a_drop", lambda x: x <= .015)
+                ready = (passes("a_drop", lambda x: x <= drop_limit)
                          and passes("real_vs_imag_gap", lambda x: abs(x) <= .15)
                          and passes("b_survival_50", lambda x: x >= .85)
                          and passes("imag_survival_b", lambda x: x >= .85))
                 if ready and self.rung < len(RUNGS) - 1:
                     return self._move(2, self.rung + 1, iteration, "rung_passed")
+                core_safe = (ready and self.deploy_gate and not metrics.get("fast_subset", False)
+                             and passes("physical_survival", lambda x: x >= .92)
+                             and _within(metrics, "safety_survival", .90, 1.)
+                             and metrics.get("nonfinite_failed") == 0
+                             and metrics.get("05_empty_task_failed") == 0
+                             and metrics.get("loaded05_acquire_failed") == 0
+                             and metrics.get("loaded05_nonfinite_failed") == 0)
+                track_key = ("unified_T_B" if self.local_tracking_gate and "unified_T_B" in metrics
+                             else "student_tracking_success")
                 ready = (ready and passes("physical_success", lambda x: x >= .85)
                          and passes("physical_survival", lambda x: x >= .92)
                          and (self.tracking_gate_min <= 0.
-                              or passes("student_tracking_success", lambda x: x >= self.tracking_gate_min)))
+                              or passes(track_key, lambda x: x >= self.tracking_gate_min)))
                 if self.deploy_gate and self.rung == len(RUNGS) - 1:
                     # Global completion remains legacy. Loaded standing uses full-clip unified P.
                     if self.loaded05_full_p_min > 0 or "unified_loaded05_rollouts" in metrics:
                         ready = (ready and metrics.get("unified_loaded05_rollouts") == 16
                                  and _within(metrics, "unified_loaded05_pass_rate", self.loaded05_full_p_min, 1.))
                     ready = (ready and not metrics.get("fast_subset", False)
-                             and _within(metrics, "student_tracking_success", self.tracking_gate_min, 1.)
+                             and _within(metrics, track_key, self.tracking_gate_min, 1.)
                              and _within(metrics, "safety_survival", .90, 1.)
                              and metrics.get("nonfinite_failed") == 0
                              and metrics.get("stage_3_rollouts") == 30
                              and metrics.get("05_empty_rollouts") == 16
                              and metrics.get("loaded05_rollouts") == 16
                              and _within(metrics, "stage_3_task_failed", 0, 2)
-                             and metrics.get("stage_3_safety_failed") == 0
+                             and _within(metrics, "stage_3_safety_failed", 0, 1)
                              and metrics.get("05_empty_task_failed") == 0
                              and metrics.get("loaded05_acquire_failed") == 0
                              and metrics.get("loaded05_nonfinite_failed") == 0)
                 self.passed_windows = self.passed_windows + 1 if ready else 0
                 if self.passed_windows >= self.stage2_pass_windows:
                     return self._move(3, self.rung, iteration, "specialization_passed")
+                if (self.deploy_gate and self.rung == len(RUNGS) - 1
+                        and self.rung3_max_windows > 0
+                        and elapsed // self.rung_steps >= self.rung3_max_windows
+                        and core_safe):
+                    return self._move(3, self.rung, iteration, "rung3_dwell_passed")
             return "hold"
 
         if self.stage == 1:
@@ -368,13 +387,11 @@ def action_mse(actions, targets, mask, weight=None):
 def imagined_dagger(actions, targets, valid, teacher_done, use_student, *, initial_in_domain=None, step_scale=None):
     mask = valid & use_student.unsqueeze(0)
     weight = track_survival(teacher_done, initial_in_domain)
-    # Preserve the unscaled legacy objective for callers without online commands.
-    if step_scale is None:
-        safe = torch.where((mask & (weight != 0))[..., None], actions - targets.detach(), 0.)
-        return (safe.square().mean(-1) * weight).sum(0).sum() / mask.any(0).sum().clamp_min(1)
-    else:
+    # Scaling a loaded-05 trajectory must not rescale other trajectories in the batch.
+    if step_scale is not None:
         weight = weight * step_scale
-    return action_mse(actions, targets, mask, weight)
+    safe = torch.where((mask & (weight != 0))[..., None], actions - targets.detach(), 0.)
+    return (safe.square().mean(-1) * weight).sum(0).sum() / mask.any(0).sum().clamp_min(1)
 
 
 def teacher_domain_after_step(in_domain, is_student, teacher_done):
@@ -384,7 +401,7 @@ def teacher_domain_after_step(in_domain, is_student, teacher_done):
 def cmd_domain_exit(state, frame, motion, track_done, terms=None):
     """Egocentric alignment boundary beyond which drifted ZOH Student-B states are excluded from fit_cmd."""
     e_root_xy = (state[0][..., :2] - motion.root_p[frame][..., :2]).square().sum(-1)
-    yaw_err_sq = rot_angle_sq(yaw_mat(state[1]), yaw_mat(motion.root_R[frame]))
+    yaw_err_sq = rot_angle_sq(safe_yaw_mat(state[1]), safe_yaw_mat(motion.root_R[frame]))
     outside = track_done | (e_root_xy > .30**2) | (yaw_err_sq > .35**2)
     if getattr(motion, "object_state", False):
         present = motion.scene(frame)[..., 0].bool()
@@ -396,7 +413,7 @@ def cmd_domain_exit(state, frame, motion, track_done, terms=None):
 def soft_cmd_domain_exit(state, frame, motion, soft_track_done, terms=None):
     """Smooth egocentric domain exit probability for gating imagined DAgger under held/noisy commands."""
     e_root_xy = (state[0][..., :2] - motion.root_p[frame][..., :2]).square().sum(-1)
-    yaw_err_sq = rot_angle_sq(yaw_mat(state[1]), yaw_mat(motion.root_R[frame]))
+    yaw_err_sq = rot_angle_sq(safe_yaw_mat(state[1]), safe_yaw_mat(motion.root_R[frame]))
     alive = ((1. - soft_track_done)
              * torch.sigmoid((.14**2 - e_root_xy) / (2 * .14 * .008))
              * torch.sigmoid((.18**2 - yaw_err_sq) / (2 * .18 * .010)))

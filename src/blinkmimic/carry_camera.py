@@ -16,16 +16,8 @@ from mujoco_warp._src.types import vec6
 from .rotations import so3_exp
 
 
-HEIGHT, WIDTH = 27, 48
-NEAR = 0.05
-SENSOR_NEAR, SENSOR_FAR = 0.12, 2.0
-HALF_FOV_X = math.tan(math.radians(87) / 2)
-HALF_FOV_Y = math.tan(math.radians(58) / 2)
-PITCH = math.radians(48)
-ROLL = math.radians(0.5)
-MOUNT_POS = (0.04764571478 + 0.0039635 - 0.0042 * math.cos(PITCH), 0.015,
-             0.46268178553 - 0.044 + 0.0042 * math.sin(PITCH) + 0.016)
-MOUNT_QUAT = (math.cos(ROLL / 2) * math.cos(PITCH / 2), math.sin(ROLL / 2), math.sin(PITCH / 2), 0.0)
+from .camera_spec import HEIGHT, WIDTH, NEAR, SENSOR_NEAR, SENSOR_FAR, MOUNT_POS, camera_rays
+
 FK_INPUTS = ("qpos", "mocap_pos", "mocap_quat")
 # Warp leaves the world body and fixed geom poses at their initialized values.
 FK_FIXED_POSES = ("xpos", "xquat", "geom_xpos", "geom_xmat")
@@ -34,19 +26,6 @@ RENDER_MODEL_FIELDS = (
     "qpos0", "body_pos", "body_quat", "body_ipos", "body_iquat", "jnt_pos", "jnt_axis",
     "geom_pos", "geom_quat", "site_pos", "site_quat", "geom_size", "geom_dataid", "geom_matid", "geom_rgba", "mat_rgba",
 )
-
-
-def camera_rays():
-    """Pixel centers in the optical frame (+X forward), and the mount rotation in the torso."""
-    u, v = np.meshgrid(np.arange(WIDTH) + 0.5, np.arange(HEIGHT) + 0.5)
-    y = (1 - 2 * u / WIDTH) * HALF_FOV_X
-    z = (1 - 2 * v / HEIGHT) * HALF_FOV_Y
-    rays = np.stack((np.ones_like(y), y, z), -1).reshape(-1, 3)
-    rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
-    rotation = np.empty(9)
-    quat = np.asarray(MOUNT_QUAT) / np.linalg.norm(MOUNT_QUAT)
-    mujoco.mju_quat2Mat(rotation, quat)
-    return rays, rotation.reshape(3, 3)
 
 
 @wp.kernel(enable_backward=False)
@@ -60,7 +39,7 @@ def _depth_rays(
     geom_pos: wp.array2d[wp.vec3], geom_rot: wp.array2d[wp.mat33], allowed: vec6,
     bvh: wp.uint64, roots: wp.array[int], enabled: wp.array[int],
     mesh_bvh: wp.array[wp.uint64], field_bvh: wp.array[wp.uint64], image: wp.array2d[float],
-    box_geom: int, table_geom: int, pickup_geom: int, hits: wp.array2d[wp.uint8],
+    box_geom: int, table_geom: int, pickup_geom: int, place_post: int, pickup_post: int, hits: wp.array2d[wp.uint8],
 ):
     row, pixel = wp.tid()
     world = worlds[row]
@@ -82,7 +61,7 @@ def _depth_rays(
         if dist >= 0.0 and dist < closest:
             # Grazing bottom-row rays can still cross the torso-mounted head mesh.
             # Keep searching past that shell, preserving close hits on other bodies.
-            if near > NEAR and bodies[geom] == torso and (dist + near) * forward[pixel] < SENSOR_NEAR:
+            if bodies[geom] == torso and (dist + near) * forward[pixel] < SENSOR_NEAR:
                 continue
             closest = dist
             hit_geom = geom
@@ -93,9 +72,9 @@ def _depth_rays(
         if depth >= SENSOR_NEAR and depth <= SENSOR_FAR:
             if hit_geom == box_geom:
                 label = 1
-            elif hit_geom == table_geom:
+            elif hit_geom == table_geom or hit_geom == place_post:
                 label = 2
-            elif hit_geom == pickup_geom:
+            elif hit_geom == pickup_geom or hit_geom == pickup_post:
                 label = 3  # protect the pickup table without changing the place-table target
         hits[row, pixel] = wp.uint8(label)
 
@@ -114,13 +93,9 @@ def _binomial_cdf(p, device):
 def _patch_profile(center, size, length):
     lo = (center - size / 2).clamp(0, length)
     hi = (center + size / 2).clamp(0, length)
-    extent = (hi - lo).unsqueeze(-1)
-    grid = torch.linspace(-1, 1, length, device=center.device)
-    coord = (grid * length + length - (lo + hi).unsqueeze(-1)) / extent.clamp_min(1e-8)
-    pixel = (coord + 1) * 12.5 - 0.5
-    base = pixel.floor()
-    inside = lambda index: ((index >= 1) & (index <= 23)).float()
-    return torch.where(extent > 0, (1 - (pixel - base)) * inside(base) + (pixel - base) * inside(base + 1), 0)
+    # Overlap of each unit pixel with the clipped patch interval.
+    grid = torch.arange(length, device=center.device)
+    return (torch.minimum(hi[..., None], grid + 1) - torch.maximum(lo[..., None], grid)).clamp_min(0.)
 
 
 def _artifacts(depth, cdf, height, width, valid=None):
@@ -140,8 +115,7 @@ def _artifacts(depth, cdf, height, width, valid=None):
 
 
 def _crop_resize(image):
-    cropped = image[:, None, 2:-2, 2:-2]
-    return F.interpolate(cropped, size=(18, 32), mode="bilinear", align_corners=False)
+    return F.interpolate(image[:, None], size=(18, 32), mode="bilinear", align_corners=False)
 
 
 def clean_depth(meters):
@@ -177,10 +151,10 @@ def noisy_depth(meters, artifact_cdf, close_cdf, values, bg_clutter_prob=0., bg_
         contour = torch.maximum(contour, (meters - padded[:, y:y + HEIGHT, x:x + WIDTH]).abs() * weight)
     d = torch.where(contour > 1.8, 0., meters)
     d = d * (1 - _artifacts(d, artifact_cdf, (2, .5), (2, .5), d > 0))
-    d = d + torch.randn_like(d) * .02 * ((d >= .12) & (d <= 1.2))
+    d = d + torch.randn_like(d) * .02 * ((d >= SENSOR_NEAR) & (d <= 1.2))
     pre_blur = d
     d = _blur(d)
-    close = d < .12
+    close = d < SENSOR_NEAR
     vertical = close.sum(1, keepdim=True) > HEIGHT * .6
     strips = _artifacts(d, close_cdf, (62, 1.5), (3, .01))
     value = values[torch.randint(len(values), (len(d), 1, 1), device=d.device)]
@@ -287,7 +261,8 @@ class CarryCamera:
         floor = np.flatnonzero(model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE)
         for i, link in enumerate(("left_ankle_roll_link", "right_ankle_roll_link", "left_wrist_yaw_link", "right_wrist_yaw_link")):
             body = model.body("robot/" + link).id
-            limb = np.flatnonzero((model.geom_bodyid == body) & (model.geom_contype != 0))
+            kind = mujoco.mjtGeom.mjGEOM_SPHERE if i < 2 else mujoco.mjtGeom.mjGEOM_BOX
+            limb = np.flatnonzero((model.geom_bodyid == body) & (model.geom_type == kind) & (model.geom_contype != 0))
             other = floor if i < 2 else [env.box_geom]
             lookup[np.ix_(limb, other)] = lookup[np.ix_(other, limb)] = i
         self.contact_lookup = wp.array(lookup, dtype=int, device=sim.wp_device)
@@ -416,6 +391,8 @@ class CarryCamera:
              return_hits=False):
         cam_ids = self.ids if ids is None else ids.int().contiguous()
         reflect = mirrored and self.fast_mirror
+        if reflect and MOUNT_POS[1] != 0 and not getattr(self, "allow_approx_fast_mirror", False):
+            raise ValueError("fast_mirror is approximate for a laterally offset camera")
         mount = "reflected_cam" if reflect else "mirror_cam" if mirrored else "cam"
         if subset is not None:
             if mirrored:
@@ -455,32 +432,20 @@ class CarryCamera:
                 rc.mesh_bvh_id, rc.hfield_bvh_id, wp.from_torch(out),
                 self.env.box_geom if label_hits else -1, self.table_geom if with_targets or return_hits else -1,
                 self.env.table_geoms[0] if return_hits else -1,
+                self.env.table_geoms[3] if with_targets or return_hits else -1,
+                self.env.table_geoms[2] if return_hits else -1,
                 wp.from_torch(hits) if label_hits else self.no_hits])
         meters = out.view(-1, HEIGHT, WIDTH)
         hit_labels = hits.view_as(meters) if label_hits else None
         if not (with_targets or visibility_only):
             return (meters, hit_labels) if return_hits else meters
         positions = wp.to_torch(data.xpos)[rows]
-        rotation = wp.to_torch(data.xmat)[rows, self.torso]
-        box = wp.to_torch(data.geom_xpos)[rows, self.env.box_geom]
-        local = ((box - positions[:, self.torso]).unsqueeze(1) @ rotation).squeeze(1)
-        if mount == "reflected_cam":
-            local = local * self.pos_sign
-            mount = "cam"
-        cam_rows = slice(None) if cam_ids is self.ids else cam_ids
-        offset = getattr(self, mount + "_offset")[cam_rows]
-        rot = getattr(self, mount + "_rot")[cam_rows]
-        x, y, z = ((local - offset).unsqueeze(1) @ rot).squeeze(1).unbind(-1)
-        center_in_view = ((x >= SENSOR_NEAR) & (x <= SENSOR_FAR) &
-                          (y.abs() <= x * HALF_FOV_X) & (z.abs() <= x * HALF_FOV_Y))
+        visible = (hit_labels == 1).flatten(1).sum(-1) >= 2
         if visibility_only:
-            # Every cropped input pixel can contribute a nonzero uint8 value to the 18x32 bilinear mask.
-            box_hit = (hit_labels[:, 2:-2, 2:-2] == 1).flatten(1).any(-1)
-            result = (meters, center_in_view & box_hit)
+            result = (meters, visible)
             return (result, hit_labels) if return_hits else result
         foreground = (_crop_resize((hit_labels == 1).float()) * 255).round().to(torch.uint8)
-        visible = center_in_view & foreground.flatten(1).any(-1).bool()
-        table_visible = _crop_resize((hit_labels == 2).float()).flatten(1).any(-1)
+        table_visible = (hit_labels == 2).flatten(1).any(-1)
         ankles = (positions[:, self.ankles[0], 2] + positions[:, self.ankles[1], 2]) * 0.5
         ankle_height = ankles - origins[rows, 2]
         result = (meters, DepthTargets(visible, foreground, ankle_height, table_visible))

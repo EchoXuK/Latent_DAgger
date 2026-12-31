@@ -64,7 +64,9 @@ def stop_target(state, scene, contacts, stage):
     bearing = scene[:, 0].bool() & (stage != 3) & (contacts[:, 2:].any(-1) | ((stage == 1) & (bottom > .04)))
     mode = torch.where(bearing, int(Mode.CARRY_MOVE), int(Mode.FREE_MOVE))
     rel = (state[6][:, 2] - state[0][:, 2]).clamp(-.15, .25)
-    target = torch.stack((torch.full_like(rel, .76), torch.zeros_like(rel), torch.where(bearing, rel, 0.)), -1)
+    height = torch.where(torch.rand_like(rel) < .5, state[0][:, 2].clamp(.70, .785),
+                         .70 + .085 * torch.rand_like(rel))
+    target = torch.stack((height, torch.zeros_like(rel), torch.where(bearing, rel, 0.)), -1)
     return mode, target
 
 
@@ -128,13 +130,15 @@ class OnlineCommands:
             late = (stage == 0) | (stage == 2)
             hi = torch.where(late, left - 1, (left - 10).clamp(0, 150))
             lo = torch.where(late, (left // 2).clamp_min(10), 25).minimum(hi)
-            selected = student & (stage < 4) & (torch.rand_like(cmd[:, 0]) < self.prob)
-            tick = lo + (torch.rand_like(cmd[:, 0]) * (hi - lo + 1)).long()
+            # Reference tails can be extended. The episode timeout still consumes real steps.
+            hi = hi.clamp_max(env.max_episode_steps - self.hold)
+            selected = student & (stage < 4) & (hi >= lo) & (torch.rand_like(cmd[:, 0]) < self.prob)
+            tick = lo + (torch.rand_like(cmd[:, 0]) * (hi - lo + 1).clamp_min(1)).long()
             self.trigger = torch.where(fresh, torch.where(selected, tick, -1), self.trigger)
             start = student & (env.ep_step == self.trigger)
             mode, target = stop_target(env.state(), m.scene(env.f), contacts, stage)
             remaining = torch.where(fresh, 0, fields["stop_remaining"])
-            remaining = torch.where(start, min(self.hold, env.max_episode_steps), remaining)
+            remaining = torch.where(start, self.hold, remaining)
             fields.update(stop_active=remaining > 0, stop_remaining=remaining,
                           stop_mode=torch.where(start, mode, fields["stop_mode"]).to(torch.uint8),
                           stop_cmd=torch.where(start[:, None], target, fields["stop_cmd"]))

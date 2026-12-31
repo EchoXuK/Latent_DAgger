@@ -1,10 +1,11 @@
 """Deployment state machine. All clocks use seconds supplied by the caller."""
 import numpy as np
 
-from deploy.config import Q0, KP, KD
+from deploy.config import Q0, KP, KD, MODES
 from deploy.protocol.messages import LowCmd
 from .command_manager import CommandManager, quintic
 from .safety import SafetySupervisor, damping
+from .zero_lock import ZeroLock
 
 
 class Controller:
@@ -13,6 +14,7 @@ class Controller:
         self.safety = SafetySupervisor(cfg["safety"], log_dir)
         self.auto_engage = auto_engage
         self.manager = CommandManager(cfg["velocity"], cfg.get("planner"))
+        self.zero_lock = ZeroLock(MODES[cfg["physics_mode"]]) if cfg.get("zero_lock", False) else None
         self.state = "PASSIVE"
         self.transitions = [self.state]
         self.low = LowCmd(Q0, np.zeros(29), np.full(29, 2.))
@@ -27,6 +29,8 @@ class Controller:
     def enter(self, state, now, s):
         if self.state == "ESTOP":
             return
+        if self.zero_lock is not None:
+            self.zero_lock.reset()
         self.state, self.start = state, now
         self.transitions.append(state)
         if state == "PASSIVE":
@@ -79,12 +83,14 @@ class Controller:
                 if t >= 1-1e-9 and (self.auto_engage or "ENTER" in keys):
                     self.enter("POLICY_ACTIVE", now, s)
                     policy_tick = True
+        if self.zero_lock is not None:
+            self.zero_lock.update(s, self.state == "POLICY_ACTIVE" and self.manager.zero_requested())
         if s.depth is not None:
             self.depth = s.depth
         if policy_tick and self.state != "ESTOP" and self.depth is not None and not self.resetting:
             active = self.state == "POLICY_ACTIVE"
             if active:
-                self.cmd = self.manager.step(self.depth, s.contacts)
+                self.cmd = self.manager.step(self.depth, s.contacts, self.zero_lock)
             reason = self.safety.check(s, self.depth, self.cmd, active)
             if not reason and active:
                 target, actions, z = self.runner.step(s, self.depth, self.cmd)

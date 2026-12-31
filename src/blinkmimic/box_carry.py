@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from mjlab.entity import EntityCfg
 
+from .table_geom import DEFAULT_SLAB, TableSpec, reference_table_spec
 from .cmd_gen import CommandLib, reference_modes
 from .dr import DomainRandCfg
 from .motion import CONTROL_DT, MotionLib
@@ -24,11 +25,9 @@ CARRY_ASSET = ROOT / "data" / "g1_carry" / "g1_29dof.xml"
 STAGES = ("01_approach_lift", "02_carry_move", "03_lower_place", "04_locomotion", "05_stand_up")
 ZERO_STAND_STAGE = "05_zero_stand"
 STAGE_SLOT = {**{s: i for i, s in enumerate(STAGES)}, ZERO_STAND_STAGE: 4}
-CARRY_TERMINATION_BODIES = (
-    "torso_link", "left_knee_link", "right_knee_link", "left_ankle_roll_link", "right_ankle_roll_link",
-    "left_palm_link", "right_palm_link",
-)
-TABLE_HALF_SIZE = (0.2, 0.2, 0.01)
+CARRY_LEG_BODIES = ("left_knee_link", "right_knee_link", "left_ankle_roll_link", "right_ankle_roll_link")
+CARRY_TERMINATION_BODIES = ("torso_link", *CARRY_LEG_BODIES, "left_palm_link", "right_palm_link")
+TABLE_HALF_SIZE = DEFAULT_SLAB  # compatibility for synthetic scenes
 BOX_MASS = 2.0
 DR_PROFILES = ("base", "deploy_v1")
 PARK_POSITION = (100.0, 100.0, 1.0)
@@ -100,11 +99,7 @@ def verify_disjoint_parent_splits(rows_by_split, parent_map):
 
 
 def reference_tables(row, data):
-    tables = np.stack((data["table1_pos_w"][0], data["table2_pos_w"][0]))
-    if row.get("support_surface_assignment") == "box_bottom_minus_median_gap_nearest_recorded_table2":
-        tables[1, :2] = data["object_pos_w"][-1, :2]
-        tables[1, 2] = float(row["support_surface_z_m"]) - TABLE_HALF_SIZE[2]
-    return tables
+    return reference_table_spec(row, data).center
 
 
 def task_robot(name: str, task: str, *, dr_profile: str = "base") -> RobotSpec:
@@ -123,10 +118,6 @@ def task_robot(name: str, task: str, *, dr_profile: str = "base") -> RobotSpec:
         for element in [*model.actuators, *model.keys]:
             model.delete(element)
         model.option.integrator = mujoco.mjtIntegrator.mjINT_EULER
-        # Collision bits are ground=1, robot=2, box=4, supports=8.
-        for geom in model.geoms:
-            if geom.contype or geom.conaffinity:
-                geom.contype, geom.conaffinity = 2, 1 | 4
         return model
 
     def robot_cfg():
@@ -136,34 +127,34 @@ def task_robot(name: str, task: str, *, dr_profile: str = "base") -> RobotSpec:
         dr = DomainRandCfg(
             friction_range=(.25, 1.35), joint_offset={".*": .02},
             com_mass_range=(.85, 1.20), link_mass_range=(.85, 1.15),
-            solref_geoms=".*ankle_roll_link", solref_timeconst=(.01, .03), solref_dampratio=(.8, 1.2),
+            solref_geoms=".*_foot_sphere_[1-4]", solref_timeconst=(.01, .03), solref_dampratio=(.8, 1.2),
             pd_gain_scale=((tuple(range(29)), (.85, 1.15), (.80, 1.25)),),
-            armature_range=(.90, 1.15), damping_range=(.75, 1.35), effort_scale_range=(.88, 1.05),
+            armature_range=(.90, 1.15), damping_range=(.75, 1.35), effort_scale_range=(.80, 1.00),
             box_mass_range=(.8, 4.5), box_friction_range=(.45, 1.35), table_friction_range=(.40, 1.20),
             box_com_frac=.15, action_delay_substeps=4,
             push_interval_s=(4., 8.), push_velocity=(.45, .45, .08, .35, .35, .35),
             force_interval_s=(6., 12.), force_duration_s=(.3, .7), torso_force_n=30., box_force_n=8.,
             sensor_imu_tilt=.03, sensor_gyro_bias=.015, sensor_obs_delay_prob=.25, sensor_drop_prob=.03,
-            depth_delay_max_steps=3, depth_hold_prob=.35,
+            depth_delay_max_steps=3, depth_hold_prob=.40,
             clutter_count=6, cam_pos_jitter_m=.015, cam_rot_jitter_deg=2., depth_bg_clutter_prob=.25,
         )
         robot = replace(robot, dr=dr, com_range=((-0.03, .03), (-.05, .05), (-.05, .05)))
     bodies = tuple(name.replace("wrist_yaw", "palm") for name in robot.tracked_bodies)
     return replace(robot, mjcf_path=str(CARRY_ASSET), robot_cfg=robot_cfg, tracked_bodies=bodies,
-                   motion_dir=str(DEFAULT_MOTIONS), njmax=1000, nconmax=256)
+                   motion_dir=str(DEFAULT_MOTIONS), njmax=2000, nconmax=512)
 
 
 def scene_entities(clutter_count: int = 0) -> dict[str, EntityCfg]:
     def box():
         return mujoco.MjSpec.from_string(f"""<mujoco><worldbody><body name="box" pos="0 0 .3">
           <freejoint name="box_joint"/><geom name="box_geom" type="box" size=".15 .15 .15" mass="{BOX_MASS}"
-          contype="4" conaffinity="11" friction="1 .005 .0001" condim="4" rgba=".8 .55 .25 1"/>
+          contype="4" conaffinity="91" friction="1 .005 .0001" condim="4" rgba=".8 .55 .25 1"/>
           </body></worldbody></mujoco>""")
 
-    def table():
+    def table(part="slab"):
         size = " ".join(map(str, TABLE_HALF_SIZE))
         return mujoco.MjSpec.from_string(f"""<mujoco><worldbody><body name="table" mocap="true" pos="0 0 -5">
-          <geom name="slab" type="box" size="{size}" contype="8" conaffinity="4"
+          <geom name="{part}" type="box" size="{size}" contype="8" conaffinity="22" condim="1"
           friction="1 .005 .0001" rgba=".3 .5 .6 1"/></body></worldbody></mujoco>""")
 
     def clutter(cylinder):
@@ -173,6 +164,8 @@ def scene_entities(clutter_count: int = 0) -> dict[str, EntityCfg]:
           </body></worldbody></mujoco>""")
 
     entities = {"box": EntityCfg(spec_fn=box), "table1": EntityCfg(spec_fn=table), "table2": EntityCfg(spec_fn=table)}
+    for name in ("table1_pedestal", "table2_pedestal"):
+        entities[name] = EntityCfg(spec_fn=lambda: table("pedestal"))
     for i in range(clutter_count):
         entities[f"clutter_{i}"] = EntityCfg(spec_fn=lambda cylinder=i % 2 == 1: clutter(cylinder))
     return entities
@@ -214,7 +207,7 @@ class CarryMotionLib(MotionLib):
             raise ValueError("duplicate clip_npz in selected splits")
         joint_order = [OMNICONTACT_JOINTS.index(name) for name in joint_names]
         lo, hi = kin.q_lo.cpu().numpy(), kin.q_hi.cpu().numpy()
-        box_states, scenes = [], []
+        box_states, scenes, specs = [], [], []
         mode_ids = []
 
         def load_reference(path):
@@ -238,12 +231,12 @@ class CarryMotionLib(MotionLib):
                     box = np.concatenate(tuple(data[key] for key in
                                                ("object_pos_w", "object_quat_w", "object_lin_vel_w", "object_ang_vel_w")), -1)
                     half = data["carry_box_selected_size_cm"] / 200.0
-                    tables = reference_tables(row, data)
                 else:
                     box = np.zeros((n, 13), dtype=np.float32)
                     box[:, 3] = 1.0
                     half = np.zeros(3, dtype=np.float32)
-                    tables = np.zeros((2, 3), dtype=np.float32)
+                specs.append(reference_table_spec(row, data))
+                tables = specs[-1].center
                 if with_commands:
                     mode_ids.append(torch.from_numpy(reference_modes(row, data, n)))
             if box.shape != (n, 13) or not all(np.isfinite(a).all() for a in (pos, quat, joints, box, half, tables)):
@@ -262,6 +255,31 @@ class CarryMotionLib(MotionLib):
         self.is_recovery_stage = torch.tensor([stage == STAGES[4] for stage in self.stages], device=device)
         self.place_clips = self.clip_stage == STAGES.index("03_lower_place")
         self.names = [f"{stage}/{name}" for stage, name in zip(self.stages, self.names)]
+        self.table_meta = TableSpec.stack(specs, device)
+        from .self_collision import SelfCollisionModel, carry_model
+        from .table_geom import RobotTableSampler
+        model = carry_model()
+        self.self_col_model = SelfCollisionModel(kin, model)
+        self.table_sampler = RobotTableSampler(kin, model)
+        with torch.no_grad():
+            self.ref_self_pen = self.q.new_empty(self.num_frames, len(self.self_col_model.pairs) - self.self_col_model.n_h)
+            self.ref_table_pen = self.q.new_empty(self.num_frames)
+            # Avoid 76-thread OpenMP barrier thrashing on small (2048, 22, 12, 3) CPU witness tensors.
+            prev_threads = torch.get_num_threads()
+            cap_threads = str(device) == "cpu" and prev_threads > 8
+            if cap_threads:
+                torch.set_num_threads(8)
+            try:
+                for start in range(0, self.num_frames, 2048):
+                    sl = slice(start, start + 2048)
+                    bp, bR = kin.forward(self.root_p[sl], self.root_R[sl], self.root_v[sl], self.root_w[sl],
+                                         self.q[sl], self.qd[sl], all_bodies=True)[:2]
+                    self.ref_self_pen[sl] = self.self_col_model.tier_r_penetrations(bp, bR)
+                    meta = self.table_meta[self.clip_id[sl]]
+                    self.ref_table_pen[sl] = self.table_sampler.penetration(bp, bR, meta)
+            finally:
+                if cap_threads:
+                    torch.set_num_threads(prev_threads)
         self.scenes = torch.as_tensor(np.stack(scenes), dtype=torch.float32, device=device)
         box = torch.cat(box_states).to(device)
         self.box_pos, quat, self.box_lin_vel, self.box_ang_vel = box.split((3, 4, 3, 3), -1)
@@ -323,7 +341,8 @@ def box_features(S, scene):
     pos, rot, vel, omega = S[6:]
     presence, half, tables = scene.split((1, 3, 6), -1)
     table_delta = tables.unflatten(-1, (2, 3)) - S[0].unsqueeze(-2)
-    relative_tables = mv3(heading_t.unsqueeze(-3), table_delta).flatten(-2)
+    relative = mv3(heading_t.unsqueeze(-3), table_delta)
+    relative_tables = torch.where(tables.unflatten(-1, (2, 3))[..., 2:] > 0, relative, 0.).flatten(-2)
     features = torch.cat((mv3(heading_t, pos - S[0]), mat_to_6d(mm3(heading_t, rot)),
                           mv3(heading_t, vel), mv3(heading_t, omega), half, relative_tables), -1)
     return torch.cat((presence, torch.where(presence.bool(), features, 0.0)), -1)

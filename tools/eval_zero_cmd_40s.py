@@ -5,6 +5,8 @@ import json
 import numpy as np
 import torch
 
+from g1_stand import CONFIRM, LIMITS, VERSION, first_run, measure
+
 from blinkmimic.carry_task import CarryStudentTask
 from blinkmimic.motion import CONTROL_DT as DT
 from blinkmimic.phase0_eval import Deployment, add_probe_arguments
@@ -18,31 +20,26 @@ def runs(mask):
     return list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()))
 
 
-def first_run(mask, minimum=10):
-    return next((start for start, end in runs(mask) if end - start >= minimum), None)
-
-
-def quiet_metrics(xy, speed, yaw, kicks, forces):
-    """Require 200 ms confirmation, date settlement at the start of the qualifying interval."""
+def quiet_metrics(trace, loaded, kicks, forces, safe):
+    """trace[0] is the last pose before the switch, followed by one row per control step."""
+    kind = "D" if loaded else "C"
+    stand = measure(kind, trace, safe=safe)
+    speed, yaw = trace[1:, 3], np.abs(trace[1:, 4])
     brake = first_run((speed < .15) & (yaw < .20))
-    calm = (speed < .08) & (yaw < .10)
-    strict = (speed < .05) & (yaw < .10)
-    settle = first_run(calm)
-    drift = None if settle is None else float(np.linalg.norm(xy[settle:] - xy[settle], axis=1).max())
+    calm = (speed < LIMITS[kind].calm_mps) & (yaw < LIMITS[kind].calm_rad_s)
     # A kick is applied after its transition. For sustained forces, time recovery from release.
     events = [("kick", int(i), int(i + 1)) for i in np.flatnonzero(kicks)]
     events += [("force", i, j) for i, j in runs(forces)]
     recoveries = []
     for kind, start, end in sorted(events):
         lag = first_run(calm[end:])
-        recoveries.append(dict(kind=kind, step=start, recovery_s=None if lag is None else lag * DT,
-                               within_2s=lag is not None and lag * DT <= 2.))
+        recoveries.append(dict(kind=kind, step=start, recovery_s=None if lag is None else (lag + 1) * DT,
+                               within_2s=lag is not None and (lag + 1) * DT <= 2.))
     def seconds(t):
-        return None if t is None else t * DT
-    return dict(brake_time_s=seconds(brake), settle_time_s=seconds(settle),
-                settle_strict_time_s=seconds(first_run(strict)),
-                settled_total_s=int(calm.sum()) * DT, settled_strict_total_s=int(strict.sum()) * DT,
-                post_settle_drift_m=drift, disturbances=recoveries,
+        return None if t is None else (t + 1) * DT
+    return dict(brake_time_s=seconds(brake), settle_time_s=stand["settle_time_s"], stand=stand,
+                settled_total_s=int(calm.sum()) * DT, post_settle_drift_m=stand["drift_m"],
+                post_settle_yaw_deg=stand["drift_deg"], disturbances=recoveries,
                 re_settle_within_2s_rate=rate(sum(x["within_2s"] for x in recoveries), len(recoveries)))
 
 
@@ -160,7 +157,8 @@ def run(args):
                    CarryStudentTask.upright(s), bottom - initial, placed, (bottom < .03) | (distance > .90),
                    box[:, 2] - p[:, 2], cmd[:, 9], bv[:, 2] - v[:, 2], loaded,
                    env.last_kick if env.push_enabled else stage < 0,
-                   runner.force_active if env.force_enabled else stage < 0, ~finite]
+                   runner.force_active if env.force_enabled else stage < 0, ~finite,
+                   torch.atan2(R[:, 1, 0], R[:, 0, 0])]
         history.append(torch.stack(columns, 1))
     data = torch.stack(history).cpu().numpy()
     forces = torch.stack(support).cpu().numpy()
@@ -180,7 +178,8 @@ def run(args):
         finite = bool(np.isfinite(trace).all() and np.isfinite(samples).all() and not trace[:, 15].any())
         safe = bool(finite and not after[:, 4].any() and not (loaded and after[:, 8].any()))
         clean = np.nan_to_num(after.astype(float), nan=0., posinf=0., neginf=0.)
-        metrics = quiet_metrics(clean[:, :2], clean[:, 2], clean[:, 3], clean[:, 13], clean[:, 14])
+        window = trace[start - 1:, [0, 1, 16, 2, 3]]
+        metrics = quiet_metrics(window, loaded, clean[:, 13], clean[:, 14], safe)
         upright = bool(after[-1, 5])
         passed = switched and safe and upright
         if loaded:
@@ -191,15 +190,12 @@ def run(args):
                                            stride, post[:, 2:].astype(bool)))
             passed &= metrics["S2"]
         if args.profile == "calm_dr":
-            brake, settle = metrics["brake_time_s"], metrics["settle_time_s"]
-            passed &= (brake is not None and brake < 2 and settle is not None and settle <= 5
-                       and metrics["settled_total_s"] > 35 and metrics["post_settle_drift_m"] <= .10
-                       and all(x["ok"] for x in metrics.get("impacts", [])))
+            passed &= metrics["stand"]["passed"] and all(x["ok"] for x in metrics.get("impacts", []))
         rows.append(dict(clip=m.names[clip], stream_id=env.common_schedule.stream_ids[i], regime=REGIMES[k], switched=switched, switch_step=start,
                          loaded=loaded, box_mass=masses[i], finite=finite, safe=safe, passed=bool(passed), **metrics))
     return dict(kind="zero", profile=args.profile, seed=args.seed, steps=steps, impact_dt=DT / stride,
-                brake_thresholds=dict(speed=.15, yaw_rate=.20), confirmation_s=.2,
-                settle_thresholds=dict(speed=.08, strict_speed=.05, yaw_rate=.10),
+                gate_scorer_version=VERSION, brake_thresholds=dict(speed=.15, yaw_rate=.20),
+                confirmation_s=CONFIRM * DT, settle_thresholds=dict(speed=LIMITS["C"].calm_mps, yaw_rate=.06),
                 smoke=bool(args.steps), per_regime=summarize(rows), worlds=rows)
 
 

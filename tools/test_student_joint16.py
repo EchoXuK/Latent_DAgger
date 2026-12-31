@@ -1,4 +1,5 @@
 """CPU regression tests for distilling a full P2 teacher into a command policy."""
+import argparse
 import ast
 import contextlib
 import io
@@ -120,6 +121,24 @@ class StudentWorld(unittest.TestCase):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 student_args(*explicit, *bad.split())
 
+    def test_joint_replay_requires_inherited_joint16(self):
+        scope = load_entrypoint_functions("train", ["validate_teacher_options"], math=math,
+                                          parser=argparse.ArgumentParser())
+        validate = scope["validate_teacher_options"]
+        for flags in (["--joint_replay_proposal", "support"], ["--joint_replay_mode_score", "inv_freq"]):
+            with self.subTest(flags=flags):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    cli(flags)
+                for joint in (False, True):
+                    args = student_args(*flags)
+                    inherit_p2_world(args, self.source(joint_contact_modes=joint))
+                    if joint:
+                        validate(args, restored=True)
+                    else:
+                        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                            validate(args, restored=True)
+                        self.assertIn("Joint16 options", err.getvalue())
+
     def test_new_preset_and_legacy_resume(self):
         a = student_args()
         self.assertTrue(a.safe_yaw_cmd)
@@ -204,6 +223,26 @@ class StudentWorld(unittest.TestCase):
             self.assertIn(name + "_pos_pred_mean", hard)
         with self.assertRaisesRegex(ValueError, "marginals"):
             dg._wrist_scores(ref, torch.ones(8, n-1, 16), truth, dg.DEPLOY_GATE_V1_CFG, [], [])
+
+    def test_wrist_transition_cap(self):
+        truth = torch.zeros(8, 1, 2, dtype=torch.bool)
+        truth[-1] = True
+        def score(teacher, student):
+            def pred(error):
+                return truth.float() * (1 - error)
+            hard = []
+            result = dg._wrist_scores(pred(teacher), pred(student), truth, dg.DEPLOY_GATE_V1_CFG, hard, [])
+            return result["wrist_trans"], hard
+        above, hard = score(.6, .6)
+        self.assertTrue(above["tea_above_cap"])
+        self.assertEqual(above["limit"], above["tea_brier"])
+        self.assertNotIn("wrist_trans_brier", hard)
+        self.assertIn("wrist_trans_brier", score(.6, .601)[1])
+        below, hard = score(.49, .501)
+        self.assertFalse(below["tea_above_cap"])
+        self.assertEqual(below["limit"], .25)
+        self.assertIn("wrist_trans_brier", hard)
+        self.assertIn("wrist_trans_brier", score(.1, .21)[1])
 
     def test_compiled_stage_gradients(self):
         with torch.random.fork_rng(devices=[]):

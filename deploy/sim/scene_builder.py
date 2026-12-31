@@ -4,6 +4,7 @@ import math
 import mujoco as mj
 import numpy as np
 
+from src.blinkmimic.table_geom import make_tables, SLAB_HZ, TABLE_PARK
 from deploy.config import ROOT, G1_JOINT_NAMES, ARMATURE, EFFORT, KP, KD, MODES, Q0, SCENES
 from deploy.protocol.messages import ContactState
 
@@ -18,7 +19,7 @@ def placements(scene, box_half=DEFAULT_BOX_HALF):
     half_z = float(box_half[2])
     parked = [100., 100., -5.]
     if scene == "table_carry":
-        return [.70, 0, .42 + .01 + half_z], [.70, 0, .42], [1.80, 0, .45]
+        return [.70, 0, .43 + half_z], [.70, 0, .43 - SLAB_HZ], [1.80, 0, .46 - SLAB_HZ]
     return ([.70, 0, half_z] if scene == "floor_box" else [100., 100., half_z]), parked, parked
 
 
@@ -33,9 +34,6 @@ def build_scene(physics_mode="hardware_500hz", scene="table_carry",
     o.cone = mj.mjtCone.mjCONE_PYRAMIDAL
     o.solver = mj.mjtSolver.mjSOL_NEWTON
     o.iterations, o.ls_iterations, o.tolerance = 100, 50, 1e-6
-    for g in s.geoms:
-        if g.contype or g.conaffinity:
-            g.contype, g.conaffinity = 2, 5
     for i, name in enumerate(G1_JOINT_NAMES):
         s.joint(name).armature = ARMATURE[i]
         a = s.add_actuator(name=name+"_drive", target=name, trntype=mj.mjtTrn.mjTRN_JOINT)
@@ -50,16 +48,24 @@ def build_scene(physics_mode="hardware_500hz", scene="table_carry",
             a.forcelimited, a.forcerange = True, limit
     w = s.worldbody
     w.add_geom(name="ground", type=mj.mjtGeom.mjGEOM_PLANE, size=[0, 0, .1],
-               contype=1, conaffinity=15, friction=FRICTION, rgba=[.5, .55, .58, 1])
+               contype=1, conaffinity=102, condim=1, friction=FRICTION, rgba=[.5, .55, .58, 1])
     box, pickup, place = placements(scene, box_half)
     b = w.add_body(name="box", pos=box)
     b.add_freejoint(name="box_joint")
     b.add_geom(name="box_geom", type=mj.mjtGeom.mjGEOM_BOX, size=list(box_half), mass=float(box_mass),
-               condim=4, contype=4, conaffinity=11, friction=FRICTION, rgba=[.8, .55, .25, 1])
-    for name, p in (("pickup_table", pickup), ("place_table", place)):
-        t = w.add_body(name=name, pos=p, mocap=True)
-        t.add_geom(name=name+"_geom", type=mj.mjtGeom.mjGEOM_BOX, size=[.2, .2, .01],
-                   contype=8, conaffinity=4, friction=FRICTION, rgba=[.3, .5, .6, 1])
+               condim=4, contype=4, conaffinity=91, friction=FRICTION, rgba=[.8, .55, .25, 1])
+    # Size the parked supports too, so an empty scene can later respawn them.
+    tables = make_tables([[.70, 0], [1.80, 0]], [.43, .46], box_half[:2], [0., 0.], [True, True])
+    for suffix, (_, centers, halves) in zip(("", "_pedestal"), tables.parts()):
+        for k, base in enumerate(("pickup_table", "place_table")):
+            name = base + suffix
+            pos = centers[k] if scene == "table_carry" else TABLE_PARK
+            t = w.add_body(name=name, pos=pos, mocap=True)
+            t.add_geom(name=name+"_geom", type=mj.mjtGeom.mjGEOM_BOX, size=halves[k],
+                       contype=8, conaffinity=22, condim=1, friction=FRICTION, rgba=[.3, .5, .6, 1])
+            for side in ("left", "right"):
+                for axis in ("yaw", "pitch"):
+                    s.add_exclude(bodyname1=f"{side}_wrist_{axis}_link", bodyname2=name)
     m = s.compile()
     if [m.joint(i+1).name for i in range(29)] != G1_JOINT_NAMES:
         raise ValueError("unexpected robot DOF order")
@@ -87,6 +93,10 @@ def respawn(m, d, scene):
         for i, p in enumerate((pickup, place)):
             d.mocap_pos[i, :2] = d.qpos[:2]+p[0]*direction
             d.mocap_pos[i, 2], d.mocap_quat[i] = p[2], quat
+            d.mocap_pos[i+2, :2] = d.mocap_pos[i, :2]
+            d.mocap_pos[i+2, 2], d.mocap_quat[i+2] = (p[2] - SLAB_HZ)/2, quat
+    else:
+        d.mocap_pos[:] = TABLE_PARK
     mj.mj_forward(m, d)
 
 
@@ -95,7 +105,8 @@ def contact_lookup(m):
     for i, link in enumerate(("left_ankle_roll_link", "right_ankle_roll_link",
                               "left_wrist_yaw_link", "right_wrist_yaw_link")):
         other = m.geom("ground" if i < 2 else "box_geom").id
-        for g in np.flatnonzero((m.geom_bodyid == m.body(link).id) & (m.geom_contype != 0)):
+        kind = mj.mjtGeom.mjGEOM_SPHERE if i < 2 else mj.mjtGeom.mjGEOM_BOX
+        for g in np.flatnonzero((m.geom_type == kind) & (m.geom_bodyid == m.body(link).id) & (m.geom_contype != 0)):
             lookup[g, other] = lookup[other, g] = i
     return lookup
 

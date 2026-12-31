@@ -58,6 +58,7 @@ class WristPDParams:
     effort: torch.Tensor
 
 
+# For Option A (7 N m wrist pitch/yaw) recommend u0=0.72. Keep the CLI default for replay compatibility.
 def extract_wrist_pd_params(robot, device, *, dtype=torch.float32):
     names = [f"{side}_wrist_{axis}_joint" for side in ("left", "right") for axis in ("pitch", "yaw")]
     indices = [robot.joint_names.index(name) for name in names]

@@ -172,7 +172,7 @@ def active_support_table(box, cmd=None):
         table = torch.where(use_table1[..., None], box[..., 19:22], box[..., 22:25])
     else:
         table = box[..., 22:25]
-    in_cone = box[..., 0].bool() & (table[..., 0] > -0.10) & (table[..., :2].norm(dim=-1) <= 2.0)
+    in_cone = box[..., 0].bool() & table.ne(0).any(-1) & (table[..., 0] > -0.10) & (table[..., :2].norm(dim=-1) <= 2.0)
     return table, in_cone
 
 

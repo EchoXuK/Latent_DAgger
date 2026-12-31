@@ -53,6 +53,7 @@ parser.add_argument("--eval_hold", action="store_true", help="hold reference com
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--common_disturbance_seed", type=int, help="clip-clock kick and force schedule")
 parser.add_argument("--eval_box_mass_range", metavar="LO,HI", help="evaluation-only box mass range in kg")
+parser.add_argument("--zero_stands_only", action="store_true", help="evaluate the complete ABCD cohort")
 parser.add_argument("--eval_split", default="train", help="train, val, test, all, or a comma-separated list")
 parser.add_argument("--eval_cmd_dim", type=int, choices=(7, 10))
 parser.add_argument("--causal_planner", choices=("none", "scheme_b"), default="none")
@@ -87,7 +88,8 @@ import numpy as np
 import torch
 
 import blinkmimic.networks as networks
-from blinkmimic.box_carry import STAGES, TABLE_HALF_SIZE, box_features, task_motion, task_robot
+from blinkmimic.table_geom import SLAB_HZ
+from blinkmimic.box_carry import STAGES, box_features, task_motion, task_robot
 from blinkmimic.carry_metrics import CarryStageStats
 from blinkmimic.carry_task import CarryPhysicalStats, CarryStudentTask, UnifiedFiveTaskStats
 from blinkmimic.cmd_gen import CommandLib, CommandMode
@@ -115,14 +117,16 @@ def eval_sensor_profile(robot, profile):
 
 
 def make_friction_eval_env(*args, **kwargs):
-    """Keep the box's three support contacts independent of its arm contact coefficient."""
+    """Keep the box support contacts independent of its arm contact coefficient."""
     from unittest.mock import patch
-    from blinkmimic.env import make_scene_cfg
+    from blinkmimic.env import make_scene_cfg, _carry_contacts
 
     def add_support_pairs(spec):
-        # All four geoms use the same default solver settings and priority. The box
+        _carry_contacts(spec)
+        # All support geoms use the same default solver settings and priority. The box
         # sets condim=4. After each reset we fill the two tangents with the DR mix.
-        for surface in ("terrain", "table1/slab", "table2/slab"):
+        for surface in ("terrain", "table1/slab", "table2/slab",
+                        "table1_pedestal/pedestal", "table2_pedestal/pedestal"):
             spec.add_pair(geomname1="box/box_geom", geomname2=surface, condim=4)
 
     def eval_scene(*args, **kwargs):
@@ -246,17 +250,25 @@ if args.causal_planner_noise and args.causal_planner == "none":
 motion = task_motion(task, args.motion_dir or run_args.get("motion_dir"), robot, kin, dev,
                      with_commands=task == "box_carry", cmd_dim=cmd_dim, safe_yaw_cmd=args.safe_yaw_cmd,
                      split=args.eval_split)
-if run_args.get("student_causal_heading", False) and getattr(motion, "commands", None) is not None:
+cmd_causal_align = run_args.get("cmd_causal_align", False)
+if (run_args.get("student_causal_heading", False) or cmd_causal_align) and getattr(motion, "commands", None) is not None:
     motion.commands = CommandLib(motion, motion.commands.mode_id, cmd_dim=cmd_dim,
-                                 safe_yaw_cmd=args.safe_yaw_cmd, causal_yaw_cmd=True)
+                                 safe_yaw_cmd=args.safe_yaw_cmd, causal_yaw_cmd=True,
+                                 cmd_causal_align=cmd_causal_align)
 # Keep the default RewardCfg for comparable Model A/B norm_return. Training ep_ret_norm
 # uses the training reward weights and can have a different normalization.
 layout = XiLayout(robot, dev)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           xi_slices=layout.slices)
 selected_clips = torch.arange(len(motion.names), device=dev)
+if args.zero_stands_only:
+    if task != "box_carry":
+        parser.error("--zero_stands_only requires box_carry")
+    selected_clips = selected_clips[(motion.clip_stage == 4) & ~motion.is_recovery_stage]
+    if not len(selected_clips):
+        parser.error("no 05_zero_stand clips")
 if args.eval_steps is not None:
-    selected_clips = selected_clips[motion.clip_len > args.eval_steps]
+    selected_clips = selected_clips[motion.clip_len[selected_clips] > args.eval_steps]
     if not len(selected_clips):
         parser.error("no clips have enough transitions for --eval_steps")
 clip_names = [motion.names[i] for i in selected_clips.tolist()]
@@ -268,6 +280,8 @@ clip_of = selected_clips.repeat(args.repeats)
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
+    # The environment is reused in watch mode. Keep eval_default scoring independent of termination.
+    mdp.sugar_termination = motion.object_state and bool(a_.get("sugar_gait", False))
     K, Hh = a_["goal_frames"], a_["hist"]
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
@@ -318,7 +332,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     ids = torch.arange(N, device=dev)
     frames = motion.clip_start[clip_of].clone()
     if hasattr(env, "reset_eval_disturbances"):
-        env.reset_eval_disturbances(args.seed, frames=frames, common_seed=args.common_disturbance_seed)
+        schedule = {}
+        if args.common_disturbance_seed is not None and unified is not None and args.eval_steps is None:
+            schedule["schedule_lengths"] = (unified.transitions + 1).tolist()
+        env.reset_eval_disturbances(args.seed, frames=frames, common_seed=args.common_disturbance_seed, **schedule)
     else:
         env.done_eval[:] = False
         env.failed_eval[:] = False
@@ -333,7 +350,12 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     if hasattr(env, "reset_eval_disturbances"):
         audit = env.disturbance_audit = EvalDisturbanceAudit(env)
     clip_end = motion.clip_end[clip_of]
-    transitions = motion.clip_len[clip_of] - 1
+    native_steps = motion.clip_len[clip_of] - 1
+    transitions = native_steps
+    previous_cmd = None
+    if unified is not None:
+        unified.begin(env.state())
+        transitions = unified.transitions
     ret = torch.zeros(N, device=dev)
     stage_stats = CarryStageStats(motion, N, dev, action_metrics=args.pair_details) if motion.object_state else None
     first_failure = torch.full((N,), -1, device=dev, dtype=torch.long) if args.pair_details else None
@@ -375,8 +397,12 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             else:
                 targets = images[-1] if camera is not None else sensor.images(with_targets=True)[-1]
                 cmd = planner.command(env, targets, sensor.contacts(),
-                                      zero=(stages == 4) & ~motion.is_recovery_stage[clip_of],
+                                      zero=env.f >= motion.commands.zero_start[clip_of],
                                       loaded=motion.scenes[clip_of, 0].bool())
+                if unified is not None and previous_cmd is not None:
+                    extension = unified.moving & (step >= native_steps)
+                    cmd = torch.where(extension[:, None], previous_cmd, cmd)
+                previous_cmd = cmd
             if with_commands:
                 modes_seen |= alive[:, None] & cmd[:, 3:7].bool()
         if camera is None:
@@ -419,7 +445,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 pred = run_mlp(decoders.depth_box_head, depth_policy.encode_depth(images[0]))
                 visible = targets.visible & box[:, 0].bool()
                 error, valid = depth_geometry_errors(pred, box, visible, targets.table_visible, state[0][:, 2],
-                    targets.ankle_height, motion.place_clips[motion.clip_id[env.f]], TABLE_HALF_SIZE[2])
+                    targets.ankle_height, motion.place_clips[motion.clip_id[env.f]], SLAB_HZ)
                 valid &= alive[:, None]
                 geometry_sum += torch.where(valid, error, 0.).sum(0, dtype=torch.float64)
                 geometry_count += valid.sum(0)
@@ -477,6 +503,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     fail_c = env.failed_eval.view(args.repeats, C).float().mean(0)
     res = {
         "reward_cfg": "eval_default",
+        "sugar_termination": mdp.sugar_termination,
         "safe_yaw_cmd": getattr(args, "safe_yaw_cmd", False),
         "eval_sensor_profile": args.eval_sensor_profile,
         "eval_sensor_calibration": sensor_calibration,
@@ -518,7 +545,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             exceeded, total = stage_stats.commands.sum(0).tolist()
             res["command_saturation"] = dict(exceeded=exceeded, total=total)
     if stage_stats:
-        res["per_stage"] = stage_stats.summary(clip_ids=selected_clips if args.eval_steps else None, steps=args.eval_steps)
+        res["per_stage"] = stage_stats.summary(clip_ids=selected_clips if args.eval_steps or args.zero_stands_only else None,
+                                               steps=args.eval_steps)
         res.update(n_clips=C, n_rollouts=N, success_rate=1 - res["fail_rate"], iteration=ck["iteration"])
     if args.eval_steps is not None:
         res.update(eval_steps=args.eval_steps, eval_branch=args.eval_branch, survival_rate=1 - res["fail_rate"],
@@ -585,6 +613,8 @@ if motion.object_state or run_args.get("policy_mode") == "tri_latent":
     if run_args.get("policy_mode") == "tri_latent":
         camera = contact_sensor
 override_suffix = "" if args.eval_sensor_profile == "default" else f"_{args.eval_sensor_profile}"
+if args.zero_stands_only:
+    override_suffix += "_abcd"
 if args.safe_yaw_cmd != run_args.get("safe_yaw_cmd", False):
     override_suffix += "_safe_yaw_cmd" if args.safe_yaw_cmd else "_legacy_yaw_cmd"
 if args.eval_hand_box_friction is not None:

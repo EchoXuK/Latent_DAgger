@@ -261,6 +261,11 @@ def _wrist_scores(tea, stu, truth, cfg, hard, marginal):
                 result[prefix + "_pos_pred_mean"] = float(positive.mean()) if len(positive) else None
                 result[prefix + "_pos_mae"] = float((1 - positive).mean()) if len(positive) else None
         result["limit"] = min(result["tea_brier"] + margin, cap)
+        if name == "wrist_trans":
+            # Above the transition cap the frozen reference gets no degradation budget.
+            result["tea_above_cap"] = result["tea_brier"] > cap
+            if result["tea_above_cap"]:
+                result["limit"] = result["tea_brier"]
         if result["stu_brier"] > result["limit"]:
             hard.append(name + "_brier")
         if event and result["n_pos"] >= cfg.wrist_pos_min_events:

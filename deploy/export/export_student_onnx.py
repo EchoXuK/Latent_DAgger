@@ -20,9 +20,9 @@ from torch import nn
 from blinkmimic import networks
 from blinkmimic.tri_latent import TriLatentPolicy, student_depth
 from deploy.config import ROOT, MODEL, MOTORS, G1_JOINT_NAMES
-from deploy.sim.depth_sensor import MOUNT_POS, MOUNT_QUAT, SENSOR_NEAR, SENSOR_FAR
+from blinkmimic.camera_spec import FOV_XY, MOUNT_POS, MOUNT_QUAT, SENSOR_NEAR, SENSOR_FAR
 
-CHECKPOINT = ROOT.parent / "logs/alternating_p2_deploy_v2_r3_s0/ckpt_008500.pt"
+CHECKPOINT = ROOT.parent / "logs/alternating_p2_deploy_v3_s1/ckpt_007985.pt"
 INPUTS = ["body_history", "depth_image", "command", "alpha_d"]
 
 
@@ -47,14 +47,14 @@ def training_contract():
     pose = [next((v for k, v in g.DEFAULT_JOINT_POS.items() if re.fullmatch(k, n)), 0.)
             for n in names]
     return names, dict(default_joint_pos=pose, armature=arms, effort_limit=efforts,
-                       joint_stiffness=g._kp(arms), joint_damping=g._kd(arms),
+                       joint_stiffness=[g._drive(n)[3] for n in names], joint_damping=[g._drive(n)[4] for n in names],
                        action_scale=list(map(g.action_scale, names)))
 
 
 def reference_depth(pixels):
     """PyTorch reference for CPU preprocessing parity tests."""
     a = torch.tensor(pixels, dtype=torch.float32).clamp(0, 2)/2
-    return nn.functional.interpolate(a[None, None, 2:-2, 2:-2], (18, 32),
+    return nn.functional.interpolate(a[None, None], (18, 32),
                                      mode="bilinear", align_corners=False).numpy()
 
 
@@ -148,9 +148,9 @@ def main():
     model = onnx.load(args.out)
     meta = dict(joint_names=G1_JOINT_NAMES, **{k: v.tolist() for k, v in MOTORS.items()},
                 control_dt=.02, hist=10, body_dim=93, cmd_dim=10, camera_mount_pos=MOUNT_POS,
-                camera_mount_quat=MOUNT_QUAT, camera_fov_xy=[87, 58], sensor_near=SENSOR_NEAR,
+                camera_mount_quat=MOUNT_QUAT, camera_fov_xy=FOV_XY, sensor_near=SENSOR_NEAR,
                 sensor_far=SENSOR_FAR, source_ckpt=str(args.ckpt), iteration=iteration,
-                tri_variant="direct_body_p2", predict_rel_root=True, depth_crop_pad=2,
+                tri_variant="direct_body_p2", predict_rel_root=True, depth_crop_pad=0,
                 depth_raw_hw=[27, 48], depth_out_hw=[18, 32], use_best_deploy=args.use_best_deploy)
     onnx.helper.set_model_props(model, {k: v if isinstance(v, str) else json.dumps(v)
                                         for k, v in meta.items()})

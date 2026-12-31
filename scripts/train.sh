@@ -69,10 +69,10 @@ args = checkpoint["args"]
 requested, student = sys.argv[2:4]
 print(args.get("task","tracking"), args.get("policy_mode","legacy"), args.get("tri_variant") or "original",
       args.get("student_mode") or "off")
-for key in "teacher_stage04_cap teacher_loaded05_floor contact_fail_reset_share teacher_streak_scale wm_aux_event_weight wm_prior_loss_weight wm_mode_supervision_weight teacher_pd_agg joint_replay_proposal joint_replay_kappa joint_replay_mode_score".split():
+for key in "critic_target_tau critic_weight_decay self_col_weight_h self_col_weight_r table_pen_weight teacher_pd_u0 teacher_pd_tail_cap carry_nconmax teacher_stage04_cap teacher_loaded05_floor contact_fail_reset_share teacher_streak_scale wm_aux_event_weight wm_prior_loss_weight wm_mode_supervision_weight teacher_pd_agg joint_replay_proposal joint_replay_kappa joint_replay_mode_score".split():
     if args.get(key) is not None:
         print(f"--{key}={args[key]}")
-for key in "wm_prior_detach_multistep wm_aux_event_detach actor_wrist_geom_grad".split():
+for key in "sugar_gait wm_prior_detach_multistep wm_aux_event_detach actor_wrist_geom_grad".split():
     if args.get(key) is not None:
         print(("--" if args[key] else "--no_") + key)
 if args.get("wm_joint_prior_head"):
@@ -88,19 +88,25 @@ if args.get("tri_variant") == "direct_body_p2" and (args.get("student_mode") or 
         if args.get(key) is not None:
             print(f"--{key}={args[key]}")
 elif args.get("tri_variant") == "direct_body_p2" and args.get("student_mode") in ("shadow", "alternating"):
-    migrating = args["student_mode"] == "shadow" and (requested in ("alternating_p2", "alternating_p2_fast", "alternating_p2_deploy", "alternating_p2_deploy_v2") or student == "alternating")
+    migrating = args["student_mode"] == "shadow" and (requested in ("alternating_p2", "alternating_p2_fast", "alternating_p2_deploy", "alternating_p2_deploy_v2", "alternating_p2_deploy_v3") or student == "alternating")
     options = "num_envs wm_opt pi_opt wm_batch pi_batch wm_hidden wm_window hist horizon buffer_steps warmup_steps depth_chunk amp seed"
-    if not (migrating and requested in ("alternating_p2_fast", "alternating_p2_deploy", "alternating_p2_deploy_v2")):
+    if not (migrating and requested in ("alternating_p2_fast", "alternating_p2_deploy", "alternating_p2_deploy_v2", "alternating_p2_deploy_v3")):
         options += " utd"
-    options += " render_mesh_dedup render_reset_subset motion_dir dr_profile carry_nconmax critic_cadence wrist_sampling"
+    options += " render_mesh_dedup render_reset_subset motion_dir dr_profile critic_cadence wrist_sampling"
     options += " cmd_lr cmd_lr_min cmd_action_weight stage1_wm_updates stage1_5_iters pi_warmup_iters pi_lr anchor_weight gate_chunk_envs stage2_cmd_bptt_lr"
+    if not migrating:
+        for key in ("zero_cmd_cont_stab_weight", "zero_cmd_rel_weight"):
+            print(f"--{key}={args.get(key, 0.)}")
+        # Missing fields inherit the requested preset, or the legacy parser defaults without one.
+        options += " zero_cmd_sym_weight zero_cmd_empty_sym_mult stage2_min_dagger_frac stage3_min_iters"
+        options += " stage2_zero_decouple_rung stage3_zero_dagger_scale stage3_zero_fit_act_scale stage3_zero_fit_latent_scale"
     options += " zero_cmd_stab_weight student_reward_blend stage3_dagger_weight tracking_gate_min"
     options += " l05_fit_latent_scale l05_fit_act_scale l05_dagger_scale loaded05_slip_weight loaded05_detach_weight"
-    options += " loaded05_box_still_weight place_tilt_mode place_tilt_margin table_pen_weight student_local_term_stages"
+    options += " loaded05_box_still_weight place_tilt_mode place_tilt_margin student_local_term_stages"
     options += " online_zero_cmd_prob online_zero_hold_steps causal_ramp_aug_prob stage2_loaded05_p_min"
     options += " student_wrist_pd_scale student_wrist_pd_tail_cap student_wrist_pd_u0 student_wrist_pd_agg student_cmd_fit_weight student_cmd_rl_weight"
     options += " branch_a_hold_scale branch_a_nonboth_add branch_a_pd_scale branch_a_pd_u0 branch_a_pd_vel_scale branch_a_pd_tail_cap branch_a_pd_agg"
-    for key in (*"causal_ramp_supervise cmd_norm_include_online imagine_sensor_delay aux_geom_at_img_time student_causal_heading student_keep_local_safety cmd_align_live_actor student_unified_cmd_opt".split(), "replay_policy_depth", "critic_prev_action", "critic_mask_unboxed"):
+    for key in (*"causal_ramp_supervise cmd_norm_include_online imagine_sensor_delay aux_geom_at_img_time student_causal_heading cmd_causal_align student_local_ref_reward soft_dagger_domain_exit student_keep_local_safety cmd_align_live_actor student_unified_cmd_opt".split(), "replay_policy_depth", "critic_prev_action", "critic_mask_unboxed"):
         if args.get(key) is not None:
             print(("--" if args[key] else "--no_") + key)
     options += " rung_steps gate_interval stage2_pass_windows"

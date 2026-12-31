@@ -14,6 +14,16 @@ import torch.nn as nn
 
 
 @torch.no_grad()
+def polyak_update_critic(target, live, tau, accepted):
+    """Blend weights and publish committed normalization statistics without a host read."""
+    tau = torch.where(accepted, tau, tau.new_zeros(()))
+    for p_t, p in zip(target.parameters(), live.parameters(), strict=True):
+        p_t.lerp_(p, tau)
+    for b_t, b in zip(target.buffers(), live.buffers(), strict=True):
+        b_t.copy_(torch.where(accepted, b, b_t))
+
+
+@torch.no_grad()
 def masked_step(optimizer, valid):
     """Skip invalid updates without branching on a device scalar.
 

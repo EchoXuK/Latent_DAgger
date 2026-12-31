@@ -9,6 +9,8 @@ from collections import defaultdict
 
 import torch
 
+from g1_stand import VERSION, summarize
+
 from .box_carry import STAGES, stage_index
 from .carry_camera import CarryCamera
 from .carry_task import CarryPhysicalStats, CarryStudentTask, UnifiedFiveTaskStats
@@ -303,8 +305,10 @@ class CarryGateProbe:
 
     @torch.inference_mode()
     def run(self, policy, branch, *, student=None, ema_actor=None, command_scale=None, steps=None, fast_subset=False,
-            world=None, horizon=32, normalize_xi=None):
+            world=None, horizon=32, normalize_xi=None, teacher_physical=False):
         started = time.perf_counter()
+        if teacher_physical and (branch != "teacher" or student is not None or self.motion.commands is None):
+            raise ValueError("Teacher physical scoring requires a teacher rollout with reference commands")
         if not len(self.motion.names):
             return {"rollouts": 0, "success": None}
         if self.env is None:
@@ -337,10 +341,11 @@ class CarryGateProbe:
             # Both graphs read the parent's fixed-address model snapshot. Merge
             # raw counts before dividing, including horizon-eligible pairs.
             control_steps = self.long_probe._run_chunks((self.long_chunk,), counts, policy, deploy, False,
-                                                        steps, world, horizon, normalize_xi)
+                                                        steps, world, horizon, normalize_xi, teacher_physical)
             chunks = self.short_chunks
-        control_steps += self._run_chunks(chunks, counts, policy, deploy, alignment, steps, world, horizon, normalize_xi)
-        result = self._scores(n, counts, deploy, alignment, steps, world)
+        control_steps += self._run_chunks(chunks, counts, policy, deploy, alignment, steps, world, horizon, normalize_xi,
+                                          teacher_physical)
+        result = self._scores(n, counts, deploy or teacher_physical, alignment, steps, world)
         result.update(control_steps=control_steps, seconds=time.perf_counter() - started)
         return result
 
@@ -352,6 +357,7 @@ class CarryGateProbe:
         policy = self._snapshot(weights, True)
         chunks = self.chunks if self.fast_clips is None else [(self.fast_clips, self.fast_steps)]
         groups = {key: defaultdict(int) for key in FIVE_TASK_GROUPS}
+        stand_rows = []
         for clips, length in chunks:
             if steps is not None:
                 clips = clips[self.motion.clip_len[clips] - 1 <= steps]
@@ -361,7 +367,8 @@ class CarryGateProbe:
             self._reset(clips, deploy=True)
             stats = UnifiedFiveTaskStats(self.task, clips)
             n = len(clips)
-            for _ in range(length):
+            stats.begin(self.env.state(slice(0, n)))
+            for _ in range(max(length, stats.stand_length)):
                 frame = self.env.f[:n].clone()
                 self._predict(policy, deploy=True, alignment=False)
                 self._simulate()
@@ -369,10 +376,12 @@ class CarryGateProbe:
                 stats.add(state, self.camera.contacts()[:n], self.commands[:n], frame,
                           action_finite=self.raw_action_finite[:n])
             result = stats.summary(self.env.failed_eval[:n])
+            stand_rows.extend(result["stand_worlds"])
             for key, group in groups.items():
                 for metric, value in result["per_stage"].get(key, {}).items():
                     group[metric] += value
-        return dict(per_stage={k: dict(v) for k, v in groups.items()})
+        return dict(gate_scorer_version=VERSION, stand_by_kind=summarize(stand_rows),
+                    per_stage={k: dict(v) for k, v in groups.items()})
 
     @torch.inference_mode()
     def run_loaded05_full(self, weights, branch="student"):
@@ -394,8 +403,10 @@ class CarryGateProbe:
             try:
                 probe._initialize(weights)
                 policy = probe._snapshot(weights, True)
-                steps = probe._run_chunks([(clips, int(transitions.max()))], defaultdict(float), policy,
-                                          deploy=True, alignment=False, steps=None, world=None,
+                # This legacy probe must physically stop at transition 299. A full unified
+                # probe would also roll the D rows beyond the end of the reference.
+                steps = probe._run_chunks([(clips, 299)], defaultdict(float), policy,
+                                          deploy=True, alignment=False, steps=299, world=None,
                                           horizon=32, normalize_xi=None)
                 if bool(probe.physical.active.any()):
                     raise RuntimeError("loaded05 full replay ended with active clips")
@@ -427,19 +438,27 @@ class CarryGateProbe:
                 counts[f"{name}_task_failed"] = (mask & ~p.completed).sum()
         return counts
 
-    def _run_chunks(self, chunks, counts, policy, deploy, alignment, steps, world, horizon, normalize_xi):
+    def _run_chunks(self, chunks, counts, policy, deploy, alignment, steps, world, horizon, normalize_xi,
+                    teacher_physical=False):
         control_steps = 0
+        measure_physical = deploy or teacher_physical
         predict = lambda: self._predict(policy, deploy=deploy, alignment=alignment)
         mode = deploy, alignment, alignment and "ema" in self.models
         for clips, full_steps in chunks:
-            self._reset(clips, deploy)
+            self._reset(clips, measure_physical)
             max_steps = min(steps, full_steps) if steps is not None else full_steps
             if world is not None:
                 eligible = self.valid & (self.ends - self.env.f >= horizon)
                 imagined = self._imagined_survival(policy, world, horizon, normalize_xi)
             n = len(clips)
             unified = UnifiedFiveTaskStats(self.task, clips) if deploy and steps is None else None
+            if unified is not None:
+                unified.begin(self.env.state(slice(0, n)))
+                max_steps = max(max_steps, unified.stand_length)
             for tick in range(max_steps):
+                if teacher_physical:
+                    # Keep the privileged teacher policy. Commands only label the physical transition.
+                    self.commands.copy_(self.motion.commands.sample_cmd(self.env.f, train=False))
                 if unified is not None:
                     frame = self.env.f[:n].clone()
                 if self.use_graph and not self.env.pipe.stateful and tick >= 3:
@@ -460,10 +479,13 @@ class CarryGateProbe:
                     active = ~self.env.done_eval
                     if deploy:
                         active = (active | self.physical.active)[:n] | unified.active
-                    if not bool(active.any()):
+                    elif teacher_physical:
+                        active = active | self.physical.active
+                    if (unified is None or tick + 1 >= unified.stand_length) and not bool(active.any()):
                         break
             if unified is not None:
                 summary = unified.summary(self.env.failed_eval[:n])
+                counts.setdefault("stand_rows", []).extend(summary["stand_worlds"])
                 # Count only completed 299-transition stands toward the deploy cohort.
                 counts["loaded_full"] += int((unified.loaded & ~unified.active &
                                               (unified.end - unified.start == 299)).sum())
@@ -475,7 +497,7 @@ class CarryGateProbe:
             n50 = self.valid & (self.motion.clip_len[self.motion.clip_id[self.env.f]] > 50)
             stats = dict(failed=self.env.failed_eval.sum(), n50=n50.sum(),
                          survived50=(n50 & (self.tracking_failed > 50)).sum())
-            if deploy:
+            if measure_physical:
                 stats.update(self._physical_counts(full_rollout=steps is None))
             if world is not None:
                 stats.update(paired=eligible.sum(), real=(eligible & (self.physical_failed > horizon)).sum(),
@@ -513,7 +535,8 @@ class CarryGateProbe:
                     if sum(row["n"] for row in groups.values()) != n:
                         raise ValueError("unified stage counts do not cover the rollout cohort")
                     stages = {k: dict(v, rollouts=v["n"], passed=v["P"]) for k, v in groups.items()}
-                    result.update(gate_scorer_version="legacy_v1+unified_v1", unified_per_stage=stages)
+                    result.update(gate_scorer_version="legacy_v1+" + VERSION, unified_per_stage=stages,
+                                  unified_stand_by_kind=summarize(counts.get("stand_rows", [])))
                     for key in ("P", "Y", "T_A", "T_B"):
                         total = sum(row[key] for row in stages.values())
                         result["unified_" + ("physical_success" if key == "P" else key)] = total / n

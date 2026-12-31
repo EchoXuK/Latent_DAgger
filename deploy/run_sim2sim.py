@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 
+from g1_stand import measure
 from deploy.config import arguments
 from deploy.controller.fsm import Controller
 from deploy.controller.g1_deploy_onnx import hud
@@ -45,14 +46,28 @@ class Script:
 class Metrics:
     def __init__(self):
         self.rows = defaultdict(list)
+        self.stand = []
+        self.locked_steps = 0
         self.nonfinite = self.falls = 0
         self.fallen = False
         self.latency = None
+
+    def sample_stand(self, sim):
+        # Ground truth belongs only to the independent scorer. Sample one coherent physics state.
+        d = sim.d
+        R = rotation(d.qpos[3:7])
+        self.stand.append((*d.qpos[:2], math.atan2(R[1, 0], R[0, 0]), np.linalg.norm(d.qvel[:2]),
+                           R[2] @ d.qvel[3:6]))
 
     def record(self, phase, sim, state, ctrl):
         if not all(np.isfinite(a).all() for a in (sim.d.qpos, sim.d.qvel, sim.d.ctrl)):
             self.nonfinite += 1
             return
+        if phase == "empty_stand":
+            if ctrl.zero_lock is not None and ctrl.zero_lock.locked:
+                self.locked_steps += 1
+            if (len(self.rows[phase]) + 1) % sim.decimation == 0:
+                self.sample_stand(sim)
         tilt = math.acos(np.clip(rotation(state.quat)[2, 2], -1, 1))
         fell = state.pelvis_z < .25 or tilt > math.radians(55)
         self.falls += int(fell and not self.fallen)
@@ -73,6 +88,10 @@ class Metrics:
                                  box_pos=box[-1].tolist(), box_z_max=max(p[2] for p in box),
                                  xy_delta=(xy[-1]-xy[0]).tolist(),
                                  states=list(dict.fromkeys(states)), modes=list(dict.fromkeys(modes)))
+        if name == "empty_stand":
+            phases["empty_stand"].update(stand=measure("A", self.stand, expected_steps=500,
+                                                        safe=not (self.falls or self.nonfinite or ctrl.reason)),
+                                         locked_seconds=self.locked_steps / sim.hz)
         return dict(demo=name, physics_mode=sim.cfg["physics_mode"], scene=sim.scene, phases=phases,
                     fsm_transitions=ctrl.transitions, estop_latency_ms=self.latency,
                     nonfinite_count=self.nonfinite+ctrl.safety.nonfinite, falls=self.falls,
@@ -113,6 +132,8 @@ def run(args, cfg):
                 server.send(sim.observe(policy))
                 state = client.recv()
                 client.send(ctrl.tick(t, state, keys, policy))
+                if phase == "empty_stand" and not metrics.stand:
+                    metrics.sample_stand(sim)
                 applied = sim.step(t, server.recv())
                 if requested is not None and metrics.latency is None and not applied.kp.any():
                     metrics.latency = (i-requested)*1000/sim.hz

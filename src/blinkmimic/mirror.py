@@ -90,6 +90,11 @@ class Mirror:
             out += (p @ M, rotation, v @ M, -(w @ M))
         return out
 
+    def table_meta(self, meta):
+        from dataclasses import replace
+        return replace(meta, center=meta.center @ self.M, yaw=-meta.yaw,
+                       pedestal_center=meta.pedestal_center @ self.M)
+
     def box_scene(self, scene):
         tables = scene[..., 4:].unflatten(-1, (2, 3)) @ self.M
         return torch.cat((scene[..., :4], tables.flatten(-2)), -1)

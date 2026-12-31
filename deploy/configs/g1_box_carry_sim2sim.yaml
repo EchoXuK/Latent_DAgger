@@ -19,6 +19,7 @@ gantry:
   krot: 400
   drot: 40
   safety_harness: false
+zero_lock: true
 velocity:
   limit: [0.8, 0.5, 1.0]
   step: [0.1, 0.1, 0.15]
@@ -28,6 +29,6 @@ safety:
   tilt_deg: 55
   hard_floor: 0.25
   stand_floor: 0.38
-  torque_scale: 1.25
+  torque_scale: 1.10
   torque_streak: 5
   log_dir: blackbox

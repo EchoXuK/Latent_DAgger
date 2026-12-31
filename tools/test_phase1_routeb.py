@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
+from g1_stand import STATIC_ANCHOR
 
 from blinkmimic import online_cmd as online
 from blinkmimic.alternating import cmd_domain_exit, imagined_dagger, teacher_domain_after_step
@@ -76,14 +77,58 @@ class Launch(unittest.TestCase):
             self.assertEqual(args.student_local_term_mask, (False, i == 3, False, i == 3, False))
             print(f"r{i} syntax, guard and preset + override parsing OK")
 
+    def test_zero_preset(self):
+        flags = subprocess.check_output(["bash", "-c", 'source scripts/presets.sh; echo "${PRESET[alternating_p2_deploy_v2]}"'],
+                                        cwd=ROOT, text=True)
+        args = cli(shlex.split(flags))
+        self.assertEqual((args.zero_cmd_stab_weight, args.zero_cmd_cont_stab_weight, args.zero_cmd_rel_weight,
+                          args.online_zero_hold_steps, args.stage2_loaded05_p_min), (0., 1.8, .05, 180, .75))
+        self.assertEqual((args.zero_cmd_sym_weight, args.stage2_min_dagger_frac, args.stage3_min_iters), (.10, .35, 2500))
+        self.assertEqual(args.teacher_ckpt, "logs/teacher_joint16_v2_sugar_v2_s0/best_teacher.pt")
+        self.assertEqual((args.joint_replay_proposal, args.stage2_cmd_bptt_lr), ("support", 1e-5))
+        defaults = cli([])
+        scales = ("zero_cmd_empty_sym_mult", "stage3_zero_dagger_scale", "stage3_zero_fit_act_scale",
+                  "stage3_zero_fit_latent_scale")
+        self.assertEqual([getattr(args, k) for k in scales], [2.5, 0., 0., .2])
+        self.assertEqual([getattr(defaults, k) for k in scales], [1.] * 4)
+        self.assertEqual((defaults.zero_cmd_sym_weight, defaults.stage2_min_dagger_frac, defaults.stage3_min_iters),
+                         (0., .20, 0))
+
     def test_validation(self):
         self.assertEqual(cli(["--student_local_term_stages", "01,02_carry_move,2,3,05_zero_stand"]).student_local_term_mask,
                          (True,) * 5)
         for flag in ("student_local_term_stages", "l05_dagger_scale", "l05_fit_act_scale", "l05_fit_latent_scale",
                      "place_tilt_margin", "online_zero_cmd_prob", "online_zero_hold_steps", "causal_ramp_aug_prob",
-                     "zero_cmd_cont_stab_weight"):
+                     "zero_cmd_cont_stab_weight", "zero_cmd_rel_weight", "zero_cmd_sym_weight",
+                     "zero_cmd_empty_sym_mult", "stage3_zero_dagger_scale", "stage3_zero_fit_act_scale",
+                     "stage3_zero_fit_latent_scale", "stage2_min_dagger_frac", "stage3_min_iters"):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli(["--"+flag, "-1"])
+        for flag, value in (("stage2_min_dagger_frac", "1.1"), ("zero_cmd_sym_weight", "inf")):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli(["--"+flag, value])
+
+    def test_dwell_resume(self):
+        args = cli([])
+        scope = load_entrypoint_functions("train", ("merge_resume", "validate_route_b", "parse_local_stages"))
+        merge = scope["merge_resume"]
+        merge(args, {}, set())
+        self.assertEqual((args.zero_cmd_sym_weight, args.stage2_min_dagger_frac, args.stage3_min_iters), (0., .2, 0))
+        saved = dict(zero_cmd_sym_weight=.1, stage2_min_dagger_frac=.35, stage3_min_iters=2500,
+                     joint_replay_proposal="support", zero_cmd_empty_sym_mult=2.5, stage3_zero_dagger_scale=0.,
+                     stage3_zero_fit_act_scale=0., stage3_zero_fit_latent_scale=.2)
+        merge(args, saved, set())
+        self.assertEqual({k: getattr(args, k) for k in saved}, saved)
+        args.stage3_min_iters = 1500
+        merge(args, saved, {"stage3_min_iters"})
+        self.assertEqual(args.stage3_min_iters, 1500)
+        args.student_mode = "alternating"
+        merge(args, dict(student_mode="shadow", zero_cmd_sym_weight=0., stage2_min_dagger_frac=.2,
+                         stage3_min_iters=0, zero_cmd_empty_sym_mult=1., stage3_zero_dagger_scale=1.,
+                         stage3_zero_fit_act_scale=1., stage3_zero_fit_latent_scale=1.), set())
+        self.assertEqual({k: getattr(args, k) for k in saved}, dict(saved, stage3_min_iters=1500))
+        self.assertEqual((args.zero_cmd_sym_weight, args.stage2_min_dagger_frac, args.stage3_min_iters),
+                         (.10, .35, 1500))
 
 
 class RouteB(unittest.TestCase):
@@ -159,7 +204,8 @@ class RouteB(unittest.TestCase):
         use = torch.ones(4, dtype=torch.bool)
         a = torch.zeros_like(state[4])
         inputs = state, f, a, a, m.commands.sample_cmd(f-1, train=False), torch.ones(4,4), use, .3, True
-        _, db, da, outside = scope["_p2_real_score"](*inputs)
+        _, db, da, outside, col_means = scope["_p2_real_score"](*inputs)
+        self.assertIsNone(col_means)
         self.assertTrue(da.all() and outside.all())
         self.assertFalse(teacher_domain_after_step(use, use, da).any())
         self.assertEqual(db.tolist(), [True, False, True, False])
@@ -169,7 +215,8 @@ class RouteB(unittest.TestCase):
         self.assertTrue((soft[[1,3]] < .05).all())
         self.assertTrue((soft[[0,2]] > .95).all())
         for key in ("stop_active", "ramp_active"):
-            _, db, da, outside = scope["_p2_real_score"](*inputs, **{key: use})
+            _, db, da, outside, col_means = scope["_p2_real_score"](*inputs, **{key: use})
+            self.assertIsNone(col_means)
             self.assertTrue(da.all() and outside.all() and not db.any())
             self.assertTrue((reward(*inputs, **{key: use})[1] < .05).all())
         state[6][1, 1] += .35
@@ -195,6 +242,14 @@ class RouteB(unittest.TestCase):
         grad = torch.autograd.grad(penalty.sum(), speed)[0]
         self.assertTrue((grad < 0).all() and (penalty.diff() < 0).all())
         self.assertLess(abs(grad[2]-grad[3]), .2)
+        # A window anchor should affect a calm stop but never push against active braking.
+        state[3] = torch.zeros_like(state[3])
+        drift = torch.full_like(speed, .01, requires_grad=True)
+        window = compiled(self.task.reward, *inputs, zero_cmd_cont_stab_weight=1.,
+                          dwell_drift=(torch.zeros_like(speed), drift.square()))
+        restore, = torch.autograd.grad(window.sum(), drift)
+        self.assertLess(restore[0], 0.)
+        self.assertFalse(restore[1:].any())
         contacts[:, 2:] = 0.
         state[8][:, 2] = -.5
         stop = torch.tensor([True, False, True, True, False])
@@ -217,6 +272,46 @@ class RouteB(unittest.TestCase):
         scope, fit = stage3_update_fixture("cpu", pi, teacher, heads, body, torch.rand(2, 1, 18, 32), cmd, scene)
         scope["online_cmd"] = online
         return scope, fit
+
+    def test_actor_stop_and_padded_mirror(self):
+        scope, fit = self.fixture()
+        replay, pi, tri = scope["buffer"], scope["pi"], scope["tri"]
+        tri.zero_command_symmetry_loss = fit.func.__self__.zero_command_symmetry_loss
+        start, _ = replay.starts_at()
+        start["cmd"][:, :3] = 0.
+        start.update(stop_active=torch.ones(2, dtype=torch.bool), stop_remaining=torch.tensor([2, 0]),
+                     stop_mode=torch.tensor([2, 2]), stop_cmd=start["cmd"][:, 7:])
+        scope["args"].zero_cmd_sym_weight = .1
+        scope["args"].zero_cmd_cont_stab_weight = .7
+        scope["decode_state"] = lambda x: (x.expand(-1, 3), torch.eye(3).expand(len(x), -1, -1),
+                                           torch.zeros(len(x), 3), torch.zeros(len(x), 3))
+        scope["_critic_input"] = lambda state, *_: state[0][:, :1]
+        original_step = tri.alternating_step_stage3
+        def step(st, z, *args, policy_z=None, **kw):
+            out, *rest = original_step(st, z if policy_z is None else policy_z, *args, **kw)
+            return ((*out, *st[1:]), *rest)
+        tri.alternating_step_stage3 = step
+        original_reward = scope["causal_alternating_reward"]
+        def reward(*args, dwell_drift, stop_active):
+            xy, yaw = dwell_drift
+            self.assertFalse(xy[1::2].any() or yaw.any())
+            self.assertTrue(xy.requires_grad)
+            return original_reward(*args)
+        scope["causal_alternating_reward"] = reward
+        for delayed, key in ((False, "mirror_depth"), (True, "policy_mirror_depth")):
+            scope["args"].replay_policy_depth = delayed
+            start["policy_depth"] = start["depth"] * .5
+            pixels = torch.full_like(start["depth"], .4 if delayed else .7)
+            pixels[1] = float("nan")
+            replay.data[key] = pixels.unsqueeze(0)
+            with patch.object(pi, "encode_depth", wraps=pi.encode_depth) as encode:
+                metrics, rollout = scope["actor_update"]()
+            mirror = encode.call_args_list[-1].args[0]
+            self.assertTrue(torch.equal(mirror[0], pixels[0]) and not mirror[1].any())
+            self.assertTrue(all(x.isfinite().all() for x in metrics))
+            self.assertTrue(rollout[8][:, 0].all() and not rollout[8][:, 1].any())
+            self.assertEqual(metrics[5], 0.)
+            self.assertGreater(metrics[0], metrics[4])
 
     def test_dagger(self):
         act = torch.randn(3, 4, 29, requires_grad=True)
@@ -241,6 +336,30 @@ class RouteB(unittest.TestCase):
         m.clip_stage, m.is_recovery_stage, m.scenes = motion.clip_stage, motion.is_recovery_stage, motion.scenes
         self.assertEqual(scope["actor_update"]()[0][5], 0.)
         m.clip_stage[0] = 1
+        self.assertGreater(scope["actor_update"]()[0][5], 0.)
+
+    def test_stage3_zero_dagger(self):
+        scope, _ = self.fixture()
+        scope["args"].stage3_zero_dagger_scale = 0.
+        m = scope["motion"]
+        m.clip_stage = torch.tensor([4])
+        m.is_recovery_stage = torch.tensor([False])
+        self.assertEqual(scope["actor_update"]()[0][5], 0.)
+        # The first transition is a zero command on a recovery clip, the second resumes moving.
+        m.is_recovery_stage[0] = True
+        start, _ = scope["buffer"].starts_at()
+        start["cmd"] = start["cmd"].clone()
+        start["cmd"][:, :3] = 0.
+        def check(actions, *args, **kw):
+            scaled = imagined_dagger(actions, *args, **kw)
+            ref = imagined_dagger(actions, *args, initial_in_domain=kw["initial_in_domain"])
+            grad, = torch.autograd.grad(scaled, actions, retain_graph=True)
+            base, = torch.autograd.grad(ref, actions, retain_graph=True)
+            self.assertFalse(grad[0].any())
+            self.assertTrue(base[0].any() and base[1].any())
+            self.assertTrue(torch.equal(grad[1], base[1]))
+            return scaled
+        scope["imagined_dagger"] = check
         self.assertGreater(scope["actor_update"]()[0][5], 0.)
 
     def test_fit(self):
@@ -279,6 +398,83 @@ class RouteB(unittest.TestCase):
         sample = scope["buffer"].sample_commands()
         sample["f"] = torch.arange(2)
         scope["buffer"].sample_commands = lambda *a, **kw: sample
+        tri.command_supervision = check
+        fit()
+        self.assertTrue(observed)
+
+    def test_stage3_zero_fit(self):
+        scope, fit = self.fixture()
+        tri = fit.func.__self__
+        tri.args.stage3_zero_fit_act_scale = 0.
+        tri.args.stage3_zero_fit_latent_scale = .2
+        tri.args.l05_fit_act_scale = tri.args.l05_fit_latent_scale = .5
+        tri.motion.clip_id = torch.arange(2)
+        tri.motion.clip_stage = torch.tensor([4, 1])
+        tri.motion.is_recovery_stage = torch.tensor([False, False])
+        sample = scope["buffer"].sample_commands()
+        sample["f"] = torch.arange(2)
+        scope["buffer"].sample_commands = lambda *a, **kw: {k: v.clone() for k, v in sample.items()}
+        original = tri.command_supervision
+        def check(*args, **kw):
+            torch.testing.assert_close(kw["latent_scale"], torch.tensor(latent))
+            torch.testing.assert_close(kw["act_scale"], torch.tensor(action))
+            values = original(*args, **kw)
+            reference = original(*args)
+            for i in (1, 3, 4):
+                self.assertTrue(torch.equal(values[i], reference[i]))
+            for i, weights in ((0, latent), (2, action)):
+                rows = [original(*args[:8], torch.arange(2) == j)[i] for j in range(2)]
+                torch.testing.assert_close(values[i], sum(w * r for w, r in zip(weights, rows)) / 2)
+            return values
+        tri.command_supervision = check
+        latent = action = [.5, 1.]
+        fit()
+        latent, action = [.1, 1.], [0., 1.]
+        fit(specialize=True)
+        sample["cmd"][1, :3] = 0.
+        latent, action = [.1, .2], [0., 0.]
+        fit(specialize=True)
+
+    def test_dwell_supervision(self):
+        scope, fit = self.fixture()
+        tri = fit.func.__self__
+        m = tri.motion
+        m.clip_stage = torch.tensor([4, 4])
+        m.clip_start = torch.tensor([0, 0])
+        m.is_recovery_stage = torch.tensor([False, True])
+        m.clip_id = torch.arange(100).clamp_max(1)
+        m.clip_id[STATIC_ANCHOR] = 0
+        m.commands.zero_start = torch.zeros(2, dtype=torch.long)
+        m.scenes = torch.ones(2, 10)
+        tri.args.zero_cmd_rel_weight = .05
+        sample = scope["buffer"].sample_commands()
+        sample["f"] = torch.tensor([STATIC_ANCHOR, STATIC_ANCHOR + 1])
+        sample["cmd"][:, :3] = 0.
+        scope["buffer"].sample_commands = lambda *a, **kw: sample
+        original = tri.command_supervision
+        observed = []
+        def check(*args, **kw):
+            self.assertEqual(kw["dwell"].tolist(), [True, False])
+            body = args[0].clone()
+            body[..., 93:] = tri.policy.rel_root_identity6 + .4
+            bias = tri.policy.hat_rel[-1].bias
+            def rel(mask, **options):
+                return original(body, *args[1:8], mask, **options)[-1]
+            dwell = kw["dwell"]
+            # Identity is stationary even when the measured history is displaced.
+            self.assertEqual(rel(dwell, **kw), 0.)
+            self.assertFalse(torch.autograd.grad(rel(dwell, **kw), bias)[0].any())
+            self.assertTrue((torch.autograd.grad(rel(~dwell, **kw), bias)[0] < 0).all())
+            with torch.no_grad():
+                bias.fill_(.2)
+            self.assertAlmostEqual(rel(dwell, **kw).item(), 1.025 * .2 ** 2, places=6)
+            self.assertTrue((torch.autograd.grad(rel(dwell, **kw), bias)[0] > 0).all())
+            self.assertTrue(torch.equal(rel(~dwell, **kw), rel(~dwell)))
+            with patch.object(tri.args, "zero_cmd_rel_weight", 0.):
+                self.assertTrue(torch.equal(rel(None, **kw), rel(None)))
+            shaped = original(*args, **kw)
+            observed.append(True)
+            return shaped
         tri.command_supervision = check
         fit()
         self.assertTrue(observed)
@@ -343,7 +539,7 @@ class RouteB(unittest.TestCase):
             metrics, rollout = scope["actor_update"]()
         self.assertTrue(rollout[8].all())
         self.assertEqual(metrics[5], 0.)
-        self.assertTrue(torch.equal(rollout[-1][-1], prev[:2]) and torch.equal(boot[0], prev[:2]))
+        self.assertTrue(torch.equal(rollout[10][-1], prev[:2]) and torch.equal(boot[0], prev[:2]))
 
     def test_clip_hold(self):
         # Exercise the real TrackingSim timeout and cut logic with a no-op physics backend.

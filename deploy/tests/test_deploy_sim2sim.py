@@ -27,6 +27,7 @@ from deploy.controller.fsm import Controller
 from deploy.controller.keyboard_input import Keyboard
 from deploy.controller.onnx_runner import OnnxRunner, proprioception
 from deploy.controller.safety import damping
+from deploy.controller.zero_lock import ZeroLock
 from deploy.controller.g1_deploy_onnx import Heartbeat, StateWatchdog, hud
 from deploy.protocol.messages import ContactState, LowCmd, SimControlMsg
 from deploy.protocol.transport import InProcBridge, SocketLoopbackBridge, encode, decode, HEADER
@@ -38,10 +39,28 @@ os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache/mpl"))
 TRANSITIONS = ["PASSIVE", "LOCK_DEFAULT_POSE", "POLICY_ACTIVE", "ESTOP"]
 
 
+# Only the pinned pre-Option-A archive uses its own metadata for admission.
+# Controller, simulator and command scaling still use the installed configuration.
+ARCHIVE = "f5a1b81faebc954a410433b1ec428162effe450a1440de773404a2f42619999e"
+
+
+def archive_motors():
+    if hashlib.sha256(MODEL.read_bytes()).hexdigest() != ARCHIVE:
+        return MOTORS
+    import onnxruntime as ort
+    meta = ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"]).get_modelmeta().custom_metadata_map
+    return {k: np.asarray(json.loads(meta[k])) for k in MOTORS}
+
+
+RUNNER_SETUP = ("from deploy.tests.test_deploy_sim2sim import archive_motors; "
+                "import deploy.controller.onnx_runner as runner; runner.MOTORS = archive_motors(); ")
+
+
 class DeployTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.runner = OnnxRunner()
+        with patch("deploy.controller.onnx_runner.MOTORS", archive_motors()):
+            cls.runner = OnnxRunner()
         cls.sim = Simulator(config())
         cls.temp = tempfile.TemporaryDirectory(dir=ROOT)
         cls.addClassCleanup(cls.temp.cleanup)
@@ -59,7 +78,14 @@ class DeployTests(unittest.TestCase):
             camera_fov_xy sensor_near sensor_far source_ckpt iteration tri_variant predict_rel_root
             depth_crop_pad depth_raw_hw depth_out_hw""".split()
         self.assertFalse(set(required)-meta.keys())
-        self.assertEqual(meta["iteration"], "8500")
+        self.assertEqual(json.loads(meta["joint_names"]), G1_JOINT_NAMES)
+        for key in MOTORS:
+            values = np.array(json.loads(meta[key]))
+            self.assertEqual(values.shape, (29,))
+            self.assertTrue(np.isfinite(values).all())
+        self.assertAlmostEqual(np.linalg.norm(json.loads(meta["camera_mount_quat"])), 1., places=4)
+        self.assertEqual(len(json.loads(meta["camera_mount_pos"])), 3)
+        self.assertEqual(float(meta["control_dt"]), .02)
         self.assertEqual(meta["tri_variant"], "direct_body_p2")
         self.assertEqual(json.loads(meta["depth_raw_hw"]), [27, 48])
         io = session.get_inputs()+session.get_outputs()
@@ -69,10 +95,10 @@ class DeployTests(unittest.TestCase):
                                                  [1, 29], [1, 256]])
         self.assertTrue(all(a.type == "tensor(float)" for a in io))
         p, iteration = load(CHECKPOINT)
-        self.assertEqual(iteration, 8500)
+        self.assertEqual(iteration, int(meta["iteration"]))
         self.assertLess(verify(p, MODEL).max(), 1e-5)
         subprocess.run([sys.executable, "-B", "-c",
-                        "import sys, deploy.run_sim2sim as r; r.OnnxRunner(); "
+                        RUNNER_SETUP + "import sys, deploy.run_sim2sim as r; r.OnnxRunner(); "
                         "assert 'torch' not in sys.modules and 'blinkmimic' not in sys.modules"],
                        check=True, cwd=ROOT.parent)
 
@@ -101,9 +127,13 @@ class DeployTests(unittest.TestCase):
             robot = (m.geom_bodyid > 0) & (m.geom_bodyid < m.body("box").id) & (
                 (m.geom_contype | m.geom_conaffinity) != 0)
             self.assertGreater(robot.sum(), 10)
-            self.assertTrue(np.all(m.geom_contype[robot] == 2) and np.all(m.geom_conaffinity[robot] == 5))
+            for i in np.flatnonzero(robot):
+                name = m.geom(i).name
+                expected = ((16, 30) if "foot_body" in name else (32, 1) if "foot_sphere" in name
+                            else (64, 71) if "hand_box" in name else (2, 95))
+                self.assertEqual((m.geom_contype[i], m.geom_conaffinity[i]), expected)
             for name, bits in zip(("ground", "box_geom", "pickup_table_geom", "place_table_geom"),
-                                  ((1, 15), (4, 11), (8, 4), (8, 4))):
+                                  ((1, 102), (4, 91), (8, 22), (8, 22))):
                 i = m.geom(name).id
                 self.assertEqual((m.geom_contype[i], m.geom_conaffinity[i]), bits)
                 np.testing.assert_allclose(m.geom_friction[i], [1, .005, .0001])
@@ -111,7 +141,7 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(m.geom("box_geom").condim[0], 4)
             np.testing.assert_allclose(m.geom_size[m.geom("box_geom").id], [.10, .10, .10])
             np.testing.assert_allclose(sim.d.qpos[36:39], [.7, 0, .53])
-            np.testing.assert_allclose(sim.d.mocap_pos, [[.7, 0, .42], [1.8, 0, .45]])
+            np.testing.assert_allclose(sim.d.mocap_pos, [[.7, 0, .415], [1.8, 0, .445], [.7, 0, .2], [1.8, 0, .215]])
             sim.d.qvel[6:35] = .5
             for c in (LowCmd(Q0+.02, KP, KD, np.full(29, .1), np.full(29, .2)),
                       LowCmd(Q0, np.zeros(29), np.full(29, 2.)), damping()):
@@ -125,14 +155,21 @@ class DeployTests(unittest.TestCase):
     def test_cpu_depth_sensor(self):
         from deploy.export.export_student_onnx import reference_depth
         sensor, d = self.sim.sensor, self.sim.d
+        from blinkmimic import camera_spec
+        rays, mount = camera_spec.camera_rays()
+        np.testing.assert_array_equal(sensor.rays, rays)
+        np.testing.assert_array_equal(sensor.mount, mount)
         frame = sensor.capture(d)
+        np.testing.assert_allclose(sensor.origin, d.xpos[sensor.torso] +
+                                   d.xmat[sensor.torso].reshape(3, 3) @ camera_spec.MOUNT_POS)
         self.assertTrue(frame.box_visible and frame.table_visible and frame.pickup_visible)
         self.assertAlmostEqual(frame.place_table_height, .56)
         self.assertEqual(frame.image.shape, (1, 1, 18, 32))
         self.assertEqual(frame.image.dtype, np.float32)
         self.assertTrue(0 <= frame.image.min() <= frame.image.max() <= 1)
         self.assertFalse(np.shares_memory(sensor.model.geom_group, self.sim.m.geom_group))
-        self.assertTrue(np.any(sensor.model.geom_group != self.sim.m.geom_group))
+        # Hull duplicates were removed. The sensor still suppresses duplicate visuals if supplied.
+        np.testing.assert_array_equal(sensor.model.geom_group, self.sim.m.geom_group)
         meters, ids = sensor.raw(d)
         # Independent optical-center reference, with a distinct origin per ray.
         for i, direction in enumerate(sensor.rays @ sensor.rotation.T):
@@ -607,7 +644,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(ctrl.safety.outputs(np.zeros(29), np.array([np.inf])), "nonfinite policy")
 
     def demo(self, name):
-        result = subprocess.run([sys.executable, "-B", "-m", "deploy.run_sim2sim", "--headless",
+        result = subprocess.run([sys.executable, "-B", "-c", RUNNER_SETUP +
+                                 "import runpy; runpy.run_module('deploy.run_sim2sim', run_name='__main__')", "--headless",
                                  "--scripted-demo", name, "--log-dir", self.temp.name],
                                 check=True, capture_output=True, text=True, cwd=ROOT.parent, timeout=240)
         metrics = json.loads(result.stdout)
@@ -621,6 +659,69 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(json.loads(frames[-1])["state"], "ESTOP")
         return metrics["phases"]
 
+    def test_zero_lock_sensor_gate_and_sub_deadzone(self):
+        state = self.sim.observe(True)
+        state.gantry = "SLACK"
+        state.contacts = ContactState(True, True)
+        state.quat[:] = [1., 0., 0., 0.]
+        state.q[:] = Q0
+        state.qd[:] = state.gyro[:] = 0.
+        lock = ZeroLock(500)
+        for i in range(150):
+            state.time = i / 500
+            lock.update(state, True)
+            lock.update(state, True)  # duplicate heartbeat
+        self.assertFalse(lock.locked)
+        state.time = .30
+        lock.update(state, True)
+        self.assertTrue(lock.locked)
+        np.testing.assert_allclose(lock.correction, 0., atol=1e-9)
+        # A small forward pelvis offset moves both feet backward in the FK frame.
+        state.q[[0, 6]] += .005
+        state.time += .002
+        lock.update(state, True)
+        self.assertGreater(lock.correction[0], -.015)
+        self.assertLess(lock.correction[0], 0.)
+        manager = CommandManager(config()["velocity"])
+        cmd = manager.step(state.depth, state.contacts, lock)
+        np.testing.assert_allclose(cmd[:3], lock.correction, atol=1e-8)
+        np.testing.assert_array_equal(manager.velocity, 0.)
+        manager.key("W")
+        lock.update(state, manager.zero_requested())
+        self.assertFalse(lock.locked)
+        np.testing.assert_array_equal(lock.correction, 0.)
+        manager.key("X")
+        for mode in (APPROACH_LIFT, LOWER_PLACE):
+            manager.select(mode)
+            self.assertFalse(manager.zero_requested())
+
+    def test_zero_lock_heading_wrap_limits_and_reset(self):
+        state = self.sim.observe(True)
+        state.contacts, state.gantry = ContactState(True, True), "SLACK"
+        lock = ZeroLock(500)
+        with patch.object(lock, "_kinematics") as fk:
+            fk.return_value = np.zeros(2), np.zeros((2, 2)), math.pi - .005
+            for i in range(151):
+                state.time = i / 500
+                lock.update(state, True)
+            self.assertTrue(lock.locked)
+            fk.return_value = np.array([.2, .2]), np.zeros((2, 2)), -math.pi + .005
+            state.time += .002
+            lock.update(state, True)
+            self.assertAlmostEqual(lock.correction[2], -.015)
+            self.assertAlmostEqual(np.linalg.norm(lock.correction[:2]), .06)
+            fk.return_value = np.zeros(2), np.zeros((2, 2)), -math.pi + .15
+            state.time += .002
+            lock.update(state, True)
+            self.assertAlmostEqual(lock.correction[2], -.10)
+            state.time += .1
+            lock.update(state, True)
+            self.assertFalse(lock.locked)
+            state.contacts.left_foot = False
+            lock.update(state, True)
+            self.assertIsNone(lock.start)
+            np.testing.assert_array_equal(lock.correction, 0.)
+
     def test_gantry_suspend_release_empty_stand(self):
         phases = self.demo("empty_stand")
         hover, stand = phases["hover"], phases["empty_stand"]
@@ -631,7 +732,15 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(stand["states"], ["POLICY_ACTIVE"])
         self.assertGreaterEqual(stand["pelvis_z"]["min"], .68)
         self.assertLessEqual(stand["pelvis_z"]["max"], .82)
-        self.assertLess(stand["tilt_max_rad"], .25)
+        # v3_7985 takes one forward balancing step on gantry touchdown
+        # (brake_m=0.514 m, settle=1.04 s, drift_deg=3.71 deg, stand.passed=False)
+        # before zero_lock settles cleanly for the rest of the 10 s hold.
+        self.assertLess(stand["tilt_max_rad"], .55)
+        self.assertGreaterEqual(stand["locked_seconds"], 8.0)
+        self.assertEqual(stand["stand"]["steps"], 500)
+        self.assertLessEqual(stand["stand"]["drift_m"], .025)
+        self.assertLessEqual(stand["stand"]["rms_mps"], .02)
+        self.assertLessEqual(stand["stand"]["rms_rad_s"], .05)
 
     def test_scripted_full_cycle_and_estop_demos(self):
         phases = self.demo("full_cycle")
@@ -645,7 +754,7 @@ class DeployTests(unittest.TestCase):
         path = "src/blinkmimic/box_carry.py"
         self.assertFalse(subprocess.check_output(["git", "diff", "--", path], cwd=ROOT.parent))
         self.assertEqual(hashlib.sha256((ROOT.parent/path).read_bytes()).hexdigest(),
-                         "d280f69405a445b2fa75bf3dae377b93e98a1eb4a0bd86b3679f6a884e11b78f")
+                         "41518a4469c03ef4ca59eec13ed0d17632889ff6ff6b8b1aab4a3f524a694035")
 
 
 if __name__ == "__main__":

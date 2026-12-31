@@ -1,12 +1,11 @@
 """Fixed SDK order and motor contract, shared by both processes and the exporter."""
-import math
 from pathlib import Path
 
 import numpy as np
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "models/g1_student_8500.onnx"
+MODEL = ROOT / "models/g1_student_v3_7985.onnx"
 CONFIG = ROOT / "configs/g1_box_carry_sim2sim.yaml"
 MODES = {"hardware_500hz": 500, "train_parity_200hz": 200}
 SCENES = ("table_carry", "floor_box", "empty")
@@ -28,10 +27,10 @@ Q0 = np.array([-.312, 0, 0, .669, -.363, 0] * 2 + [0.] * 3
               + [.2, .2, 0, .6, 0, 0, 0, .2, -.2, 0, .6, 0, 0, 0])
 A, B, C, D = .003609725, .010177520, .025101925, .00425
 ARMATURE = np.array([B, C, B, C, 2*A, 2*A]*2 + [B, 2*A, 2*A] + ([A]*5 + [D]*2)*2)
-EFFORT = np.array([88., 139, 88, 139, 50, 50]*2 + [88, 50, 50] + ([25]*5 + [5]*2)*2)
-KP = ARMATURE * (20 * math.pi)**2
-KD = 4 * ARMATURE * (20 * math.pi)
-SCALE = .25 * EFFORT / KP
+EFFORT = np.array([105., 150, 95, 155, 55, 55]*2 + [95, 60, 60] + ([32]*4 + [30, 7, 7])*2)
+KP = np.array([75., 110, 55, 140, 38, 38]*2 + [65, 55, 55] + ([35]*4 + [25, 18, 18])*2)
+KD = np.array([4., 6.5, 3.2, 7.5, 2.2, 2.2]*2 + [3.5, 3, 3] + ([1.8]*4 + [1.4, 1.1, 1.1])*2)
+SCALE = np.array([.35, .34, .43, .28, .36, .36]*2 + [.37, .27, .27] + ([.23]*4 + [.30, .097, .097])*2)
 MOTORS = dict(default_joint_pos=Q0, joint_stiffness=KP, joint_damping=KD,
               effort_limit=EFFORT, action_scale=SCALE, armature=ARMATURE)
 

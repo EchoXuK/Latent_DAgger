@@ -174,7 +174,7 @@ class Stage3ApproachFixes(unittest.TestCase):
 
     def _check_table(self, shape):
         # Two increasing incursions, within tolerance, floor, excluded stages,
-        # absent box, second table, and a saturated penetration.
+        # absent box, second table, and a centered pedestal penetration.
         stage = torch.tensor([0, 0, 0, 0, 1, 3, 4, 0, 2, 2]).repeat(torch.Size(shape).numel() // 10).reshape(shape)
         f = torch.zeros_like(stage)
         state = self.motion.ref_state(f)
@@ -186,13 +186,13 @@ class Stage3ApproachFixes(unittest.TestCase):
         scene.reshape(-1, 10)[3::10, 6] = .04 - TABLE_HALF_SIZE[2]
         scene.reshape(-1, 10)[7::10, 0] = 0.
         body = torch.full((*shape, len(self.mdp.kin.tracked_idx), 3), 3.)
-        body[..., 0, :] = torch.tensor([.17, 0., .25])
+        body[..., 0, :] = torch.tensor([.025, 0., .25])
         flat = body.reshape(-1, body.shape[-2], 3)
-        flat[1::10, 0, 0] = .15
-        flat[2::10, 0, 0] = .195
+        flat[1::10, 0, 0] = .005
+        flat[2::10, 0, 0] = .05
         flat[3::10, 0, 2] = .02
-        flat[8::10, 0, 0] = 1.17
-        flat[9::10, 0, 0] = .05
+        flat[8::10, 0, 0] = 1.025
+        flat[9::10, 0, 0] = 0.
         body.requires_grad_()
         cmd = torch.zeros(*shape, 10)
         cmd[..., 3 + CommandMode.APPROACH_LIFT] = 1.
@@ -208,14 +208,20 @@ class Stage3ApproachFixes(unittest.TestCase):
         with patch.object(self.task, "_table_penalty", side_effect=AssertionError("disabled path")):
             self.assertTrue(torch.equal(base, reward(*args, table_pen_weight=0., stage=stage)))
         result = reward(*args, table_pen_weight=.2, stage=stage)
-        cost = torch.tensor([.16, .64, 0., 0., 0., 0., 0., 0., .16, 4.]).repeat(f.numel() // 10).reshape(shape)
+        cost = torch.tensor([.16, .64, 0., 0., 0., 0., 0., 0., .16, .81]).repeat(f.numel() // 10).reshape(shape)
         self.assertEqual(result.shape, shape)
         torch.testing.assert_close(base - result, .2 * cost * CONTROL_DT, rtol=0, atol=1e-8)
         self.assertTrue(torch.equal(base[cost == 0], result[cost == 0]))
+        # The recessed post cannot reach the saturation depth. Exercise the cap with a wide fixture.
+        from blinkmimic.table_geom import scene_tables
+        wide = scene_tables(scene)
+        wide.pedestal_half[..., :2] = .2
+        saturated = self.task._table_penalty(body, scene, scene[..., 0].bool(), wide)
+        self.assertTrue((saturated.flatten()[9::10] == 4.).all())
         self.assertLess(result.flatten()[1], result.flatten()[0])
         grad, = torch.autograd.grad(result.sum(), body)
         self.assertTrue(grad.isfinite().all())
-        self.assertTrue((grad[..., 0, 0][(cost > 0) & (cost < 4)] > 0).all())
+        self.assertTrue((grad[..., 0, 0][(cost > 0) & (cost < .81)] > 0).all())
         self.assertFalse(grad[cost == 0].any())
         blend = torch.full(shape, .3)
         blended = reward(*args, blend)

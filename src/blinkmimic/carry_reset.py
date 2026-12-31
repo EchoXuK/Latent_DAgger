@@ -5,14 +5,15 @@ import math
 import mujoco
 import torch
 
-from .box_carry import STAGES, TABLE_HALF_SIZE
+from .box_carry import STAGES
+from .table_geom import scene_tables
 from .cmd_gen import CommandMode
 from .rotations import mm3, mv3, quat_to_mat, so3_exp
 
 
 ANKLES = ("left_ankle_roll_link", "right_ankle_roll_link")
-STUDENT_STAGE_FLOORS = (0.17, 0.36, 0.24, 0.06, 0.07)
-STUDENT_STAGE_CAPS = (0.24, 0.46, 0.30, 0.09, 0.08)
+STUDENT_STAGE_FLOORS = (0.16, 0.32, 0.22, 0.12, 0.08)
+STUDENT_STAGE_CAPS = (0.23, 0.42, 0.28, 0.16, 0.11)
 
 
 def capped_softmax(logits: torch.Tensor, cap: float) -> torch.Tensor:
@@ -183,7 +184,8 @@ def _collision_geoms(model, names, kind, prefix):
     for name in names:
         body = model.body(prefix + name).id
         geoms = (model.geom_bodyid == body) & ((model.geom_contype | model.geom_conaffinity) != 0)
-        if not geoms.any() or (model.geom_type[geoms] != kind).any():
+        geoms &= model.geom_type == kind
+        if geoms.sum() != (4 if kind == mujoco.mjtGeom.mjGEOM_SPHERE else 3):
             raise ValueError(f"Unsupported reset collision geometry on {name}")
         groups.append(geoms.nonzero()[0])
     return groups
@@ -226,15 +228,13 @@ class CarryResetNoise:
         self.wrist_offset = tensor(model.geom_pos[wrist_geoms])
         self.wrist_rotation = quat_to_mat(tensor(model.geom_quat[wrist_geoms]))
         self.wrist_half = tensor(model.geom_size[wrist_geoms])
-        self.table_half = tensor(TABLE_HALF_SIZE)
-        self.table_rotation = torch.eye(3, device=kin.device)
         self.perturb = torch.compile(self._perturb, dynamic=True) if compile_check else self._perturb
 
     def _foot_gaps(self, p, R):
         z = p[..., 2, None] + (R[..., 2, None, :] * self.foot_offset).sum(-1)
         return (z - self.foot_radius).flatten(-2)
 
-    def _clearance_parts(self, state, scene):
+    def _clearance_parts(self, state, scene, table_meta=None):
         p, R, v, w, q, qd, box_p, box_R, *_ = state
         body_p, body_R, _, _ = self.kin.forward(p, R, v, w, q, qd, body_chain=self.chain)
         foot_R, wrist_R = body_R.split(2, -3)
@@ -246,19 +246,23 @@ class CarryResetNoise:
         wrist_gap = _box_gap(wrist_p, wrist_R, self.wrist_half, box_p[..., None, None, :],
                              box_R[..., None, None, :, :], half[..., None, None, :]).flatten(-2)
         box_gap = box_p[..., 2] - (box_R[..., 2, :].abs() * half).sum(-1)
-        tables = scene[..., 4:].unflatten(-1, (2, 3))
-        table_gap = _box_gap(box_p.unsqueeze(-2), box_R.unsqueeze(-3), half.unsqueeze(-2), tables,
-                             self.table_rotation, self.table_half)
+        meta = scene_tables(scene) if table_meta is None else table_meta
+        rotation = meta.rotation()
+        gaps = []
+        for active, center, size in meta.parts():
+            gap = _box_gap(box_p.unsqueeze(-2), box_R.unsqueeze(-3), half.unsqueeze(-2), center, rotation, size)
+            gaps.append(torch.where(active, gap, 1.))
+        table_gap = torch.minimum(*gaps)
         return foot_gap, wrist_gap, box_gap, table_gap
 
-    def clearances(self, state, scene):
-        foot, wrist, box, table = self._clearance_parts(state, scene)
+    def clearances(self, state, scene, table_meta=None):
+        foot, wrist, box, table = self._clearance_parts(state, scene, table_meta)
         return torch.cat((foot, wrist, box.unsqueeze(-1), table), -1)
 
-    def _perturb(self, state, scene, shift, angles, joint_delta):
+    def _perturb(self, state, scene, shift, angles, joint_delta, table_meta=None):
         p, R, v, w, q, qd, box_p, box_R, box_v, box_w = state
         present = scene[:, :1].bool()
-        foot, wrist, box, table = self._clearance_parts(state, scene)
+        foot, wrist, box, table = self._clearance_parts(state, scene, table_meta)
         resting = (table.amin(-1, keepdim=True) < .02) | (box[:, None] < .02)
         clearance = torch.cat((foot, wrist, box[:, None], table), -1).clamp_max(0.) - .004
         foot_min = foot.clamp_max(0.) - .004
@@ -279,7 +283,7 @@ class CarryResetNoise:
         next_box_v = torch.where(resting, box_v, mv3(rot, box_v))
         next_box_w = torch.where(resting, box_w, mv3(rot, box_w))
         candidates = (next_p, next_R, next_v, next_w, next_q, next_qd, next_box_p, next_box_R, next_box_v, next_box_w)
-        safe = present & (self.clearances(candidates, scene) >= clearance).all(-1, keepdim=True)
+        safe = present & (self.clearances(candidates, scene, table_meta) >= clearance).all(-1, keepdim=True)
         result = state
         for i in range(2):
             candidate = (value[i] for value in candidates)
@@ -287,9 +291,9 @@ class CarryResetNoise:
                            for x, fallback in zip(candidate, result))
         return result
 
-    def __call__(self, state, scene):
+    def __call__(self, state, scene, table_meta=None):
         p, q = state[0], state[4]
         shift = torch.empty_like(p).uniform_(-.02, .02)
         angles = torch.empty_like(p).uniform_(-.04, .04)
         shift[:, 2] = angles[:, 2] = 0.
-        return self.perturb(state, scene, shift, angles, torch.empty_like(q).uniform_(-.04, .04))
+        return self.perturb(state, scene, shift, angles, torch.empty_like(q).uniform_(-.04, .04), table_meta)

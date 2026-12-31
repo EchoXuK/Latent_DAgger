@@ -1,9 +1,4 @@
-"""Unitree G1 (29 DoF) entity, following BeyondMimic's actuator model.
-
-The URDF is the one the LAFAN1 motions were retargeted to (g1_29dof_rev_1_0). Joint drives are
-implicit PD with a 10 Hz natural frequency and damping ratio 2 on the reflected motor armature, and
-the action scale is 0.25 * effort_limit / stiffness, as in BeyondMimic.
-"""
+"""Unitree G1 with Option A implicit PD and independent action scales."""
 
 from __future__ import annotations
 
@@ -27,18 +22,6 @@ ARMATURE_7520_14 = 0.010177520
 ARMATURE_7520_22 = 0.025101925
 ARMATURE_4010 = 0.00425
 
-NATURAL_FREQ = 10 * 2.0 * 3.1415926535  # 10 Hz
-DAMPING_RATIO = 2.0
-
-
-def _kp(arm):
-    return arm * NATURAL_FREQ**2
-
-
-def _kd(arm):
-    return 2.0 * DAMPING_RATIO * arm * NATURAL_FREQ
-
-
 # Joint order of the LAFAN1 retarget CSVs (Unitree SDK order).
 G1_JOINT_NAMES = [
     "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint", "left_knee_joint",
@@ -60,37 +43,37 @@ TRACKED_BODIES = [
     "right_shoulder_roll_link", "right_elbow_link", "right_wrist_yaw_link",
 ]  # fmt: skip
 
-# Per-joint (effort limit, velocity limit, armature) by motor type.
-_M5020 = (25.0, 37.0, ARMATURE_5020)
-_M4010 = (5.0, 22.0, ARMATURE_4010)
+# Effort, speed, armature, stiffness, damping, action scale (SDK units).
 JOINT_MOTORS = {
-    "hip_pitch": (88.0, 32.0, ARMATURE_7520_14),
-    "hip_roll": (139.0, 20.0, ARMATURE_7520_22),
-    "hip_yaw": (88.0, 32.0, ARMATURE_7520_14),
-    "knee": (139.0, 20.0, ARMATURE_7520_22),
-    "ankle_pitch": (50.0, 37.0, 2.0 * ARMATURE_5020),
-    "ankle_roll": (50.0, 37.0, 2.0 * ARMATURE_5020),
-    "waist_yaw": (88.0, 32.0, ARMATURE_7520_14),
-    "waist_roll": (50.0, 37.0, 2.0 * ARMATURE_5020),
-    "waist_pitch": (50.0, 37.0, 2.0 * ARMATURE_5020),
-    "shoulder_pitch": _M5020,
-    "shoulder_roll": _M5020,
-    "shoulder_yaw": _M5020,
-    "elbow": _M5020,
-    "wrist_roll": _M5020,
-    "wrist_pitch": _M4010,
-    "wrist_yaw": _M4010,
+    "hip_pitch": (105.0, 32.0, ARMATURE_7520_14, 75.0, 4.0, 0.35),
+    "hip_roll": (150.0, 20.0, ARMATURE_7520_22, 110.0, 6.5, 0.34),
+    "hip_yaw": (95.0, 32.0, ARMATURE_7520_14, 55.0, 3.2, 0.43),
+    "knee": (155.0, 20.0, ARMATURE_7520_22, 140.0, 7.5, 0.28),
+    "ankle_pitch": (55.0, 37.0, 2.0 * ARMATURE_5020, 38.0, 2.2, 0.36),
+    "ankle_roll": (55.0, 37.0, 2.0 * ARMATURE_5020, 38.0, 2.2, 0.36),
+    "waist_yaw": (95.0, 32.0, ARMATURE_7520_14, 65.0, 3.5, 0.37),
+    "waist_roll": (60.0, 37.0, 2.0 * ARMATURE_5020, 55.0, 3.0, 0.27),
+    "waist_pitch": (60.0, 37.0, 2.0 * ARMATURE_5020, 55.0, 3.0, 0.27),
+    "shoulder_pitch": (32.0, 37.0, ARMATURE_5020, 35.0, 1.8, 0.23),
+    "shoulder_roll": (32.0, 37.0, ARMATURE_5020, 35.0, 1.8, 0.23),
+    "shoulder_yaw": (32.0, 37.0, ARMATURE_5020, 35.0, 1.8, 0.23),
+    "elbow": (32.0, 37.0, ARMATURE_5020, 35.0, 1.8, 0.23),
+    "wrist_roll": (30.0, 37.0, ARMATURE_5020, 25.0, 1.4, 0.3),
+    "wrist_pitch": (7.0, 22.0, ARMATURE_4010, 18.0, 1.1, 0.097),
+    "wrist_yaw": (7.0, 22.0, ARMATURE_4010, 18.0, 1.1, 0.097),
 }
 
 
+def _drive(name):
+    return JOINT_MOTORS[name.replace("left_", "").replace("right_", "").removesuffix("_joint")]
+
+
 def motor_of(joint_name: str) -> tuple[float, float, float]:
-    key = joint_name.replace("left_", "").replace("right_", "").replace("_joint", "")
-    return JOINT_MOTORS[key]
+    return _drive(joint_name)[:3]
 
 
 def action_scale(joint_name: str) -> float:
-    effort, _, arm = motor_of(joint_name)
-    return 0.25 * effort / _kp(arm)
+    return _drive(joint_name)[5]
 
 
 DEFAULT_JOINT_POS = {
@@ -120,12 +103,12 @@ def _actuators() -> tuple[BuiltinPositionActuatorCfg, ...]:
     # The velocity limits of JOINT_MOTORS are not simulated: MuJoCo has no joint velocity limit.
     acts = []
     for name in G1_JOINT_NAMES:
-        effort, _, arm = motor_of(name)
+        effort, _, arm, kp, kd, _ = _drive(name)
         acts.append(
             BuiltinPositionActuatorCfg(
                 target_names_expr=(name,),
-                stiffness=_kp(arm),
-                damping=_kd(arm),
+                stiffness=kp,
+                damping=kd,
                 effort_limit=effort,
                 armature=arm,
             )

@@ -14,7 +14,8 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from blinkmimic.box_carry import CARRY_ASSET, STAGES, TABLE_HALF_SIZE
+from blinkmimic.box_carry import CARRY_ASSET, STAGES
+from blinkmimic.table_geom import DEFAULT_SLAB, TABLE_PARK, TableSpec, table_boxes
 
 
 STAGE_LABELS = dict(zip(STAGES, ("接近与抬箱", "持箱移动", "放箱与松手", "行走", "跌倒与起身")))
@@ -32,10 +33,6 @@ FONT = {size: ImageFont.truetype(path, size, index=2) for size, path in
 def make_model(mesh_dir):
     tree = ET.parse(CARRY_ASSET)
     tree.find("compiler").set("meshdir", str(mesh_dir.resolve()))
-    for body in tree.findall(".//worldbody//body"):
-        for geom in body.findall("geom"):
-            if geom.get("group") != "1":
-                body.remove(geom)
     visual = ET.SubElement(tree.getroot(), "visual")
     ET.SubElement(visual, "global", offwidth=str(W), offheight=str(H), fovy="39")
     ET.SubElement(visual, "quality", offsamples="2")
@@ -53,18 +50,21 @@ def make_model(mesh_dir):
     ET.SubElement(assets, "material", name="ground", texture="stage_grid", texuniform="true", texrepeat="1 1",
                   reflectance="0", specular="0", shininess="0")
     world = tree.find("worldbody")
-    ET.SubElement(world, "geom", type="plane", size="0 0 .1", group="0", material="ground")
+    ET.SubElement(world, "geom", type="plane", size="0 0 .1", group="0", material="ground", contype="1", conaffinity="102", condim="1")
     ET.SubElement(world, "light", pos="0 0 5", dir="-.40 .20 -1", directional="true",
                   diffuse=".33 .32 .31", specular=".09 .09 .09", castshadow="false")
     box = ET.SubElement(world, "body", name="video_box", mocap="true")
     ET.SubElement(box, "geom", name="carton", type="box", group="2", size=".15 .15 .15",
-                  rgba=".78 .45 .20 1")
+                  rgba=".78 .45 .20 1", contype="4", conaffinity="91", condim="4")
     ET.SubElement(box, "geom", name="tape", type="box", group="0", pos="0 0 .15", size=".02 .15 .002",
-                  rgba=".98 .73 .39 1")
-    for i in range(2):
+                  rgba=".98 .73 .39 1", contype="0", conaffinity="0")
+    for i in range(4):
         table = ET.SubElement(world, "body", name=f"support{i}", mocap="true")
-        ET.SubElement(table, "geom", type="box", group="0", size=" ".join(map(str, TABLE_HALF_SIZE)),
-                      rgba=".42 .50 .53 1")
+        ET.SubElement(table, "geom", type="box", group="0", size=" ".join(map(str, DEFAULT_SLAB)),
+                      rgba=".42 .50 .53 1", contype="8", conaffinity="22", condim="1")
+        for side in ("left", "right"):
+            for axis in ("yaw", "pitch"):
+                ET.SubElement(tree.find("contact"), "exclude", body1=f"{side}_wrist_{axis}_link", body2=f"support{i}")
     return mujoco.MjModel.from_xml_string(ET.tostring(tree.getroot(), encoding="unicode"),
                                           assets={"stage_grid.png": asset.getvalue()})
 
@@ -77,11 +77,12 @@ class StageView:
         self.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         self.cam.elevation = -elevation
         self.box = m.body_mocapid[m.body("video_box").id]
-        self.tables = [m.body_mocapid[m.body(f"support{i}").id] for i in range(2)]
+        self.tables = [m.body_mocapid[m.body(f"support{i}").id] for i in range(4)]
         self.box_geom, self.tape = m.geom("carton").id, m.geom("tape").id
         self.scene = mujoco.MjvScene(m, maxgeom=160)
         self.view, self.ghosts = mujoco.MjvOption(), mujoco.MjvOption()
-        self.ghosts.geomgroup[:] = (0, 1, 1, 0, 0, 0)
+        self.ghosts.geomgroup[:] = (0, 1, 1, 0, 1, 0)
+        self.view.geomgroup[:] = (1, 1, 1, 0, 1, 0)
         self.view.sitegroup[:] = self.ghosts.sitegroup[:] = 0
         self.gl = mujoco.GLContext(W, H)
         self.gl.make_current()
@@ -90,14 +91,14 @@ class StageView:
         self.viewport = mujoco.MjrRect(0, 0, W, H)
         self.buffer = np.empty((H, W, 3), np.uint8)
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self.visual_geoms = np.flatnonzero(m.geom_group == 1)
+        self.visual_geoms = np.flatnonzero(np.isin(m.geom_group, [1, 4]))
         self.cam.distance = 2.
 
     def close(self):
         self.context.free()
         self.gl.free()
 
-    def set_scene(self, scene, initial_pose):
+    def set_scene(self, scene, initial_pose, tables):
         # Shared, fixed three-quarter view per motion. Turning remains visible against the floor.
         w, x, y, z = initial_pose[3:7]
         heading = np.degrees(np.arctan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z)))
@@ -113,7 +114,17 @@ class StageView:
         self.model.geom_pos[self.tape] = (0, 0, half[2] + .0003)
         for geom in (self.box_geom, self.tape):
             self.model.geom_rbound[geom] = np.linalg.norm(self.model.geom_size[geom])
-        self.data.mocap_pos[self.tables] = scene[4:].reshape(2, 3) if self.has_box else (0, 0, -8)
+        self.data.mocap_pos[self.tables] = TABLE_PARK
+        for k, part, center, half, _ in table_boxes(tables):
+            index = k + 2 * (part == "pedestal")
+            mocap = self.tables[index]
+            g = self.model.body(f"support{index}").geomadr[0]
+            self.model.geom_size[g] = half
+            self.model.geom_rbound[g] = np.linalg.norm(half)
+            self.model.geom_aabb[g, 3:] = half
+            self.data.mocap_pos[mocap] = center
+            angle = tables.yaw[k] / 2
+            self.data.mocap_quat[mocap] = (np.cos(angle), 0, 0, np.sin(angle))
 
     def layer(self, pose, mask=False):
         d = self.data
@@ -312,7 +323,7 @@ def render_group(view, runs, ids, stage, output, preview=False, scores=None):
             name = str(meta["names"][clip])
             start, ref_steps = int(meta["starts"][clip]), int(meta["lengths"][clip]) - 1
             scene = meta["scenes"][clip]
-            view.set_scene(scene, right.reference[start])
+            view.set_scene(scene, right.reference[start], TableSpec.from_record(meta, clip))
             camera = {run: angles(view, run, clip, scene[1:4] if scene[0] else None) for run in dict.fromkeys(runs)}
             last = [int(run.steps[clip]) for run in runs]
             end = max(last)

@@ -92,7 +92,7 @@ class TransientRegrasp(unittest.TestCase):
 
     def test_c05_reference(self):
         p = replay(299, sink=.0895)
-        self.assertTrue(p.box_slip_drop_failed)
+        self.assertFalse(p.box_slip_drop_failed)
         self.assertLessEqual(p.max_cmd_comp_drop_m, .025)
         self.check_result(p, True, True, [0, 0, 0])
 
@@ -102,9 +102,13 @@ class TransientRegrasp(unittest.TestCase):
             self.check_result(p, False, False, [0, 0, 0])
 
     def test_end_latches(self):
-        for kw in (dict(vz=-.401), dict(drop=.026), dict(fail=5), dict(nonfinite=5), dict(single=[5])):
+        for kw in (dict(vz=-.601), dict(drop=.081), dict(fail=5), dict(nonfinite=5), dict(single=[5])):
             self.check_result(replay(6, **kw), False, False, [0, 0, 0])
-        self.check_result(replay(6, vz=-.351), False, True, [0, 0, 0])
+        # Under recoverable slip-drop, a single-frame -0.351 m/s spike does not trip box_slip_drop_failed,
+        # while the legacy 20 ms diagnostic latch (min_rel_vz >= -0.35) still records False.
+        p = replay(6, vz=-.351)
+        self.assertFalse(p.box_slip_drop_failed)
+        self.check_result(p, False, True, [0, 0, 0])
 
     def test_gate_and_reset(self):
         p = replay(50, [3], drop=.02, vz=-.34)

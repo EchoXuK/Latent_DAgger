@@ -6,15 +6,17 @@ velocity, joint positions and velocities. The carry task appends the box's (p, R
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 
-from .box_carry import BOX_FEATURE_DIM, CARRY_TERMINATION_BODIES, box_features
+from .box_carry import BOX_FEATURE_DIM, CARRY_LEG_BODIES, CARRY_TERMINATION_BODIES, box_features
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, safe_yaw_mat, so3_exp, yaw_mat
 from .sensing import SensingCfg, obs_noise
+from .teacher_route_a import bounded_hinge
 
 
 def state_dim(J: int, object_state: bool = False) -> int:
@@ -63,6 +65,58 @@ class RewardCfg:
     term_box_ori: float = 0.8
     w_foot_pos: float = 0.0
     foot_pos_std: float = 0.09
+    sugar_gait: bool = False
+    self_col_weight_h: float = 0.
+    self_col_weight_r: float = 0.
+    table_pen_weight: float = 0.
+    leg_lift_free: float = 0.065
+    slip_std: float = 0.22
+    w_clear: float = 1.0
+    ankle_clearance: float = 0.090  # Equivalent target without collision geometry.
+    ankle_ori_free: float = 0.25
+    sole_clearance: float = 0.055
+    max_sole_clearance: float = 0.180
+    w_high_kick: float = 0.35
+    local_ref_reward: bool = False
+
+    def foot_weight(self, present):
+        return self.w_foot_pos * ~present if self.sugar_gait else self.w_foot_pos
+
+
+def movement_gate(velocity_xy, yaw_rate):
+    demand = velocity_xy.norm(dim=-1) + .25 * yaw_rate.abs()
+    raw = torch.sigmoid((demand - .06) / .02)
+    zero = 1. / (1. + math.exp(3.))
+    # Explicit zero also covers rounding differences in fused sigmoid kernels.
+    return torch.where(demand > 0., ((raw - zero) / (1. - zero)).clamp(0., 1.), 0.)
+
+
+def gait_terms(cfg, sole_z, velocity_xy, foot_contacts, ref_contact, stage, weight, stop_active=None, *, ref_sole_z=None):
+    """Non-positive rates. Each branch applies its own movement gate to clearance."""
+    speed_sq = velocity_xy.square().sum(-1)
+    support = foot_contacts.detach().clamp(0., 1.)
+    slip = weight * (support.square() * (torch.exp(-speed_sq / cfg.slip_std**2) - 1.)).mean(-1)
+    active, locomotion = stage < 4, stage == 3
+    if stop_active is not None:
+        active = active & ~stop_active
+        locomotion = locomotion & ~stop_active
+    swing = 1. - support
+    low_mask = torch.where(locomotion.unsqueeze(-1), swing * (1. - ref_contact), swing)
+    low = bounded_hinge((cfg.sole_clearance - sole_z) / .020)
+    upper = cfg.max_sole_clearance
+    if ref_sole_z is not None:
+        upper = (ref_sole_z + .030).clamp_min(upper)
+    high = bounded_hinge((sole_z - upper) / .050)
+    clear = torch.where(active, -cfg.w_clear * (low_mask * low).mean(-1), 0.)
+    clear = clear + torch.where(locomotion, -cfg.w_high_kick * (swing * high).mean(-1), 0.)
+    # Keep phase supervision differentiable, including through the Joint16 marginals.
+    phase = -weight * (foot_contacts - ref_contact).square().mean(-1)
+    return slip, clear, torch.where(locomotion, phase, 0.)
+
+
+def _lift_error_sq(dz, margin):
+    """Reference minus simulated Z. Only upward motion gets a free margin."""
+    return torch.relu(dz).square() + torch.relu(-dz - margin).square()
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -124,14 +178,43 @@ class MDP:
         self.obs_noise = obs_noise(sensing, J).to(dev)
         self.obs_scale = obs_scale(J).to(dev)
         if motion.object_state:
+            # Real carry libraries bind these to their FK order. Export stubs need neither model.
+            self.self_col_model = getattr(motion, "self_col_model", None)
+            self.table_sampler = getattr(motion, "table_sampler", None)
             self.obs_dim += BOX_FEATURE_DIM
             self.critic_extra += BOX_FEATURE_DIM
             self.obs_noise = torch.cat((self.obs_noise, self.obs_noise.new_zeros(BOX_FEATURE_DIM)))
             self.obs_scale = torch.cat((self.obs_scale, self.obs_scale.new_ones(BOX_FEATURE_DIM)))
             tracked = [kin.body_names[index] for index in kin.tracked_idx]
             self.term_bodies = torch.tensor([tracked.index(name) for name in CARRY_TERMINATION_BODIES], device=dev)
+            # Offline evaluators can switch termination per checkpoint with fixed reward weights.
+            self.sugar_termination = cfg.sugar_gait
+            self.leg_mask = torch.tensor([name in CARRY_LEG_BODIES for name in tracked], device=dev)
+            self.term_legs = self.leg_mask[self.term_bodies]
+            self.palm_term_mask = torch.tensor(
+                [name in ("left_palm_link", "right_palm_link") for name in CARRY_TERMINATION_BODIES], device=dev)
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []
+        self.sole_offsets = self.sole_radii = self.ref_sole_z = None
+
+    def set_sole_spheres(self, offsets: torch.Tensor, radii: torch.Tensor) -> None:
+        if offsets.shape != (2, 4, 3) or radii.shape != (2, 4):
+            raise ValueError(f"Expected (2, 4, 3) and (2, 4) sole spheres, got {offsets.shape}, {radii.shape}")
+        self.sole_offsets = offsets.detach().to(device=self.obs_scale.device, dtype=torch.float32)
+        self.sole_radii = radii.detach().to(device=self.obs_scale.device, dtype=torch.float32)
+        # The reference is immutable. Cache its per-foot floor-relative height before capture.
+        if len(self.feet):
+            self.ref_sole_z = self.foot_sole_z(self.motion.body_p, self.motion.body_R).detach()
+
+    def foot_sole_z(self, bp: torch.Tensor, bR: torch.Tensor) -> torch.Tensor:
+        """Smooth lowest sphere bottom per foot, unbiased when the sole is level."""
+        ankle_z = bp[..., self.feet, 2]
+        if self.sole_offsets is None:
+            return ankle_z - (self.cfg.ankle_clearance - self.cfg.sole_clearance)
+        rot_z = bR[..., self.feet, 2, :].unsqueeze(-2)
+        sphere_z = ankle_z.unsqueeze(-1) + (rot_z * self.sole_offsets).sum(-1) - self.sole_radii
+        tau = .003
+        return -tau * (torch.logsumexp(-sphere_z / tau, dim=-1) - math.log(4.))
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -162,13 +245,27 @@ class MDP:
 
     # ---------------- reward / termination ----------------
     def step_reward_limit(self, f):
-        """Per-frame score cap for simulator returns, excluding the imagination-only foot bonus."""
+        """Per-frame positive tracking cap, shared by reset sampling and both P2 branches."""
         c = self.cfg
-        limit = MAX_STEP_REWARD + (c.w_foot_pos * CONTROL_DT if len(self.feet) else 0.)
         if not self.motion.object_state:
-            return limit
+            return MAX_STEP_REWARD + (c.w_foot_pos * CONTROL_DT if len(self.feet) else 0.)
+        present = self.motion.scene(f)[..., 0].bool()
+        foot_weight = c.foot_weight(present) if len(self.feet) else 0.
         box_weight = c.w_box_pos + c.w_box_ori + c.w_box_linvel + c.w_box_angvel
-        return limit + CONTROL_DT * box_weight * self.motion.scene(f)[..., 0]
+        return MAX_STEP_REWARD + CONTROL_DT * foot_weight + CONTROL_DT * box_weight * present
+
+    def key_body_error(self, error, f):
+        """Maximum squared error with stride freedom in 02/04 and palm swing in 04."""
+        key = error.index_select(-2, self.term_bodies)
+        if not getattr(self, "sugar_termination", self.cfg.sugar_gait):
+            return key.square().sum(-1).amax(-1)
+        stage = self.motion.clip_stage[self.motion.clip_id[f]]
+        stride = ((stage == 1) | (stage == 3)).unsqueeze(-1) & self.term_legs
+        xy = torch.where(stride, 0., key[..., :2].square().sum(-1))
+        dz = key[..., 2]
+        error_sq = xy + torch.where(stride, _lift_error_sq(dz, self.cfg.leg_lift_free), dz.square())
+        free_palm = (stage == 3).unsqueeze(-1) & self.palm_term_mask
+        return torch.where(free_palm, error_sq * (4. / 9.), error_sq).amax(-1)
 
     def _aligned_body_positions(self, p, R, rp, rR, f):
         # Align the reference links to the simulated pelvis XY and relative yaw, retaining reference height.
@@ -177,34 +274,71 @@ class MDP:
         ref_pos = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), self.motion.body_p[f] - rp.unsqueeze(-2))
         return ref_pos, dR
 
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, kinematic_terms: bool = False):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, kinematic_terms: bool = False,
+               *, foot_contacts: torch.Tensor | None = None, stop_active=None):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
-        ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
-        origin below 4.5 cm) matched to the reference's contact state, plus low horizontal foot speed while
-        the reference foot is down. Evaluation keeps ``w_contact = 0``, i.e. the paper's reward."""
+        Joint16 training supplies destination foot contacts. Legacy imagination uses InstantTrack.
+        Offline tracking evaluation leaves both inputs at their defaults."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S[:6]
-        bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
+        collisions = m.object_state and (c.self_col_weight_h > 0 or c.self_col_weight_r > 0 or c.table_pen_weight > 0)
+        if collisions:
+            pos, rot, vel, omega = self.kin.forward(p, R, v, w, q, qd, all_bodies=True)
+            idx = self.kin.tracked_idx
+            bp, bR = pos[..., idx, :], rot[..., idx, :, :]
+            bv, bw = vel[..., idx, :], omega[..., idx, :]
+        else:
+            bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
         rp, rR = m.root_p[f], m.root_R[f]
         ref_bp, dR = self._aligned_body_positions(p, R, rp, rR, f)
         ref_bR = mm3(dR.unsqueeze(-3), m.body_R[f])
         position_error = ref_bp - bp
-        body_pos_sq = position_error.square().sum(-1)
-        e_pos = body_pos_sq.mean(-1)
+        train_gait = c.sugar_gait and w_contact > 0
+        if train_gait and foot_contacts is None:
+            raise ValueError("Joint16 gait rewards require destination foot contacts")
+        if c.sugar_gait:
+            stage = m.clip_stage[m.clip_id[f]]
+            present = m.scene(f)[..., 0].bool()
+            dz = position_error[..., 2]  # reference minus simulated height
+            # Keep the original SUGAR tracking score when contact rewards are disabled.
+            free_stage = stage < (4 if train_gait else 3)
+            if train_gait and stop_active is not None:
+                free_stage = free_stage & ~stop_active
+            leg_z = _lift_error_sq(dz, c.leg_lift_free if train_gait else .055)
+            free = free_stage.unsqueeze(-1) & self.leg_mask
+            body_pos_sq = position_error[..., :2].square().sum(-1) + torch.where(free, leg_z, dz.square())
+        else:
+            body_pos_sq = position_error.square().sum(-1)
+        foot_weight = c.w_foot_pos
         if c.w_foot_pos and len(self.feet):
             foot_error = position_error[..., self.feet, :]
             z_error = foot_error[..., 2]
             offset = getattr(m, "ref_foot_offset", None)
             if offset is not None:
                 z_error = z_error - offset[f]
-            foot_sq = foot_error[..., :2].square().sum(-1) + z_error.square()
+            foot_z_sq = z_error.square()
+            if train_gait:
+                # Apply the same margin after floor calibration for both tracking terms.
+                foot_z_sq = torch.where(free_stage.unsqueeze(-1), _lift_error_sq(z_error, c.leg_lift_free), foot_z_sq)
+            foot_sq = foot_error[..., :2].square().sum(-1) + foot_z_sq
             e_foot = foot_sq.mean(-1)
+            if c.sugar_gait:
+                foot_weight = c.foot_weight(present)
             if c.w_foot_pos > 0 and offset is not None:
-                reward_body_pos_sq = body_pos_sq.clone()
-                reward_body_pos_sq[..., self.feet] = foot_sq
-                e_pos = reward_body_pos_sq.mean(-1)
-        e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
+                # The calibrated floor belongs to the unboxed foot target only.
+                calibrated = torch.where(present[..., None], body_pos_sq[..., self.feet], foot_sq) if c.sugar_gait else foot_sq
+                body_pos_sq = body_pos_sq.clone()
+                body_pos_sq[..., self.feet] = calibrated
+        e_pos = body_pos_sq.mean(-1)
+        ori_sq = rot_angle_sq(ref_bR, bR)
+        if train_gait and c.ankle_ori_free > 0 and len(self.feet):
+            swing = (1. - foot_contacts.detach().clamp(0., 1.)) * free_stage.unsqueeze(-1)
+            ankle_sq = ori_sq[..., self.feet]
+            relaxed = torch.relu(torch.sqrt(ankle_sq + 1e-8) - c.ankle_ori_free).square()
+            ori_sq = ori_sq.clone()
+            ori_sq[..., self.feet] = torch.lerp(ankle_sq, relaxed, swing.to(ori_sq.dtype))
+        e_ori = ori_sq.mean(-1)
         e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
         e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
         e_rp = ((rp - p) ** 2).sum(-1)
@@ -219,11 +353,18 @@ class MDP:
             + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
         )
         if c.w_foot_pos and len(self.feet):
-            r_track = r_track + c.w_foot_pos * torch.exp(-e_foot / c.foot_pos_std**2)
+            r_track = r_track + foot_weight * torch.exp(-e_foot / c.foot_pos_std**2)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
-        if w_contact > 0:
+        if train_gait:
+            ref_sole_z = self.ref_sole_z[f] if self.ref_sole_z is not None else self.foot_sole_z(m.body_p[f], m.body_R[f])
+            slip, clear, phase = gait_terms(c, self.foot_sole_z(bp, bR), bv[..., self.feet, :2],
+                                            foot_contacts, m.ref_contact[f], stage, w_contact, stop_active,
+                                            ref_sole_z=ref_sole_z)
+            move = movement_gate(m.root_v[f][..., :2], m.root_w[f][..., 2])
+            r = r + (slip + phase + move * clear) * CONTROL_DT
+        elif w_contact > 0:
             fz, rz = bp[..., self.feet, 2], m.body_p[f][..., self.feet, 2]
             c_sim = torch.sigmoid((CONTACT_Z - fz) / 0.005)
             rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (--ref_contact_fix), else the fixed 4.5 cm
@@ -243,6 +384,25 @@ class MDP:
             }
             if kinematic_terms:
                 detail.update(body_style=body_style * CONTROL_DT, body_p=bp, body_v=bv)
+                if c.local_ref_reward:
+                    # Body style and foot positions already use pelvis XY and relative yaw.
+                    local_dR = safe_yaw_mat(mm3(R, rR.transpose(-1, -2)))
+                    e_lv_l = (mv3(local_dR.unsqueeze(-3), m.body_v[f]) - bv).square().sum(-1).mean(-1)
+                    e_av_l = (mv3(local_dR.unsqueeze(-3), m.body_w[f]) - bw).square().sum(-1).mean(-1)
+                    e_rp_l = (rp[..., 2] - p[..., 2]).square()
+                    e_ro_l = rot_angle_sq(mm3(local_dR, rR), R)
+                    local_track = (
+                        body_style
+                        + torch.exp(-e_lv_l / c.body_linvel_std**2)
+                        + torch.exp(-e_av_l / c.body_angvel_std**2)
+                        + .5 * torch.exp(-e_rp_l / c.root_pos_std**2)
+                        + .5 * torch.exp(-e_ro_l / c.root_ori_std**2)
+                    )
+                    if c.w_foot_pos and len(self.feet):
+                        local_track = local_track + foot_weight * torch.exp(-e_foot / c.foot_pos_std**2)
+                    detail["local_track"] = local_track * CONTROL_DT
+                if train_gait:
+                    detail.update(gait_slip=slip, gait_clear=clear, gait_phase=phase)
         if m.object_state:
             box_p, box_R, box_v, box_w = S[6:]
             ref_p, ref_R, ref_v, ref_w = m.box_state(f)
@@ -263,13 +423,42 @@ class MDP:
             r = torch.where(present, r + box_reward, r)
             if terms:
                 detail.update(
-                    e_key_body_pos=body_pos_sq.index_select(-1, self.term_bodies).amax(-1),
+                    e_key_body_pos=self.key_body_error(position_error, f),
                     box_track=torch.where(present, box_reward, 0.0),
                     e_box_pos=torch.where(present, e_bp, 0.0),
                     e_box_ori=torch.where(present, e_bR, 0.0),
                     e_box_linvel=torch.where(present, e_bv, 0.0),
                     e_box_angvel=torch.where(present, e_bw, 0.0),
                 )
+                if kinematic_terms and c.local_ref_reward:
+                    anchor_l = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+                    ref_bp_l = anchor_l + mv3(local_dR, ref_p - rp)
+                    e_bp_l = (box_p - ref_bp_l).square().sum(-1)
+                    e_bR_l = rot_angle_sq(box_R, mm3(local_dR, ref_R))
+                    e_bv_l = (box_v - mv3(local_dR, ref_v)).square().sum(-1)
+                    e_bw_l = (box_w - mv3(local_dR, ref_w)).square().sum(-1)
+                    local_box_track = (
+                        c.w_box_pos * torch.exp(-e_bp_l / c.box_pos_std**2)
+                        + c.w_box_ori * torch.exp(-e_bR_l / c.box_ori_std**2)
+                        + c.w_box_linvel * torch.exp(-e_bv_l / c.box_linvel_std**2)
+                        + c.w_box_angvel * torch.exp(-e_bw_l / c.box_angvel_std**2)
+                    )
+                    detail["local_box_track"] = torch.where(present, local_box_track * CONTROL_DT, 0.)
+            if collisions:
+                if c.self_col_weight_h > 0 or c.self_col_weight_r > 0:
+                    hard, soft = self.self_col_model.costs(pos, rot, m.ref_self_pen[f])
+                else:
+                    hard = soft = torch.zeros_like(r)
+                if c.table_pen_weight > 0:
+                    meta = m.table_meta[m.clip_id[f]]
+                    depth = self.table_sampler.penetration(pos, rot, meta)
+                    excess = (depth - m.ref_table_pen[f].clamp_min(.010)).relu()
+                    table = torch.where(present & meta.active.any(-1), (excess / .05).clamp_max(2.).square(), 0.)
+                else:
+                    table = torch.zeros_like(r)
+                r = r - (c.self_col_weight_h * hard + c.self_col_weight_r * soft + c.table_pen_weight * table) * CONTROL_DT
+                if terms:
+                    detail.update(self_col_h_cost=hard, self_col_r_cost=soft, table_pen_cost=table)
         return (r, detail) if terms else r
 
     def _carry_termination_errors(self, S, f, terms):
@@ -280,7 +469,7 @@ class MDP:
         rp, rR = m.root_p[f], m.root_R[f]
         bp = self.kin.forward(*S[:6])[0]
         ref_bp, _ = self._aligned_body_positions(p, R, rp, rR, f)
-        body_pos_sq = (ref_bp - bp).square().sum(-1).index_select(-1, self.term_bodies).amax(-1)
+        body_pos_sq = self.key_body_error(ref_bp - bp, f)
         box_pos_sq = (S[6] - m.box_pos[f]).square().sum(-1)
         return (p - rp).square().sum(-1), body_pos_sq, box_pos_sq, rot_angle_sq(S[7], m.box_rot[f])
 

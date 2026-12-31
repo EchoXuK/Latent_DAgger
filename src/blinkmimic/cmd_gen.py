@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from .rotations import causal_clip_yaw_mat, continuous_clip_yaw_mat, yaw_mat
+from g1_stand import HOLD_FRAMES
+
+from .motion import CONTROL_DT
+from .rotations import causal_clip_yaw_mat, continuous_clip_yaw_mat, mm3, yaw_mat
 
 if TYPE_CHECKING:
     from .motion import MotionLib
@@ -101,19 +104,42 @@ class CommandState:
                    _extract_continuous(cmd).clone())
 
 
+def zero_start_frames(motion):
+    """First zero command, or an unreachable frame for non-standing clips."""
+    names = getattr(motion, "names", ())
+    if not names:
+        return motion.clip_end + 1
+    zero = torch.tensor([name.startswith("05_zero_stand/") for name in names], device=motion.clip_start.device)
+    moving = torch.tensor([name.rsplit("/", 1)[-1].startswith(("C_", "D_")) for name in names],
+                          device=motion.clip_start.device)
+    cut = torch.where(moving, motion.clip_end + 1 - HOLD_FRAMES, motion.clip_start)
+    return torch.where(zero, cut.maximum(motion.clip_start), motion.clip_end + 1)
+
+
+def causal_yaw_rate_from_headings(causal_yaw: torch.Tensor, dt: float) -> torch.Tensor:
+    """Short-arc yaw rate for one clip, with no incoming transition at frame zero."""
+    dH = mm3(causal_yaw[1:], causal_yaw[:-1].transpose(-1, -2))
+    dpsi = torch.atan2(dH[:, 1, 0], dH[:, 0, 0])
+    rate = causal_yaw.new_zeros((len(causal_yaw), 1))
+    rate[1:, 0] = dpsi / dt
+    return rate
+
+
 class CommandLib:
     """Reference commands on the same device and global frame axis as the motion library."""
 
     @torch.no_grad()
     def __init__(self, motion: MotionLib, mode_ids: torch.Tensor, *, cmd_dim: int = 7,
-                 safe_yaw_cmd: bool = False, causal_yaw_cmd: bool = False):
+                 safe_yaw_cmd: bool = False, causal_yaw_cmd: bool = False, cmd_causal_align: bool = False):
         if cmd_dim not in (7, 10):
             raise ValueError(f"Unsupported cmd_dim={cmd_dim}; expected 7 or 10")
+        self.cmd_causal_align = bool(cmd_causal_align)
         self.cmd_dim = cmd_dim
         self.extended = cmd_dim == 10
         self._clip_id = motion.clip_id
         self._clip_start = motion.clip_start
         self._clip_end = motion.clip_end
+        self.zero_start = zero_start_frames(motion)
         self.device = motion.root_R.device
         if mode_ids.shape != (motion.num_frames,):
             raise ValueError("Expected one command mode per reference frame")
@@ -139,7 +165,7 @@ class CommandLib:
             self._hold_prob, self._quant_prob = 0.60, 0.20
             self._long_hold, self._short_hold = (15, 76), (15, 36)
 
-        if causal_yaw_cmd:
+        if causal_yaw_cmd or self.cmd_causal_align:
             if not hasattr(motion, "causal_yaw"):
                 clips = motion.root_R.split(motion.clip_len.tolist())
                 motion.causal_yaw = torch.cat([causal_clip_yaw_mat(clip) for clip in clips])
@@ -151,7 +177,12 @@ class CommandLib:
         else:
             heading = yaw_mat(motion.root_R)[..., :2, :2]
         local_xy = (heading * motion.root_v[:, :2, None]).sum(dim=-2)
-        local_velocity = torch.cat((local_xy, motion.root_w[:, 2:3]), dim=-1).cpu()
+        if self.cmd_causal_align:
+            yaw_rate = torch.cat([causal_yaw_rate_from_headings(clip, CONTROL_DT)
+                                  for clip in self.causal_yaw.split(motion.clip_len.tolist())])
+        else:
+            yaw_rate = motion.root_w[:, 2:3]
+        local_velocity = torch.cat((local_xy, yaw_rate), dim=-1).cpu()
         self._has_box = None
         if self.extended:
             if hasattr(motion, "root_p"):
@@ -180,16 +211,24 @@ class CommandLib:
         self._mode_starts = torch.cat((frames[:1], frames[1:][changed]))
         self.smooth_continuous = self.lookahead_continuous(frames, self._eval_window)
         self.smooth_vel = self.smooth_continuous[:, :3]
+        # Reproducible even when a sampled episode starts halfway through a stand.
+        self.stand_cmd = self.smooth_continuous[self.zero_start.minimum(self._clip_end)].clone()
+        self.stand_cmd[:, :3] = 0.
 
     def lookahead_continuous(self, f: torch.Tensor, window: int | torch.Tensor) -> torch.Tensor:
-        """Mean continuous reference channels over [f, f + window) within the clip."""
+        """Clip-bounded mean, trailing through f for causal commands and forward otherwise."""
         clip = self._clip_id[f]
-        stop = torch.minimum(f + window, self._clip_end[clip] + 1)
-        total = self._continuous_prefix[stop + clip] - self._continuous_prefix[f + clip]
-        return total / (stop - f).unsqueeze(-1)
+        if self.cmd_causal_align:
+            start = torch.maximum(f - window + 1, self._clip_start[clip])
+            stop = f + 1
+        else:
+            start = f
+            stop = torch.minimum(f + window, self._clip_end[clip] + 1)
+        total = self._continuous_prefix[stop + clip] - self._continuous_prefix[start + clip]
+        return total / (stop - start).unsqueeze(-1)
 
     def lookahead_velocity(self, f: torch.Tensor, window: int | torch.Tensor) -> torch.Tensor:
-        """Mean instantaneous heading-frame velocity over [f, f + window) within the clip."""
+        """Mean heading-frame velocity using the configured window direction."""
         return self.lookahead_continuous(f, window)[:, :3]
 
     def new_state(self, batch_size: int) -> CommandState:
@@ -235,6 +274,8 @@ class CommandLib:
             if self.extended and eval_hold:
                 raw = torch.cat((raw[:, :3], self.smooth_continuous[post_frame, 3:]), dim=-1)
             cont = self._apply_deadzone_and_mask(f, raw, raw)
+            clip = self._clip_id[f]
+            cont = torch.where((f >= self.zero_start[clip])[:, None], self.stand_cmd[clip], cont)
         mode = self._onehot[self.mode_id[f].long()]
         if self.extended:
             return torch.cat((cont[:, :3], mode, cont[:, 3:]), dim=-1)
@@ -264,15 +305,27 @@ class CommandLib:
         cont = torch.where(state.use_quantization[:, None], quantized, cont)
 
         current_mode = self.mode_id[f]
+        # Bypass both quantization and the previous hold on entry into a quiet command.
+        quiet = torch.zeros_like(reset)
+        if self.extended:
+            move = (current_mode == int(CommandMode.FREE_MOVE)) | (current_mode == int(CommandMode.CARRY_MOVE))
+            clean = self._apply_deadzone_and_mask(f, base, base)
+            stand = f >= self.zero_start[clip]
+            quiet = stand | (move & (clean[:, :3] == 0).all(-1))
+            clean = torch.where(stand[:, None], self.stand_cmd[clip], clean)
+            cont = torch.where(quiet[:, None], clean, cont)
+        elif self.cmd_causal_align:
+            quiet = f >= self.zero_start[clip]
+            cont = torch.where(quiet[:, None], self.stand_cmd[clip], cont)
         mode_changed = self.mode_id[previous.clamp_min(0)] != current_mode
-        refresh = reset | (state.use_hold & (mode_changed | (state.hold_left == 0)))
+        refresh = reset | quiet | (state.use_hold & (mode_changed | (state.hold_left == 0)))
         state.held_velocity.copy_(torch.where(refresh[:, None], cont, state.held_velocity))
         precision_mode = (current_mode == int(CommandMode.APPROACH_LIFT)) | (current_mode == int(CommandMode.LOWER_PLACE))
         long_hold = torch.randint(*self._long_hold, shape, device=self.device)
         short_hold = torch.randint(*self._short_hold, shape, device=self.device)
         hold_ticks = torch.where(precision_mode, short_hold, long_hold)
         remaining = torch.where(refresh, hold_ticks, state.hold_left)
-        state.hold_left.copy_(torch.where(state.use_hold, remaining - 1, 0))
+        state.hold_left.copy_(torch.where(state.use_hold & ~quiet, remaining - 1, 0))
         state.last_frame.copy_(f)
         return torch.where(state.use_hold[:, None], state.held_velocity, cont)
 

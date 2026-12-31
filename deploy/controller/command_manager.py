@@ -89,7 +89,10 @@ class CommandManager:
             target[i] += (1-2*sign)*(.03, .08, .02)[i]
             self.goal(np.clip(target, [.42, -.3, -.4], [.82, 1.5, .4]))
 
-    def step(self, depth, contacts):
+    def zero_requested(self):
+        return self.mode in (FREE_MOVE, CARRY_MOVE) and not self.request.any() and not self.velocity.any()
+
+    def step(self, depth, contacts, zero_lock=None):
         if depth.box_visible:
             self.roi[0] = depth.box_height
             self.roi_range[0] = depth.box_range
@@ -149,6 +152,9 @@ class CommandManager:
             v[:2] = 0
         if abs(v[2]) < .02:
             v[2] = 0
+        # A sub-deadzone correction must never enter the operator request or ramp.
+        if zero_lock is not None and zero_lock.locked and self.zero_requested():
+            v += zero_lock.correction
         self.age += 1
         self.pose = replay_quintic_pose(self.start, self.target, self.pose, self.age)
         return np.concatenate((v, np.eye(4)[self.mode], self.pose)).astype(np.float32)

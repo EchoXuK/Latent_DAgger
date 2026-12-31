@@ -4,15 +4,20 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .box_carry import BOX_FEATURE_DIM, STAGES, TABLE_HALF_SIZE, box_features
+from g1_stand import STATIC_ANCHOR
+
+from .table_geom import SLAB_HZ
+from .box_carry import BOX_FEATURE_DIM, STAGES, box_features
+from .carry_task import zero_move_command
 from .cmd_gen import mirror_cmd
 from .env import DECIMATION
 from .mdp import inv_dim, unflatten_state
 from .optim import masked_step, clean_rows, clean_state, StatsTransaction
+from .rotations import safe_yaw_mat
 from .networks import migrate_critic_v1_to_v2, WorldModel, contact_mode_id, joint_wrist_loss, route_dynamics_actions, run_mlp
 from .tri_latent import (
     BODY, DEPTH_GEOMETRY_METRICS, GOAL_DIM, P2_VARIANT, REL_ROOT_FRAMES, command_alignment, command_aux_loss,
-    depth_geometry_errors, depth_latent_cosine, masked_mean, p2_contact_options, privileged,
+    depth_geometry_errors, depth_latent_cosine, masked_mean, p2_contact_options, privileged, strip_rel_root, student_depth,
 )
 
 COMMAND_METRICS = ("cmd_loss", "latent_loss", "cosine", "action_rms", "cmd_aux_loss", "cmd_grad_norm")
@@ -275,6 +280,50 @@ def carry_state(flat):
     return unflatten_state(flat, object_state=True)
 
 
+def zero_imitation_mask(motion, frame, cmd):
+    """Broadcast the starting clip across time for rollouts, or match one command per replay row."""
+    clip = motion.clip_id[frame]
+    stand = (motion.clip_stage[clip] == 4) & ~motion.is_recovery_stage[clip]
+    return stand | zero_move_command(cmd)
+
+
+def static_dwell_mask(motion, frame, state, cmd):
+    """Use the measured velocity and the reference clock, never a history across episode resets."""
+    clip = motion.clip_id[frame]
+    zero = (motion.clip_stage[clip] == 4) & ~motion.is_recovery_stage[clip]
+    cut = motion.commands.zero_start[clip]
+    static = cut == motion.clip_start[clip]
+    wait = torch.where(static, STATIC_ANCHOR, torch.where(motion.scenes[clip, 0].bool(), 75, 60))
+    quiet = (state[:, 7:9].norm(dim=-1) < torch.where(static, .025, .03)) & (state[:, 12].abs() < .06)
+    return zero & (frame >= cut + wait) & quiet & (cmd[:, :3].abs() < 1e-4).all(-1)
+
+
+def zero_command_masks(state, cmd, student, active, stop_active=None):
+    """Actor-only start masks. Online stops have no valid walking teacher target."""
+    zero = zero_move_command(cmd)
+    if stop_active is not None:
+        zero = zero | stop_active
+    zero = zero & student & active
+    calm = zero & (state[2][:, :2].square().sum(-1) < .035**2) & (state[3][:, 2].abs() < .08)
+    return zero, calm
+
+
+def window_drift(start, predicted, calm, valid):
+    """Squared displacement from this imagination start, in time-major rollout order."""
+    mask = valid & calm.unsqueeze(0)
+    xy0 = start[0][:, :2].detach()
+    xy = predicted[0][:, :2].unflatten(0, valid.shape)
+    distance_sq = (xy - xy0).square().sum(-1)
+    # The trace/acos rotation metric clamps near identity. Use the signed short arc
+    # so that tiny yaw offsets remain differentiable and identical headings cost zero.
+    u = safe_yaw_mat(start[1].detach())[:, :2, 0]
+    v = safe_yaw_mat(predicted[1])[:, :2, 0].unflatten(0, valid.shape)
+    cross = u[:, 0] * v[..., 1] - u[:, 1] * v[..., 0]
+    dot = (u * v).sum(-1)
+    yaw = torch.atan2(torch.where(mask, cross, 0.), torch.where(mask, dot, 1.))
+    return torch.where(mask, distance_sq, 0.).flatten(), yaw.square().flatten()
+
+
 def scaled_latent_losses(prediction, targets, variance, valid, dims, importance=None):
     """One variance-scaled, masked rollout loss per modality, summed over time per start."""
     errors = torch.where(valid[..., None].bool(), prediction - targets, 0.).square().split(dims, -1)
@@ -318,6 +367,7 @@ def event_loss(head, hidden, targets, weighted, detach):
 class TriLatentUpdates:
     wm_lag_mode = "legacy"
     action_lag_slice = None
+    teacher_foot_contact = False
 
     def __init__(self, policy, world, decoders, failure, mdp, motion, normalize_xi, args, *, teacher=None, command_scale=None,
                  xi_layout=None):
@@ -351,6 +401,7 @@ class TriLatentUpdates:
         self.stage_counts = {key: torch.zeros(5, device=next(world.parameters()).device, dtype=torch.float64)
                              for key in ("reset_share", "frame_share", "wm_step_share", "actor_start_share")}
         self.event_params = tuple(decoders.contact_event_head.parameters()) if hasattr(decoders, "contact_event_head") else ()
+        self.teacher_foot_contact = (not self.model_b_alternating and getattr(args, "sugar_gait", False))
         self.teacher_wrist_contact = (teacher is None and policy.causal_carry and not self.model_b_alternating
                                       and getattr(world, "joint_wrist_contact", False)
                                       and (getattr(args, "teacher_streak_scale", 0.) > 0. or not self.detach_wrist_state
@@ -448,11 +499,13 @@ class TriLatentUpdates:
     def _direct_step(self, S, z, features, latest, previous, xi_n, scene, reference):
         raw = self.policy.command(features, latest)
         action = raw.clamp(-20, 20)
-        if getattr(self, "teacher_wrist_contact", False):
+        if self.teacher_foot_contact or getattr(self, "teacher_wrist_contact", False):
             state, logits = self.step_carry_dynamics(S, action, previous, xi_n, scene)
-            _, wrist_joint = self.world.contact_probabilities(logits)
+            contacts, wrist_joint = self.world.contact_probabilities(logits)
             with torch.no_grad():
                 next_z = self.world.step_depth(S, state, scene, z)
+            if self.teacher_foot_contact:
+                return state, action, next_z, raw.detach(), wrist_joint, contacts[..., :2]
             return state, action, next_z, raw.detach(), wrist_joint
         if self.policy.causal_carry:
             a_dyn, ap_dyn = self._dynamics_actions(action, previous, xi_n)
@@ -670,7 +723,7 @@ class TriLatentUpdates:
             weighted_pixels = (weight * pixels).sum() / weight.sum()
         pred = run_mlp(self.decoders.depth_box_head, z)
         errors, valid = depth_geometry_errors(
-            pred, box, visible, table_visible, pelvis_z, ankle_z, is_place, TABLE_HALF_SIZE[2],
+            pred, box, visible, table_visible, pelvis_z, ankle_z, is_place, SLAB_HZ,
         )
         geometry = masked_mean(errors, valid)
         weights = geometry.new_tensor((1., 1., .1, 1., 1.))
@@ -678,8 +731,27 @@ class TriLatentUpdates:
         depth_l1 = pixels.mean() if self.teacher is not None else weighted_pixels
         return depth_l1, (geometry * weights).sum()
 
+    def zero_command_symmetry_loss(self, body, z_depth, z_mirror_depth, cmd, alpha_d, zero_mask, calm_mask):
+        """Self-supervise paired students at t=0 with the same sensor age and depth gate."""
+        pi, mirror = self.policy, self.mirror
+        body = strip_rel_root(body)
+        history = torch.cat((body, mirror.carry_body(body)))
+        commands = torch.cat((cmd, mirror_cmd(cmd)))
+        depth = student_depth(torch.cat((z_depth, z_mirror_depth)), commands, torch.cat((alpha_d, alpha_d)))
+        latent = pi.encode_cmd(history, depth, commands)
+        # Keep the relative-root residual connected to the command encoder.
+        actor_body = pi.student_actor_body(history, latent, detach_latent=False)
+        rel, rel_m = actor_body[:, -REL_ROOT_FRAMES:, BODY:].chunk(2)
+        action, action_m = pi.actor_from_student_latent(actor_body, depth, latent).chunk(2)
+        action_err = (action_m - mirror.joints(action)).square().sum(-1)
+        rel_err = (rel_m - rel * mirror.rotation6).square().sum((-2, -1))
+        dwell_err = (rel - pi.rel_root_identity6).square().sum((-2, -1))
+        empty_mult = float(getattr(getattr(self, "args", None), "zero_cmd_empty_sym_mult", 1.))
+        weight = torch.where(cmd[:, 3] > .5, empty_mult, 1.)
+        return masked_mean(weight * (action_err + .5 * rel_err), zero_mask), masked_mean(weight * dwell_err, calm_mask)
+
     def _command_supervision(self, body, depth, cmd, priv, box, visible, contact, contact_valid, sample_mask=None,
-                             alpha_d=None, *, latent_scale=None, act_scale=None, geom_cmd=None):
+                             alpha_d=None, *, latent_scale=None, act_scale=None, geom_cmd=None, dwell=None):
         if sample_mask is not None:
             # Use fixed shapes for capture and keep invalid student inputs out of the teacher and its gradients.
             body, depth, cmd, priv, box = (
@@ -702,7 +774,15 @@ class TriLatentUpdates:
         if self.policy.predict_rel_root:
             target = body[:, -REL_ROOT_FRAMES:, BODY:]
             estimate = self.policy.student_relative_root(body, z_b.detach())
+            supervise_dwell = dwell is not None and self.args.zero_cmd_rel_weight > 0
+            if supervise_dwell:
+                target = torch.where(dwell[:, None, None], self.policy.rel_root_identity6, target)
             rel = reduce((estimate - target).square().mean((-2, -1)))
+            if supervise_dwell:
+                valid = dwell if sample_mask is None else dwell & sample_mask
+                residual = (estimate - self.policy.rel_root_identity6).square().mean((-2, -1))
+                # fit_cmd multiplies rel by two, including in the captured command graph.
+                rel = rel + .5 * self.args.zero_cmd_rel_weight * masked_mean(residual, valid)
         if latent_scale is not None:
             latent = latent * latent_scale
         if act_scale is not None:
@@ -765,7 +845,8 @@ class TriLatentUpdates:
         self.depth_cosine.copy_(depth_latent_cosine(z_b, z_a).mean())
 
     def fit_cmd(self, buffer, optimizer, params, *, teacher_only=False, prepared=False,
-                latent_scale=None, act_scale=None, unified=None):
+                latent_scale=None, act_scale=None, unified=None, specialize=False, zero_decouple=None):
+        apply_zero_decouple = specialize if zero_decouple is None else bool(zero_decouple)
         causal = self.policy.causal_carry
         with torch.no_grad():
             w = buffer.sample_commands(self.args.wm_batch, self.args.hist, teacher_only=teacher_only, prepared=prepared)
@@ -801,6 +882,13 @@ class TriLatentUpdates:
                     latent_scale = torch.where(loaded, wz, 1.)
                 if act_scale is None:
                     act_scale = torch.where(loaded, wa, 1.)
+            if apply_zero_decouple:
+                wz = getattr(self.args, "stage3_zero_fit_latent_scale", 1.)
+                wa = getattr(self.args, "stage3_zero_fit_act_scale", 1.)
+                if wz != 1. or wa != 1.:
+                    is_zero = zero_imitation_mask(self.motion, w["f"], w["cmd"])
+                    latent_scale = torch.where(is_zero, wz, 1.) * (1. if latent_scale is None else latent_scale)
+                    act_scale = torch.where(is_zero, wa, 1.) * (1. if act_scale is None else act_scale)
         alpha_d = w.get("depth_gate")
         extra = (alpha_d,) if alpha_d is not None else ()
         scales = {} if latent_scale is None and act_scale is None else dict(latent_scale=latent_scale, act_scale=act_scale)
@@ -808,6 +896,8 @@ class TriLatentUpdates:
             # Only table selection uses the imaged mode. The actor and contact labels stay current.
             scales["geom_cmd"] = w["cmd"].clone()
             scales["geom_cmd"][:, 4] = w["approach_img"]
+        if causal and getattr(self.args, "zero_cmd_rel_weight", 0.) and self.policy.predict_rel_root:
+            scales["dwell"] = static_dwell_mask(self.motion, w["f"], w["s"], w["cmd"])
         latent, cosine, action, auxiliary, rel = self.command_supervision(
             w["body"], cmd_depth, w["cmd"], priv, box, w["visible"] & box[:, 0].bool(), w["contact0"], w["ep_step"] > 0,
             sample_mask, *extra, **scales,

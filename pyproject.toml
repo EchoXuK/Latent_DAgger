@@ -48,3 +48,6 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
+
+[tool.uv.build-backend]
+module-name = ["blinkmimic", "g1_stand"]

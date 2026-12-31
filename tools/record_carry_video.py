@@ -153,6 +153,7 @@ def record(a):
     np.save(destination / "reference.npy", reference.cpu().numpy())
     np.savez(destination / "clips.npz", names=motion.names, stages=motion.stages,
              starts=motion.clip_start.cpu(), lengths=motion.clip_len.cpu(), scenes=motion.scenes.cpu(),
+             **motion.table_meta.arrays(),
              actor_iteration=actor_ck["iteration"], world_iteration=world_ck["iteration"], horizon=a.horizon)
 
 

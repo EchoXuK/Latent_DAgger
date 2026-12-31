@@ -12,6 +12,7 @@ import hashlib
 import math
 import random
 
+import mujoco
 import numpy as np
 import torch
 import mujoco_warp as mjwarp
@@ -70,6 +71,20 @@ DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
+SUPPORTS = ("table1", "table2", "table1_pedestal", "table2_pedestal")
+
+
+def _carry_contacts(spec):
+    for geom in spec.geoms:
+        if geom.type == mujoco.mjtGeom.mjGEOM_PLANE:
+            geom.contype, geom.conaffinity, geom.condim = 1, 102, 1
+    # Wrist capsules extend into the palm. Exclude both wrist bodies on every support.
+    for name in SUPPORTS:
+        for side in ("left", "right"):
+            for axis in ("yaw", "pitch"):
+                spec.add_exclude(bodyname1=f"robot/{side}_wrist_{axis}_link", bodyname2=f"{name}/table")
+
+
 def make_scene_cfg(robot: RobotSpec, num_envs: int, object_state: bool = False, clutter_count: int = 0) -> SceneCfg:
     entities = {"robot": robot.robot_cfg()}
     if object_state:
@@ -79,6 +94,7 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, object_state: bool = False, 
         env_spacing=0.0,
         terrain=TerrainEntityCfg(terrain_type="plane"),
         entities=entities,
+        spec_fn=_carry_contacts if object_state else None,
     )
 
 
@@ -259,8 +275,8 @@ class TrackingSim:
             self.box = self.scene["box"]
             self.box_geom = int(self.box.indexing.geom_ids[0])
             self.box_body = int(self.box.indexing.body_ids[0])
-            self.table_mocap = [self.scene[name].indexing.mocap_id for name in ("table1", "table2")]
-            self.table_geoms = [int(self.scene[name].indexing.geom_ids[0]) for name in ("table1", "table2")]
+            self.table_mocap = [self.scene[name].indexing.mocap_id for name in SUPPORTS]
+            self.table_geoms = [int(self.scene[name].indexing.geom_ids[0]) for name in SUPPORTS]
             # The randomizer already expands mass, CoM and friction for deployment.
             fields = ("geom_size", "geom_rbound", "geom_aabb")
             if self.randomizer.recompute != RecomputeLevel.set_const:
@@ -437,9 +453,21 @@ class TrackingSim:
                         model.geom_friction[env_ids, geom, 0] = friction[:, 0]
                     self.xi[env_ids, sl[key]] = friction
         model.body_inertia[env_ids, self.box_body] = (mass / 3) * (squared.sum(-1, keepdim=True) - squared)
-        tables = torch.where(present.unsqueeze(-1), scene[:, 4:].unflatten(-1, (2, 3)), self.table_park)
-        for i, mocap in enumerate(self.table_mocap):
-            self.sim.data.mocap_pos[env_ids, mocap] = tables[:, i] + origin
+        meta = self.motion.table_meta[self.motion.clip_id[frames]]
+        h = meta.yaw * .5
+        zero = torch.zeros_like(h)
+        quat = torch.stack((h.cos(), zero, zero, h.sin()), -1)
+        for part, (active, center, size) in enumerate(meta.parts()):
+            for k in range(2):
+                i = 2 * part + k
+                mocap, geom = self.table_mocap[i], self.table_geoms[i]
+                xyz = torch.where(active[:, k, None], center[:, k], self.table_park)
+                self.sim.data.mocap_pos[env_ids, mocap] = xyz + origin
+                self.sim.data.mocap_quat[env_ids, mocap] = quat[:, k]
+                extent = size[:, k]
+                model.geom_size[env_ids, geom] = extent
+                model.geom_rbound[env_ids, geom] = extent.norm(dim=-1)
+                model.geom_aabb[env_ids, geom] = torch.stack((torch.zeros_like(extent), extent), -2)
 
     def _reset_clutter(self, env_ids, frames, robot_pos, robot_rot, box_state):
         """Place all slots in parallel, rejecting intersections with the approach corridor."""
@@ -481,6 +509,11 @@ class TrackingSim:
         keep = (active < .65) & ((center - a).norm(dim=-1) >= r + .40)
         keep &= ~present | (((center - b).norm(dim=-1) >= r + box_r + .25)
                             & ((center - nearest).norm(dim=-1) >= r + box_r + .10))
+
+        tables = self.motion.table_meta[self.motion.clip_id[frames]]
+        gap = (center[:, :, None] - tables.center[:, None, :, :2]).norm(dim=-1)
+        minimum = r[..., None] + tables.slab_half[:, None, :, :2].norm(dim=-1) + .15
+        keep &= (~tables.active[:, None] | (gap >= minimum)).all(-1)
 
         half_yaw = (angle - .5) * torch.pi
         zero = torch.zeros_like(radius)
@@ -616,7 +649,7 @@ class TrackingSim:
         if self.carry_reset_noise is not None:
             scene = m.scene(frames)
             present = scene[:, :1].bool()
-            carry = self.carry_reset_noise(ref, scene)
+            carry = self.carry_reset_noise(ref, scene, m.table_meta[m.clip_id[frames]])
             p, R, v, w, q, qd = (torch.where(present.unsqueeze(-1) if x.ndim == 3 else present, x, no_box)
                                   for x, no_box in zip(carry[:6], (p, R, v, w, q, qd)))
             box_state = carry[6:]

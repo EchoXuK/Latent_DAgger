@@ -1,0 +1,442 @@
+Training schedule: iterations=8000, lr_decay_iters=8000, wm_only_iters=400, pi_lr_mult=3.0, pi_ema=0.995
+Warp 1.14.0 initialized:
+   CUDA Toolkit 12.9, Driver 13.0
+   Devices:
+     "cpu"      : "x86_64"
+     "cuda:0"   : "NVIDIA GeForce RTX 4090" (47 GiB, sm_89, mempool enabled)
+   Kernel cache:
+     /home/daji/.cache/warp/1.14.0
+Module blinkmimic.self_collision 6ff761e load on device 'cuda:0' took 4.71 ms  (cached)
+Module blinkmimic.table_geom ba19751 load on device 'cuda:0' took 0.72 ms  (cached)
+box_carry: 1062 clips, 314807 frames at 50 Hz
+Parameters {'policy': 10004109, 'world': 4401136, 'decoders': 1691348, 'critic': 368129, 'failure': 360705}
+Module mujoco_warp._src.smooth e597d07 load on device 'cuda:0' took 3.75 ms  (cached)
+Module _nxn_broadphase__locals__kernel_df6640ed df6640e load on device 'cuda:0' took 0.57 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_e6cad0b2 e6cad0b load on device 'cuda:0' took 2.34 ms  (cached)
+Module ccd_kernel_builder__locals__ccd_kernel_e6cad0b2 d6a13c9 load on device 'cuda:0' took 2.32 ms  (cached)
+Module _primitive_narrowphase__locals__primitive_narrowphase_bd42aa16 bd42aa1 load on device 'cuda:0' took 1.48 ms  (cached)
+Module mujoco_warp._src.constraint 880bd7f load on device 'cuda:0' took 0.46 ms  (cached)
+Module _friction_dof__locals__kernel_196c77d2 196c77d load on device 'cuda:0' took 0.65 ms  (cached)
+Module _limit_slide_hinge__locals__kernel_6e38514e 6e38514 load on device 'cuda:0' took 0.67 ms  (cached)
+Module _efc_contact_init__locals__kernel_6eab31b8 6eab31b load on device 'cuda:0' took 0.58 ms  (cached)
+Module _efc_contact_jac_sparse__locals__kernel_f9099d1d f9099d1 load on device 'cuda:0' took 0.55 ms  (cached)
+Module _efc_contact_update__locals__kernel_8aad7bfd 8aad7bf load on device 'cuda:0' took 0.59 ms  (cached)
+Module mujoco_warp._src.sensor 42e0a24 load on device 'cuda:0' took 2.71 ms  (cached)
+Module mujoco_warp._src.forward 687ddb7 load on device 'cuda:0' took 1.41 ms  (cached)
+Module mujoco_warp._src.passive 8ff6993 load on device 'cuda:0' took 1.79 ms  (cached)
+Module mujoco_warp._src.forward 2190340 load on device 'cuda:0' took 1.45 ms  (cached)
+Module _qfrc_smooth__locals__kernel_6eb3d958 6eb3d95 load on device 'cuda:0' took 0.44 ms  (cached)
+Module mujoco_warp._src.support d1e71d9 load on device 'cuda:0' took 0.48 ms  (cached)
+Module _small_cholesky_factorize_solve_block__locals__kernel_7d0ac3f1 38fc26c load on device 'cuda:0' took 0.51 ms  (cached)
+Module _tile_cholesky_factorize_solve_block__locals__kernel_beb64870 837cd89 load on device 'cuda:0' took 33.43 ms  (cached)
+Module _solve_init_dof__locals__kernel_c6f567bf c6f567b load on device 'cuda:0' took 0.52 ms  (cached)
+Module mujoco_warp._src.solver 245b5b3 load on device 'cuda:0' took 2.18 ms  (cached)
+Module _solve_init_jaref_kernel__locals__kernel_53ac0aab 53ac0aa load on device 'cuda:0' took 0.51 ms  (cached)
+Module mul_m_kernel__locals___mul_m_fd2186c4 fd2186c load on device 'cuda:0' took 0.46 ms  (cached)
+Module _update_constraint_efc__locals__kernel_4af8f110 4af8f11 load on device 'cuda:0' took 0.46 ms  (cached)
+Module _update_constraint_init_qfrc_constraint_sparse__locals__kernel_16efb537 16efb53 load on device 'cuda:0' took 0.42 ms  (cached)
+Module _update_gradient_zero_grad_dot__locals__kernel_cb780630 cb78063 load on device 'cuda:0' took 0.41 ms  (cached)
+Module _update_gradient_grad__locals__kernel_0cbf4927 0cbf492 load on device 'cuda:0' took 0.43 ms  (cached)
+Module _update_gradient_init_h_sparse__locals__kernel_8d599502 8d59950 load on device 'cuda:0' took 0.44 ms  (cached)
+Module _JTDAJ_sparse__locals__kernel_6fe61e97 6fe61e9 load on device 'cuda:0' took 0.48 ms  (cached)
+Module _JTDAJ_sparse__locals__kernel_6fe61e97 4406f08 load on device 'cuda:0' took 0.45 ms  (cached)
+Module _update_gradient_cholesky_blocked__locals__kernel_e534c0de d75ad0a load on device 'cuda:0' took 105.20 ms  (cached)
+Module _linesearch_jv_fused_kernel__locals__kernel_058f017e 058f017 load on device 'cuda:0' took 0.63 ms  (cached)
+Module _linesearch_iterative_kernel__locals__kernel_ed37dd76 64d7317 load on device 'cuda:0' took 0.87 ms  (cached)
+Module _update_constraint_efc__locals__kernel_e30beb1f e30beb1 load on device 'cuda:0' took 0.60 ms  (cached)
+Module _update_gradient_zero_grad_dot__locals__kernel_f708ee5f f708ee5 load on device 'cuda:0' took 0.47 ms  (cached)
+Module _update_gradient_grad__locals__kernel_cb93df65 cb93df6 load on device 'cuda:0' took 0.60 ms  (cached)
+Module _update_gradient_h_incremental_sparse__locals__kernel_abf1f59a abf1f59 load on device 'cuda:0' took 0.45 ms  (cached)
+Module _update_gradient_cholesky_blocked_skip_unchanged__locals__kernel_8ca425db 620e65c load on device 'cuda:0' took 119.22 ms  (cached)
+Module mujoco_warp._src.derivative e770e28 load on device 'cuda:0' took 1.26 ms  (cached)
+Module _next_time_builder__locals___next_time_95ad6d7a 95ad6d7 load on device 'cuda:0' took 0.53 ms  (cached)
+Module reset_data__locals__reset_xfrc_applied_03030511 0303051 load on device 'cuda:0' took 1.26 ms  (cached)
+Module reset_data__locals__reset_M_631075dd 631075d load on device 'cuda:0' took 0.44 ms  (cached)
+Module reset_data__locals__reset_mocap_6513201c 6513201 load on device 'cuda:0' took 0.41 ms  (cached)
+Module reset_data__locals__reset_contact_5c08f689 5c08f68 load on device 'cuda:0' took 0.40 ms  (cached)
+Module reset_data__locals__reset_sleep_50b990da 50b990d load on device 'cuda:0' took 0.39 ms  (cached)
+Module reset_data__locals__reset_nworld_69a10925 69a1092 load on device 'cuda:0' took 0.48 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 711f54c load on device 'cuda:0' took 0.60 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 5306b3e load on device 'cuda:0' took 0.47 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 7489299 load on device 'cuda:0' took 0.61 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 09af6de load on device 'cuda:0' took 0.55 ms  (cached)
+Module repeat_array_kernel_4f67a4c3 48c0e30 load on device 'cuda:0' took 0.50 ms  (cached)
+Module _nxn_broadphase__locals__kernel_1804b74c 1804b74 load on device 'cuda:0' took 0.68 ms  (cached)
+Module mujoco_warp._src.io 19274fb load on device 'cuda:0' took 1.86 ms  (cached)
+Module _small_cholesky_factorize_block__locals__kernel_0e62bbce c05d137 load on device 'cuda:0' took 0.57 ms  (cached)
+Module _tile_cholesky_factorize_block__locals__kernel_1a8ac315 67a96c9 load on device 'cuda:0' took 30.44 ms  (cached)
+Module _small_cholesky_solve_block__locals__kernel_e9f8217b d60be33 load on device 'cuda:0' took 0.60 ms  (cached)
+Module _tile_cholesky_solve_block__locals__kernel_be7133b6 6b45561 load on device 'cuda:0' took 28.42 ms  (cached)
+Module mujoco_warp._src.render_util ff4fe80 load on device 'cuda:0' took 0.68 ms  (cached)
+Module mujoco_warp._src.bvh d9cfd91 load on device 'cuda:0' took 1.21 ms  (cached)
+Module _nxn_broadphase__locals__kernel_1fb6da64 1fb6da6 load on device 'cuda:0' took 0.67 ms  (cached)
+--eprobe: 128 probe worlds (tiles of 150 frames)
+Module blinkmimic.carry_camera 8aa5b5e load on device 'cuda:0' took 0.87 ms  (cached)
+cuda_graph: captured wm_update in 0.3 s, 12.3 GB reserved
+collision means: self_col_h 0.0003747564, self_col_r 0.000815997, table_pen 0.001095055
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 31544, contacts 26573, capacity 2097152
+it 100 | 0.014 h | wm 2.6584 e8 5.6941 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.563 ep_len 14.8 ep_ret 0.524 term 0.91 | 2.00 it/s
+collision means: self_col_h 0.0004565693, self_col_r 0.00082415, table_pen 0.001118083
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 31544, contacts 26573, capacity 2097152
+it 200 | 0.024 h | wm 1.3673 e8 2.4614 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.554 ep_len 15.5 ep_ret 0.519 term 0.92 | 2.72 it/s
+collision means: self_col_h 0.0005278354, self_col_r 0.0008507595, table_pen 0.001079349
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 31544, contacts 26573, capacity 2097152
+it 300 | 0.034 h | wm 1.1683 e8 2.0756 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.551 ep_len 15.4 ep_ret 0.518 term 0.92 | 2.78 it/s
+policy updates start at iteration 400
+collision means: self_col_h 0.0004590803, self_col_r 0.0008756844, table_pen 0.0009318589
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 31544, contacts 26573, capacity 2097152
+it 400 | 0.044 h | wm 1.0607 e8 1.8788 | pi 0.000 v 0.0000 imag_r 0.000 surv 0.000 | sim_r 0.551 ep_len 15.2 ep_ret 0.514 term 0.92 | 2.79 it/s
+Module _nxn_broadphase__locals__kernel_bfeaf2de bfeaf2d load on device 'cuda:0' took 0.92 ms  (cached)
+Module _nxn_broadphase__locals__kernel_eea5452c eea5452 load on device 'cuda:0' took 0.82 ms  (cached)
+teacher full probe | {'iteration': 400, 'success': 0.0, 'rollouts': 1062, 'physical_success': 0.002824858757062147, 'nonfinite_failed': 0, 'seconds': 31.303996596951038, 'wm_loss': 1.5636855293810368, 'wm_err8': 3.0274848490953445, 'v_loss': None, 'ep_ret_norm': 0.5199062881469727, 'survival': 0.07843403895260115} | best_teacher=updated
+cuda_graph: captured actor_update in 1.0 s, 17.6 GB reserved
+cuda_graph: captured critic_update in 0.1 s, 19.8 GB reserved
+collision means: self_col_h 0.01505481, self_col_r 0.0006244677, table_pen 0.001440866
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 36915, contacts 29165, capacity 2097152
+it 500 | 0.072 h | wm 1.3016 e8 2.4537 | pi -1.156 v 0.0423 imag_r 0.213 surv 0.183 | sim_r 0.511 ep_len 19.8 ep_ret 0.489 term 0.91 | 0.98 it/s
+collision means: self_col_h 0.007021352, self_col_r 0.0004998794, table_pen 0.0006889532
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 41182, contacts 30856, capacity 2097152
+it 600 | 0.088 h | wm 2.0628 e8 3.8918 | pi -2.040 v 0.0821 imag_r 0.289 surv 0.378 | sim_r 0.493 ep_len 30.5 ep_ret 0.452 term 0.89 | 1.78 it/s
+collision means: self_col_h 0.003664735, self_col_r 0.0002401981, table_pen 0.0002981374
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 41737, contacts 32659, capacity 2097152
+it 700 | 0.101 h | wm 2.3426 e8 3.9062 | pi -3.477 v 0.1650 imag_r 0.362 surv 0.554 | sim_r 0.550 ep_len 55.9 ep_ret 0.497 term 0.79 | 2.14 it/s
+collision means: self_col_h 0.002580697, self_col_r 0.0002907633, table_pen 0.0002809958
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 43797, contacts 34702, capacity 2097152
+it 800 | 0.114 h | wm 2.1680 e8 3.2374 | pi -5.137 v 0.2031 imag_r 0.454 surv 0.665 | sim_r 0.601 ep_len 85.3 ep_ret 0.531 term 0.65 | 2.16 it/s
+collision means: self_col_h 0.00188988, self_col_r 0.000261031, table_pen 0.0002096114
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 43939, contacts 35766, capacity 2097152
+it 900 | 0.127 h | wm 1.6965 e8 2.3465 | pi -6.668 v 0.1798 imag_r 0.544 surv 0.753 | sim_r 0.645 ep_len 116.2 ep_ret 0.568 term 0.54 | 2.14 it/s
+collision means: self_col_h 0.001019938, self_col_r 0.0001689756, table_pen 0.0001569669
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45361, contacts 38395, capacity 2097152
+it 1000 | 0.140 h | wm 1.4068 e8 1.8633 | pi -7.839 v 0.1525 imag_r 0.616 surv 0.815 | sim_r 0.697 ep_len 128.6 ep_ret 0.605 term 0.39 | 2.15 it/s
+--eprobe it 1000: lead 42 | 26/128 failures [('01_approach_lift/carry_box_18-30-30_405_5870987_000_01_000', 242), ('01_approach_lift/carry_box_20-20-30_292_5811381_000_01_000', 203), ('01_approach_lift/carry_box_20-30-29_296_5812428_000_01_000', 296), ('01_approach_lift/carry_box_20-35-30_304_5812906_000_01_000', 168), ('02_carry_move/carry_box_18-35-22_197_5791428_003_02_000', 74), ('02_carry_move/carry_box_20-25-30_259_5806605_001_02_000', 146), ('02_carry_move/carry_box_25-17-15_198_5791566_001_02_000', 63), ('02_carry_move/carry_box_25-30-18_188_5785721_000_02_000', 297)] | 68.4 s
+collision means: self_col_h 0.0009252734, self_col_r 8.670162e-05, table_pen 0.0001117638
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1100 | 0.173 h | wm 1.1060 e8 1.4237 | pi -9.197 v 0.0951 imag_r 0.683 surv 0.856 | sim_r 0.741 ep_len 179.8 ep_ret 0.649 term 0.25 | 0.84 it/s
+collision means: self_col_h 0.0009144262, self_col_r 8.197988e-05, table_pen 9.841803e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1200 | 0.187 h | wm 0.8998 e8 1.1180 | pi -9.988 v 0.0833 imag_r 0.717 surv 0.876 | sim_r 0.744 ep_len 201.3 ep_ret 0.670 term 0.26 | 2.06 it/s
+--eprobe it 1250: lead 63 | 8/128 failures [('01_approach_lift/carry_box_18-30-30_405_5870987_002_01_000', 247), ('01_approach_lift/carry_box_20-20-20_277_5808363_000_01_000', 131), ('01_approach_lift/carry_box_20-20-20_396_5870021_000_01_000', 281), ('04_locomotion/C11_-_run_turn_left_90_stageii', 21), ('04_locomotion/C12_-_run_turn_left_45_stageii', 32), ('04_locomotion/C15_-_run_turn_right_45_stageii', 103), ('04_locomotion/C1_-_stand_to_run_stageii', 145), ('04_locomotion/C6_-_stand_to_run_backwards_stageii', 216)] | 3.9 s
+collision means: self_col_h 0.0009175266, self_col_r 0.0001018436, table_pen 5.954019e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1300 | 0.201 h | wm 0.7846 e8 0.9784 | pi -10.241 v 0.0570 imag_r 0.737 surv 0.888 | sim_r 0.755 ep_len 213.2 ep_ret 0.685 term 0.20 | 1.94 it/s
+collision means: self_col_h 0.0006104777, self_col_r 7.775653e-05, table_pen 6.626917e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+--lr_decay_ret: deadline --lr_decay_by 1400 at it 1400: policy LR x3.0 -> x1 over 300 its
+it 1400 | 0.214 h | wm 0.7624 e8 0.9521 | pi -10.448 v 0.0545 imag_r 0.743 surv 0.893 | sim_r 0.759 ep_len 197.0 ep_ret 0.697 term 0.23 | 2.10 it/s
+collision means: self_col_h 0.0009455929, self_col_r 7.725818e-05, table_pen 8.900143e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1500 | 0.227 h | wm 0.7675 e8 0.9838 | pi -10.497 v 0.0513 imag_r 0.748 surv 0.896 | sim_r 0.765 ep_len 191.0 ep_ret 0.701 term 0.25 | 2.10 it/s
+teacher full probe | {'iteration': 1500, 'success': 0.9463276836158192, 'rollouts': 1062, 'physical_success': 0.699623352165725, 'nonfinite_failed': 0, 'seconds': 140.02976809698157, 'wm_loss': 0.8640603269338608, 'wm_err8': 1.0911757488250733, 'v_loss': 0.0682351781874895, 'ep_ret_norm': 0.680610096359253, 'survival': 0.7613884555382215} | best_teacher=updated
+--eprobe it 1500: lead 64 | 7/128 failures [('01_approach_lift/carry_box_20-20-20_167_5733595_000_01_000', 219), ('04_locomotion/B23_-__side_step_right_stageii', 102), ('04_locomotion/C14_-_run_turn_right_90_stageii', 89), ('04_locomotion/C16_-_run_turn_right_135_stageii', 82), ('04_locomotion/C16_-_run_turn_right_135_stageii', 121), ('04_locomotion/C1_-_stand_to_run_stageii', 147), ('04_locomotion/C5_-_walk_to_run_stageii', 130)] | 4.1 s
+collision means: self_col_h 0.0006818119, self_col_r 9.355698e-05, table_pen 6.413813e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1600 | 0.283 h | wm 0.7514 e8 0.9592 | pi -10.586 v 0.0492 imag_r 0.757 surv 0.898 | sim_r 0.781 ep_len 194.2 ep_ret 0.720 term 0.19 | 0.50 it/s
+collision means: self_col_h 0.0004945315, self_col_r 6.931338e-05, table_pen 5.226001e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1700 | 0.296 h | wm 0.7166 e8 0.9161 | pi -10.558 v 0.0480 imag_r 0.763 surv 0.897 | sim_r 0.780 ep_len 196.8 ep_ret 0.722 term 0.21 | 2.11 it/s
+--eprobe it 1750: lead 32 | 3/128 failures [('03_lower_place/carry_box_20-30-29_400_5870534_003_03_000', 148), ('04_locomotion/C15_-_run_turn_right_45_stageii', 86), ('04_locomotion/C17_-_run_change_direction_stageii', 58)] | 3.3 s
+collision means: self_col_h 0.0006326036, self_col_r 6.541587e-05, table_pen 0.0001116896
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1800 | 0.310 h | wm 0.6723 e8 0.8374 | pi -10.641 v 0.0426 imag_r 0.769 surv 0.899 | sim_r 0.792 ep_len 194.6 ep_ret 0.740 term 0.17 | 1.96 it/s
+collision means: self_col_h 0.0004242938, self_col_r 0.0001003472, table_pen 6.264736e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 1900 | 0.323 h | wm 0.6439 e8 0.7907 | pi -10.657 v 0.0444 imag_r 0.774 surv 0.901 | sim_r 0.792 ep_len 191.3 ep_ret 0.737 term 0.17 | 2.13 it/s
+collision means: self_col_h 0.0004827475, self_col_r 7.444309e-05, table_pen 8.061776e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2000 | 0.338 h | wm 0.6192 e8 0.7597 | pi -10.761 v 0.0404 imag_r 0.780 surv 0.905 | sim_r 0.797 ep_len 196.0 ep_ret 0.743 term 0.17 | 1.85 it/s
+--eprobe it 2000: lead 60 | 5/128 failures [('04_locomotion/C13_-_run_turn_left_135_stageii', 90), ('04_locomotion/C13_-_run_turn_left_135_stageii', 141), ('04_locomotion/C5_-_walk_to_run_stageii', 133), ('04_locomotion/C8_-_run_backwards_to_stand_stageii', 58), ('04_locomotion/C9_-_run_backwards_turn_run_forward_stageii', 130)] | 4.2 s
+collision means: self_col_h 0.0005499294, self_col_r 6.152938e-05, table_pen 5.846128e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2100 | 0.353 h | wm 0.6058 e8 0.7438 | pi -10.799 v 0.0400 imag_r 0.781 surv 0.906 | sim_r 0.795 ep_len 191.4 ep_ret 0.742 term 0.18 | 1.93 it/s
+collision means: self_col_h 0.0004119269, self_col_r 7.720494e-05, table_pen 5.044963e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2200 | 0.366 h | wm 0.5964 e8 0.7379 | pi -10.798 v 0.0418 imag_r 0.785 surv 0.907 | sim_r 0.803 ep_len 191.2 ep_ret 0.749 term 0.15 | 2.11 it/s
+--eprobe it 2250: lead 75 | 5/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 19), ('04_locomotion/C12_-_run_turn_left_45_stageii', 79), ('04_locomotion/C15_-_run_turn_right_45_stageii', 123), ('04_locomotion/C3_-_run_stageii', 79), ('04_locomotion/C6_-_stand_to_run_backwards_stageii', 224)] | 4.1 s
+collision means: self_col_h 0.0004744137, self_col_r 6.291836e-05, table_pen 6.289276e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2300 | 0.380 h | wm 0.5876 e8 0.7274 | pi -10.867 v 0.0425 imag_r 0.787 surv 0.908 | sim_r 0.805 ep_len 190.6 ep_ret 0.753 term 0.14 | 1.92 it/s
+collision means: self_col_h 0.0004280967, self_col_r 8.76969e-05, table_pen 8.35029e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2400 | 0.394 h | wm 0.5758 e8 0.7121 | pi -10.947 v 0.0411 imag_r 0.794 surv 0.909 | sim_r 0.813 ep_len 190.1 ep_ret 0.760 term 0.15 | 2.09 it/s
+collision means: self_col_h 0.0005063573, self_col_r 6.848814e-05, table_pen 0.0001286783
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2500 | 0.407 h | wm 0.5854 e8 0.7332 | pi -10.927 v 0.0382 imag_r 0.793 surv 0.910 | sim_r 0.807 ep_len 188.1 ep_ret 0.758 term 0.16 | 2.09 it/s
+teacher full probe | {'iteration': 2500, 'success': 0.9811676082862524, 'rollouts': 1062, 'physical_success': 0.7372881355932204, 'nonfinite_failed': 0, 'seconds': 139.9680892599281, 'wm_loss': 0.5901917256116868, 'wm_err8': 0.7308708930015564, 'v_loss': 0.040712947484105824, 'ep_ret_norm': 0.7520971228599548, 'survival': 0.8435429244588426} | best_teacher=updated
+--eprobe it 2500: lead 73 | 3/128 failures [('01_approach_lift/carry_box_24-25-30_227_5797485_004_01_000', 7), ('04_locomotion/C14_-_run_turn_right_90_stageii', 115), ('04_locomotion/C16_-_run_turn_right_135_stageii', 136)] | 4.1 s
+collision means: self_col_h 0.0005111867, self_col_r 6.015784e-05, table_pen 0.0001223515
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2600 | 0.462 h | wm 0.5797 e8 0.7261 | pi -11.019 v 0.0395 imag_r 0.796 surv 0.911 | sim_r 0.807 ep_len 180.9 ep_ret 0.751 term 0.14 | 0.50 it/s
+collision means: self_col_h 0.0005688666, self_col_r 7.963752e-05, table_pen 5.851787e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2700 | 0.476 h | wm 0.5812 e8 0.7271 | pi -11.161 v 0.0388 imag_r 0.796 surv 0.912 | sim_r 0.813 ep_len 186.3 ep_ret 0.758 term 0.14 | 2.10 it/s
+--eprobe it 2750: lead 61 | 1/128 failures [('04_locomotion/C17_-_run_change_direction_stageii', 77)] | 3.7 s
+collision means: self_col_h 0.0003962754, self_col_r 7.914088e-05, table_pen 5.653753e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2800 | 0.490 h | wm 0.5768 e8 0.7203 | pi -11.310 v 0.0383 imag_r 0.800 surv 0.914 | sim_r 0.819 ep_len 182.0 ep_ret 0.764 term 0.12 | 1.96 it/s
+collision means: self_col_h 0.0004255493, self_col_r 9.978884e-05, table_pen 4.442077e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 2900 | 0.504 h | wm 0.5608 e8 0.6925 | pi -11.281 v 0.0376 imag_r 0.805 surv 0.914 | sim_r 0.819 ep_len 180.1 ep_ret 0.765 term 0.13 | 1.90 it/s
+collision means: self_col_h 0.0005190371, self_col_r 7.440308e-05, table_pen 0.0001030321
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3000 | 0.518 h | wm 0.5608 e8 0.6943 | pi -11.242 v 0.0386 imag_r 0.803 surv 0.915 | sim_r 0.816 ep_len 170.3 ep_ret 0.758 term 0.14 | 2.11 it/s
+--eprobe it 3000: lead 50 | 3/128 failures [('04_locomotion/C13_-_run_turn_left_135_stageii', 94), ('04_locomotion/C8_-_run_backwards_to_stand_stageii', 128), ('04_locomotion/C9_-_run_backwards_turn_run_forward_stageii', 35)] | 3.5 s
+collision means: self_col_h 0.0003664934, self_col_r 6.20666e-05, table_pen 3.451159e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3100 | 0.532 h | wm 0.5614 e8 0.6909 | pi -11.315 v 0.0376 imag_r 0.803 surv 0.915 | sim_r 0.820 ep_len 183.3 ep_ret 0.765 term 0.11 | 1.95 it/s
+collision means: self_col_h 0.000426149, self_col_r 8.05519e-05, table_pen 4.643936e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3200 | 0.545 h | wm 0.5624 e8 0.6926 | pi -11.344 v 0.0388 imag_r 0.807 surv 0.917 | sim_r 0.822 ep_len 179.3 ep_ret 0.772 term 0.11 | 2.10 it/s
+--eprobe it 3250: lead 71 | 2/128 failures [('01_approach_lift/carry_box_20-20-20_168_5783633_000_01_000', 95), ('04_locomotion/C11_-_run_turn_left_90_stageii', 20)] | 4.3 s
+collision means: self_col_h 0.0004972627, self_col_r 7.395066e-05, table_pen 2.392648e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3300 | 0.560 h | wm 0.5466 e8 0.6673 | pi -11.266 v 0.0398 imag_r 0.807 surv 0.917 | sim_r 0.823 ep_len 183.7 ep_ret 0.772 term 0.09 | 1.92 it/s
+collision means: self_col_h 0.000411964, self_col_r 7.628752e-05, table_pen 3.042362e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3400 | 0.573 h | wm 0.5393 e8 0.6615 | pi -11.346 v 0.0406 imag_r 0.813 surv 0.918 | sim_r 0.823 ep_len 178.1 ep_ret 0.777 term 0.11 | 2.11 it/s
+collision means: self_col_h 0.0005881198, self_col_r 7.202274e-05, table_pen 3.672519e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3500 | 0.588 h | wm 0.5443 e8 0.6742 | pi -11.385 v 0.0400 imag_r 0.811 surv 0.918 | sim_r 0.824 ep_len 179.1 ep_ret 0.771 term 0.10 | 1.83 it/s
+teacher full probe | {'iteration': 3500, 'success': 0.9868173258003766, 'rollouts': 1062, 'physical_success': 0.7278719397363466, 'nonfinite_failed': 0, 'seconds': 138.05308053316548, 'wm_loss': 0.5507984917163848, 'wm_err8': 0.6773155936002732, 'v_loss': 0.039367904726415874, 'ep_ret_norm': 0.7714241758346557, 'survival': 0.8949791091282487} | best_teacher=kept
+--eprobe it 3500: lead 50 | 1/128 failures [('01_approach_lift/carry_box_20-30-35_319_5813788_002_01_000', 7)] | 3.7 s
+collision means: self_col_h 0.0004642626, self_col_r 6.542152e-05, table_pen 0.0001031906
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3600 | 0.643 h | wm 0.5459 e8 0.6747 | pi -11.428 v 0.0406 imag_r 0.813 surv 0.919 | sim_r 0.826 ep_len 177.5 ep_ret 0.771 term 0.11 | 0.51 it/s
+collision means: self_col_h 0.0005695537, self_col_r 8.667723e-05, table_pen 0.0001342479
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3700 | 0.656 h | wm 0.5324 e8 0.6589 | pi -11.463 v 0.0392 imag_r 0.814 surv 0.920 | sim_r 0.826 ep_len 188.4 ep_ret 0.773 term 0.10 | 2.10 it/s
+--eprobe it 3750: lead 58 | 0/128 failures [] | 3.7 s
+collision means: self_col_h 0.0005010843, self_col_r 7.078827e-05, table_pen 5.076649e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3800 | 0.672 h | wm 0.5330 e8 0.6565 | pi -11.465 v 0.0388 imag_r 0.815 surv 0.920 | sim_r 0.828 ep_len 178.7 ep_ret 0.775 term 0.10 | 1.79 it/s
+collision means: self_col_h 0.0005400995, self_col_r 8.471243e-05, table_pen 8.787102e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 3900 | 0.685 h | wm 0.5437 e8 0.6763 | pi -11.548 v 0.0396 imag_r 0.815 surv 0.921 | sim_r 0.826 ep_len 182.7 ep_ret 0.781 term 0.09 | 2.08 it/s
+collision means: self_col_h 0.0003962404, self_col_r 7.82681e-05, table_pen 9.392567e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4000 | 0.698 h | wm 0.5560 e8 0.6900 | pi -11.582 v 0.0436 imag_r 0.816 surv 0.922 | sim_r 0.827 ep_len 178.6 ep_ret 0.776 term 0.10 | 2.09 it/s
+teacher full probe | {'iteration': 4000, 'success': 0.9905838041431262, 'rollouts': 1062, 'physical_success': 0.7297551789077212, 'nonfinite_failed': 0, 'seconds': 137.48724452406168, 'wm_loss': 0.5422037081122398, 'wm_err8': 0.6712699331045151, 'v_loss': 0.040364209152758124, 'ep_ret_norm': 0.7751751224517822, 'survival': 0.9004798664719382} | best_teacher=kept
+--eprobe it 4000: lead 61 | 1/128 failures [('04_locomotion/C9_-_run_backwards_turn_run_forward_stageii', 28)] | 4.0 s
+collision means: self_col_h 0.0004934573, self_col_r 7.674195e-05, table_pen 4.216965e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4100 | 0.753 h | wm 0.5521 e8 0.6815 | pi -11.631 v 0.0502 imag_r 0.816 surv 0.922 | sim_r 0.828 ep_len 177.9 ep_ret 0.776 term 0.10 | 0.51 it/s
+collision means: self_col_h 0.0003899325, self_col_r 0.0001111528, table_pen 5.494169e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4200 | 0.766 h | wm 0.5489 e8 0.6741 | pi -11.598 v 0.0601 imag_r 0.814 surv 0.922 | sim_r 0.824 ep_len 175.5 ep_ret 0.779 term 0.10 | 2.11 it/s
+--eprobe it 4250: lead 69 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 22)] | 3.7 s
+collision means: self_col_h 0.0005308676, self_col_r 9.581054e-05, table_pen 9.0126e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4300 | 0.780 h | wm 0.5541 e8 0.6775 | pi -11.591 v 0.0571 imag_r 0.814 surv 0.922 | sim_r 0.827 ep_len 173.5 ep_ret 0.772 term 0.09 | 1.97 it/s
+collision means: self_col_h 0.0005178633, self_col_r 9.514941e-05, table_pen 0.0001158931
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4400 | 0.793 h | wm 0.5568 e8 0.6861 | pi -11.617 v 0.0512 imag_r 0.814 surv 0.923 | sim_r 0.827 ep_len 179.1 ep_ret 0.777 term 0.09 | 2.11 it/s
+collision means: self_col_h 0.000460238, self_col_r 0.0001182796, table_pen 8.396754e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4500 | 0.807 h | wm 0.5556 e8 0.6806 | pi -11.608 v 0.0495 imag_r 0.815 surv 0.923 | sim_r 0.827 ep_len 179.4 ep_ret 0.773 term 0.10 | 2.06 it/s
+teacher full probe | {'iteration': 4500, 'success': 0.9896421845574388, 'rollouts': 1062, 'physical_success': 0.7146892655367232, 'nonfinite_failed': 0, 'seconds': 139.13199925003573, 'wm_loss': 0.5534802455902099, 'wm_err8': 0.67995339345932, 'v_loss': 0.05360203073173762, 'ep_ret_norm': 0.775456640625, 'survival': 0.902549456673168} | best_teacher=kept
+--eprobe it 4500: lead 66 | 2/128 failures [('01_approach_lift/carry_box_22-32-29_226_5797342_002_01_000', 4), ('03_lower_place/carry_box_20-20-20_356_5818899_003_03_000', 293)] | 4.0 s
+collision means: self_col_h 0.0004809517, self_col_r 0.0001264747, table_pen 0.0002693963
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4600 | 0.862 h | wm 0.5515 e8 0.6733 | pi -11.617 v 0.0492 imag_r 0.817 surv 0.923 | sim_r 0.831 ep_len 181.2 ep_ret 0.775 term 0.09 | 0.50 it/s
+collision means: self_col_h 0.0004787077, self_col_r 0.0001239567, table_pen 0.001011249
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4700 | 0.875 h | wm 0.5479 e8 0.6707 | pi -11.630 v 0.0554 imag_r 0.817 surv 0.922 | sim_r 0.832 ep_len 184.1 ep_ret 0.768 term 0.12 | 2.14 it/s
+--eprobe it 4750: lead 30 | 0/128 failures [] | 3.1 s
+collision means: self_col_h 0.0006450245, self_col_r 8.970019e-05, table_pen 0.0007072235
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4800 | 0.889 h | wm 0.5549 e8 0.6764 | pi -11.536 v 0.0592 imag_r 0.819 surv 0.922 | sim_r 0.833 ep_len 183.0 ep_ret 0.785 term 0.13 | 2.00 it/s
+collision means: self_col_h 0.0006357616, self_col_r 0.0001166203, table_pen 7.84032e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 4900 | 0.902 h | wm 0.5567 e8 0.6801 | pi -11.508 v 0.0668 imag_r 0.818 surv 0.922 | sim_r 0.831 ep_len 183.8 ep_ret 0.785 term 0.10 | 2.08 it/s
+collision means: self_col_h 0.0004591848, self_col_r 0.0001653532, table_pen 3.696965e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5000 | 0.915 h | wm 0.5502 e8 0.6722 | pi -11.469 v 0.0731 imag_r 0.818 surv 0.922 | sim_r 0.826 ep_len 183.4 ep_ret 0.778 term 0.09 | 2.11 it/s
+teacher full probe | {'iteration': 5000, 'success': 0.9896421845574388, 'rollouts': 1062, 'physical_success': 0.7109227871939736, 'nonfinite_failed': 0, 'seconds': 139.85477068996988, 'wm_loss': 0.5522340053915977, 'wm_err8': 0.6745408453941345, 'v_loss': 0.06073056748509407, 'ep_ret_norm': 0.7782717615127563, 'survival': 0.892765410958904} | best_teacher=kept
+--eprobe it 5000: lead 63 | 0/128 failures [] | 4.0 s
+collision means: self_col_h 0.0005567012, self_col_r 0.0001165886, table_pen 6.479261e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5100 | 0.972 h | wm 0.5411 e8 0.6564 | pi -11.524 v 0.0713 imag_r 0.816 surv 0.923 | sim_r 0.829 ep_len 182.0 ep_ret 0.775 term 0.09 | 0.49 it/s
+collision means: self_col_h 0.0006841837, self_col_r 0.0001233024, table_pen 6.188741e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5200 | 0.985 h | wm 0.5450 e8 0.6679 | pi -11.577 v 0.0880 imag_r 0.813 surv 0.924 | sim_r 0.826 ep_len 190.4 ep_ret 0.780 term 0.09 | 2.07 it/s
+--eprobe it 5250: lead 45 | 1/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 21)] | 3.7 s
+collision means: self_col_h 0.0005670009, self_col_r 0.000111501, table_pen 9.853158e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5300 | 1.000 h | wm 0.5543 e8 0.6807 | pi -11.856 v 0.1567 imag_r 0.813 surv 0.924 | sim_r 0.826 ep_len 180.2 ep_ret 0.770 term 0.09 | 1.95 it/s
+collision means: self_col_h 0.0006159286, self_col_r 0.0001158766, table_pen 6.583451e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5400 | 1.015 h | wm 0.5608 e8 0.6839 | pi -11.815 v 0.2011 imag_r 0.812 surv 0.924 | sim_r 0.826 ep_len 188.4 ep_ret 0.775 term 0.08 | 1.86 it/s
+collision means: self_col_h 0.0005972461, self_col_r 9.874476e-05, table_pen 5.7413e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5500 | 1.028 h | wm 0.5649 e8 0.6854 | pi -11.964 v 0.2856 imag_r 0.809 surv 0.923 | sim_r 0.827 ep_len 186.3 ep_ret 0.772 term 0.08 | 2.09 it/s
+teacher full probe | {'iteration': 5500, 'success': 0.9887005649717514, 'rollouts': 1062, 'physical_success': 0.696798493408663, 'nonfinite_failed': 0, 'seconds': 140.733320573112, 'wm_loss': 0.5531999627351761, 'wm_err8': 0.6748549430370331, 'v_loss': 0.1605363450795412, 'ep_ret_norm': 0.7744479816436768, 'survival': 0.9137192243445421} | best_teacher=kept
+--eprobe it 5500: lead 50 | 1/128 failures [('04_locomotion/C14_-_run_turn_right_90_stageii', 112)] | 3.6 s
+collision means: self_col_h 0.000491193, self_col_r 0.0001567553, table_pen 0.0001106858
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5600 | 1.081 h | wm 0.5583 e8 0.6776 | pi -12.643 v 0.8429 imag_r 0.809 surv 0.923 | sim_r 0.826 ep_len 187.8 ep_ret 0.766 term 0.08 | 0.52 it/s
+collision means: self_col_h 0.0007348331, self_col_r 9.478847e-05, table_pen 7.977362e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5700 | 1.096 h | wm 0.5522 e8 0.6648 | pi -12.483 v 0.9411 imag_r 0.809 surv 0.923 | sim_r 0.824 ep_len 186.1 ep_ret 0.769 term 0.09 | 1.88 it/s
+--eprobe it 5750: lead 48 | 1/128 failures [('04_locomotion/C16_-_run_turn_right_135_stageii', 95)] | 3.6 s
+collision means: self_col_h 0.0006291058, self_col_r 0.0002108386, table_pen 6.895141e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5800 | 1.110 h | wm 0.5626 e8 0.6888 | pi -12.162 v 0.7079 imag_r 0.806 surv 0.922 | sim_r 0.821 ep_len 190.6 ep_ret 0.757 term 0.09 | 1.96 it/s
+collision means: self_col_h 0.0005413916, self_col_r 0.0001907091, table_pen 9.191027e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 5900 | 1.124 h | wm 0.5776 e8 0.7117 | pi -12.262 v 1.0035 imag_r 0.805 surv 0.922 | sim_r 0.818 ep_len 189.6 ep_ret 0.755 term 0.09 | 2.10 it/s
+collision means: self_col_h 0.0005981858, self_col_r 0.0001854695, table_pen 6.278303e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6000 | 1.137 h | wm 0.6004 e8 0.7502 | pi -12.244 v 0.9988 imag_r 0.800 surv 0.921 | sim_r 0.812 ep_len 184.8 ep_ret 0.750 term 0.10 | 2.07 it/s
+teacher full probe | {'iteration': 6000, 'success': 0.9858757062146892, 'rollouts': 1062, 'physical_success': 0.6854990583804144, 'nonfinite_failed': 0, 'seconds': 141.02490035281517, 'wm_loss': 0.5702090532183647, 'wm_err8': 0.6986144466400146, 'v_loss': 0.8988456388115883, 'ep_ret_norm': 0.7592667887687683, 'survival': 0.9124542124542124} | best_teacher=kept
+--eprobe it 6000: lead 50 | 2/128 failures [('01_approach_lift/carry_box_24-25-30_237_5798449_002_01_000', 170), ('04_locomotion/C9_-_run_backwards_turn_run_forward_stageii', 35)] | 3.5 s
+collision means: self_col_h 0.0003197103, self_col_r 0.0001912698, table_pen 5.834999e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6100 | 1.192 h | wm 0.6210 e8 0.7744 | pi -11.977 v 1.0868 imag_r 0.796 surv 0.920 | sim_r 0.809 ep_len 177.3 ep_ret 0.739 term 0.09 | 0.51 it/s
+collision means: self_col_h 0.0005742158, self_col_r 0.0001484805, table_pen 6.363717e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6200 | 1.205 h | wm 0.6529 e8 0.8273 | pi -11.942 v 1.4364 imag_r 0.791 surv 0.918 | sim_r 0.803 ep_len 176.4 ep_ret 0.740 term 0.11 | 2.11 it/s
+--eprobe it 6250: lead 50 | 2/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 23), ('04_locomotion/C3_-_run_stageii', 104)] | 3.6 s
+collision means: self_col_h 0.0003300806, self_col_r 0.0001778639, table_pen 4.839573e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6300 | 1.219 h | wm 0.6930 e8 0.8985 | pi -12.009 v 1.6534 imag_r 0.787 surv 0.916 | sim_r 0.801 ep_len 172.5 ep_ret 0.739 term 0.11 | 1.93 it/s
+collision means: self_col_h 0.0006230037, self_col_r 0.0001939643, table_pen 9.182715e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6400 | 1.232 h | wm 0.7284 e8 0.9590 | pi -11.680 v 1.4318 imag_r 0.782 surv 0.915 | sim_r 0.799 ep_len 173.8 ep_ret 0.732 term 0.11 | 2.11 it/s
+collision means: self_col_h 0.0007005764, self_col_r 0.0001556106, table_pen 5.869931e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6500 | 1.245 h | wm 0.7395 e8 0.9593 | pi -11.392 v 1.2033 imag_r 0.780 surv 0.916 | sim_r 0.799 ep_len 173.4 ep_ret 0.731 term 0.10 | 2.13 it/s
+teacher full probe | {'iteration': 6500, 'success': 0.987758945386064, 'rollouts': 1062, 'physical_success': 0.6826741996233522, 'nonfinite_failed': 0, 'seconds': 140.55977767216973, 'wm_loss': 0.686960911154747, 'wm_err8': 0.8837040947675705, 'v_loss': 1.3623532977104187, 'ep_ret_norm': 0.7361449354171753, 'survival': 0.8978901812280227} | best_teacher=kept
+--eprobe it 6500: lead 39 | 1/128 failures [('01_approach_lift/carry_box_20-20-20_404_5870903_002_01_000', 420)] | 3.4 s
+collision means: self_col_h 0.000746708, self_col_r 0.0001412873, table_pen 8.035838e-05
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6600 | 1.302 h | wm 0.7383 e8 0.9576 | pi -11.037 v 0.7776 imag_r 0.776 surv 0.916 | sim_r 0.794 ep_len 176.3 ep_ret 0.739 term 0.10 | 0.49 it/s
+collision means: self_col_h 0.0009888563, self_col_r 0.0001529647, table_pen 0.0001576701
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6700 | 1.315 h | wm 0.7194 e8 0.9344 | pi -10.941 v 0.6435 imag_r 0.776 surv 0.917 | sim_r 0.793 ep_len 176.8 ep_ret 0.722 term 0.11 | 2.11 it/s
+--eprobe it 6750: lead 54 | 0/128 failures [] | 3.9 s
+collision means: self_col_h 0.0006642532, self_col_r 0.0002039511, table_pen 0.0001602348
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6800 | 1.329 h | wm 0.7362 e8 0.9579 | pi -10.927 v 0.6283 imag_r 0.779 surv 0.917 | sim_r 0.800 ep_len 180.7 ep_ret 0.732 term 0.09 | 1.95 it/s
+collision means: self_col_h 0.000618813, self_col_r 0.0001107947, table_pen 0.0001236504
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 6900 | 1.344 h | wm 0.7251 e8 0.9411 | pi -11.136 v 0.7864 imag_r 0.780 surv 0.917 | sim_r 0.799 ep_len 189.3 ep_ret 0.744 term 0.09 | 1.92 it/s
+collision means: self_col_h 0.0005332754, self_col_r 0.0001332958, table_pen 0.0001552963
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7000 | 1.357 h | wm 0.7175 e8 0.9229 | pi -11.108 v 0.6860 imag_r 0.781 surv 0.917 | sim_r 0.799 ep_len 186.4 ep_ret 0.740 term 0.10 | 2.08 it/s
+teacher full probe | {'iteration': 7000, 'success': 0.9830508474576272, 'rollouts': 1062, 'physical_success': 0.6807909604519774, 'nonfinite_failed': 0, 'seconds': 147.68000118108466, 'wm_loss': 0.727315678358078, 'wm_err8': 0.9427782609462738, 'v_loss': 0.7043499906659126, 'ep_ret_norm': 0.7353283932685852, 'survival': 0.9024565953461566} | best_teacher=kept
+--eprobe it 7000: lead 52 | 0/128 failures [] | 4.0 s
+collision means: self_col_h 0.000651621, self_col_r 0.0001478369, table_pen 0.0002191699
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7100 | 1.413 h | wm 0.7207 e8 0.9333 | pi -10.992 v 0.5824 imag_r 0.781 surv 0.917 | sim_r 0.798 ep_len 182.4 ep_ret 0.736 term 0.10 | 0.50 it/s
+collision means: self_col_h 0.0008788635, self_col_r 0.0002223649, table_pen 0.000144604
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7200 | 1.428 h | wm 0.7350 e8 0.9495 | pi -11.041 v 0.6051 imag_r 0.780 surv 0.917 | sim_r 0.799 ep_len 185.5 ep_ret 0.738 term 0.10 | 1.85 it/s
+--eprobe it 7250: lead 48 | 1/128 failures [('04_locomotion/C13_-_run_turn_left_135_stageii', 147)] | 3.8 s
+collision means: self_col_h 0.000661773, self_col_r 0.0001381878, table_pen 0.0001545591
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7300 | 1.442 h | wm 0.7415 e8 0.9735 | pi -11.153 v 0.6903 imag_r 0.780 surv 0.917 | sim_r 0.804 ep_len 180.4 ep_ret 0.732 term 0.10 | 1.96 it/s
+collision means: self_col_h 0.0008411401, self_col_r 0.000117828, table_pen 0.0001419271
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7400 | 1.455 h | wm 0.7433 e8 0.9752 | pi -11.389 v 0.6149 imag_r 0.785 surv 0.918 | sim_r 0.808 ep_len 180.5 ep_ret 0.743 term 0.09 | 2.11 it/s
+collision means: self_col_h 0.001036255, self_col_r 0.0001485922, table_pen 0.0001888516
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7500 | 1.469 h | wm 0.7281 e8 0.9508 | pi -11.249 v 0.5239 imag_r 0.790 surv 0.919 | sim_r 0.806 ep_len 183.2 ep_ret 0.743 term 0.09 | 2.10 it/s
+teacher full probe | {'iteration': 7500, 'success': 0.9849340866290018, 'rollouts': 1062, 'physical_success': 0.67984934086629, 'nonfinite_failed': 0, 'seconds': 140.9002344890032, 'wm_loss': 0.7337246685028076, 'wm_err8': 0.9564815819263458, 'v_loss': 0.6033307545185089, 'ep_ret_norm': 0.738387716960907, 'survival': 0.9051668691488601} | best_teacher=kept
+--eprobe it 7500: lead 33 | 2/128 failures [('04_locomotion/C11_-_run_turn_left_90_stageii', 19), ('04_locomotion/C3_-_run_stageii', 117)] | 3.7 s
+collision means: self_col_h 0.0007798844, self_col_r 0.0001325384, table_pen 0.0002378974
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7600 | 1.523 h | wm 0.7150 e8 0.9344 | pi -11.188 v 0.4757 imag_r 0.793 surv 0.921 | sim_r 0.810 ep_len 186.4 ep_ret 0.749 term 0.09 | 0.51 it/s
+collision means: self_col_h 0.0007147921, self_col_r 0.0001691476, table_pen 0.0001210242
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7700 | 1.537 h | wm 0.7102 e8 0.9242 | pi -11.318 v 0.5099 imag_r 0.792 surv 0.920 | sim_r 0.808 ep_len 185.0 ep_ret 0.742 term 0.10 | 2.09 it/s
+--eprobe it 7750: lead 75 | 1/128 failures [('04_locomotion/C14_-_run_turn_right_90_stageii', 88)] | 4.1 s
+collision means: self_col_h 0.0008936531, self_col_r 0.0001097423, table_pen 0.0001463447
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7800 | 1.551 h | wm 0.7093 e8 0.9277 | pi -11.429 v 0.5498 imag_r 0.792 surv 0.920 | sim_r 0.810 ep_len 176.8 ep_ret 0.757 term 0.09 | 1.93 it/s
+collision means: self_col_h 0.0007196967, self_col_r 0.0001165695, table_pen 0.0001607134
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 7900 | 1.564 h | wm 0.7134 e8 0.9481 | pi -11.418 v 0.5800 imag_r 0.792 surv 0.920 | sim_r 0.806 ep_len 179.4 ep_ret 0.750 term 0.09 | 2.10 it/s
+collision means: self_col_h 0.0006228697, self_col_r 0.0001410752, table_pen 0.0001477379
+NONFINITE=0 overflow=0
+collision pool peaks: broadphase 45401, contacts 38395, capacity 2097152
+it 8000 | 1.577 h | wm 0.7219 e8 0.9547 | pi -11.314 v 0.5702 imag_r 0.792 surv 0.920 | sim_r 0.805 ep_len 173.1 ep_ret 0.740 term 0.11 | 2.12 it/s
+teacher full probe | {'iteration': 8000, 'success': 0.980225988700565, 'rollouts': 1062, 'physical_success': 0.6864406779661016, 'nonfinite_failed': 0, 'seconds': 135.9706953659188, 'wm_loss': 0.7139863671064377, 'wm_err8': 0.9378272904157638, 'v_loss': 0.537105087339878, 'ep_ret_norm': 0.7474022545814514, 'survival': 0.9051333844117851} | best_teacher=kept

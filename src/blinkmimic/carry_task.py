@@ -1,18 +1,62 @@
 """Physical objectives for command control in the existing carry scenes."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import torch
 
-from .box_carry import STAGES, TABLE_HALF_SIZE, stage_index
-from .cmd_gen import CommandMode
-from .mdp import MAX_STEP_REWARD
+from g1_stand import EVAL_HOLD, LIMITS, TAIL, VERSION, measure, summarize
+
+from .box_carry import STAGES, stage_index
+from .table_geom import place_geometry, table_sdf, scene_tables
+from .cmd_gen import CommandMode, zero_start_frames
+from .mdp import MAX_STEP_REWARD, movement_gate
 from .motion import CONTROL_DT
 from .rotations import causal_safe_yaw_step, init_causal_yaw_u, mv3, rot_angle_sq, safe_yaw_mat, yaw_mat
 
 
+def heading_yaw_rate(root_rot, angular_velocity):
+    """Differentiate the projected heading, using the lateral axis near vertical pitch."""
+    def projected_rate(axis):
+        xy = axis[..., :2]
+        norm_sq = xy.square().sum(-1)
+        derivative = torch.cross(angular_velocity, axis, dim=-1)
+        rate = (xy[..., 0] * derivative[..., 1] - xy[..., 1] * derivative[..., 0]) / norm_sq.clamp_min(.0625)
+        return rate, norm_sq
+
+    forward, f_sq = projected_rate(root_rot[..., :, 0])
+    lateral, _ = projected_rate(root_rot[..., :, 1])
+    return torch.where(f_sq >= .0625, forward, lateral)
+
+
 def _gaussian(squared_error, width):
     return torch.exp(-squared_error / width**2)
+
+
+def _sharp(squared_error, width, eps: float = 5e-4):
+    # Work from squared norms so the backward pass is finite even at exactly zero.
+    return torch.exp((eps - torch.sqrt(squared_error + eps ** 2)) / width)
+
+
+def zero_move_command(cmd):
+    mode = cmd[..., 3:7].argmax(-1)
+    move = (mode == CommandMode.FREE_MOVE) | (mode == CommandMode.CARRY_MOVE)
+    return move & (cmd[..., :2].square().sum(-1) < 1e-8) & (cmd[..., 2].abs() < 1e-4)
+
+
+def stop_stability(speed_sq, yaw_sq, feet_speed, joint_speed_sq, both_feet, carrying,
+                   drift_xy_sq=None, drift_yaw_sq=None):
+    """Non-positive student cost before the upright mask and time integration."""
+    brake = _gaussian(speed_sq, torch.where(carrying, .40, .25)) * _gaussian(yaw_sq, .35)
+    root = _sharp(speed_sq, torch.where(carrying, .015, .020)) * _sharp(yaw_sq, .012)
+    if drift_xy_sq is not None and drift_yaw_sq is not None:
+        anchor = _sharp(drift_xy_sq, .010, eps=2e-4) * _sharp(drift_yaw_sq, .008, eps=2e-4)
+        root = .4 * root + .6 * (root * anchor)
+    joint = _gaussian(joint_speed_sq, .40)
+    hold = .20 * _gaussian(feet_speed.mean(-1), .04) + torch.where(
+        carrying, .30 * both_feet + .40 * root + .10 * joint, .20 * both_feet + .45 * root + .15 * joint)
+    t = ((.10 - speed_sq.clamp_min(1e-12).sqrt()) / .02).clamp(0., 1.)
+    # Gate positive hold credit, so increasing speed cannot erase a penalty.
+    return (.35 * brake + .65 * (t.square() * (3. - 2. * t)) * hold - 1.).clamp_max(0.)
 
 
 class CarryStudentTask:
@@ -107,7 +151,7 @@ class CarryStudentTask:
             origin = torch.cat((torch.zeros_like(p[..., :2]), p[..., 2:]), -1)
             bp = self.mdp.kin.forward(origin, *state[1:6])[0]
             ref, _ = self.mdp._aligned_body_positions(origin, R, rp, rR, frame)
-            key_error = (ref - bp).square().sum(-1).index_select(-1, self.mdp.term_bodies).amax(-1)
+            key_error = self.mdp.key_body_error(ref - bp, frame)
         threshold = getattr(c, "term_body_pos", .5)
         pos = (mv3(h, state[6] - p) - mv3(rh, m.box_pos[frame] - rp)).square().sum(-1)
         ori = rot_angle_sq(h @ state[7], rh @ m.box_rot[frame])
@@ -169,40 +213,43 @@ class CarryStudentTask:
         return self.mdp.step_reward_limit(frame)
 
     @staticmethod
-    def _table_penalty(body_p, scene, present):
-        # Same solid columns and tracked body centers as CarryPhysicalStats._audit_frame.
-        tables = scene[..., 4:10].unflatten(-1, (2, 3))
-        top = tables[..., 2] + TABLE_HALF_SIZE[2]
-        valid = present.unsqueeze(-1) & (top > .04)
-        half_height = .5 * top.unsqueeze(-1)
-        center = torch.cat((tables[..., :2], half_height), -1)
-        half_xy = torch.stack([torch.full_like(top, size) for size in TABLE_HALF_SIZE[:2]], -1)
-        half = torch.cat((half_xy, half_height), -1)
-        q = (body_p[..., None, :, :] - center[..., :, None, :]).abs() - half[..., :, None, :]
-        penetration = (-q.amax(-1)).clamp_min(0.)
+    def _table_penalty(body_p, scene, present, table_meta=None):
+        meta = scene_tables(scene) if table_meta is None else table_meta
+        penetration = -table_sdf(body_p, meta).amin(-1)
         excess = (penetration - CarryPhysicalStats.TABLE_PENETRATION_THRESHOLD_M).clamp_min(0.)
-        max_excess = torch.where(valid, excess.amax(-1), 0.).amax(-1)
-        return (max_excess / .05).clamp_max(2.).square()
+        return torch.where(present, (excess / .05).clamp_max(2.).square(), 0.)
 
     def reward(self, state, scene, cmd, contacts, terms, contact_weight, blend=None, *, track_cap=None,
                zero_cmd_stab_weight: float = 0., table_pen_weight: float = 0., stage=None, recovery=None,
                loaded05_slip_weight: float = 0., loaded05_detach_weight: float = 0.,
                loaded05_box_still_weight: float = 0., wrist_joint=None,
                zero_cmd_cont_stab_weight: float = 0., stop_active=None, ramp_active=None,
-               pure_cmd_override: bool = False, both_feet_prob=None, causal_heading=None, ramp_aligned=False):
+               pure_cmd_override: bool = False, both_feet_prob=None, causal_heading=None, ramp_aligned=False,
+               dwell_drift=None, table_meta=None, cmd_causal_align: bool = False, local_ref_reward: bool = False):
         root_pos, root_rot, velocity, angular_velocity, _, joint_velocity = state[:6]
         box_pos, box_rot, box_vel, box_omega = state[6:10]
         present = scene[..., 0].bool()
         mode = cmd[..., 3:7].argmax(-1)
         cfg = self.mdp.cfg
         feet_speed = terms["body_v"][..., self.feet, :2].square().sum(-1)
-        anti_slip = contact_weight * (contacts[..., :2] * (_gaussian(feet_speed, .30) - 1.)).mean(-1)
+        if getattr(cfg, "sugar_gait", False) and contact_weight > 0:
+            # A supplies both sole-height bounds in gait_clear. Gate them once with B's causal demand.
+            move = movement_gate(cmd[..., :2], cmd[..., 2])
+            gait = terms["gait_slip"] + terms["gait_phase"] + move * terms["gait_clear"]
+        else:
+            gait = contact_weight * (contacts[..., :2] * (_gaussian(feet_speed, .30) - 1.)).mean(-1)
         regularization = (cfg.w_action_rate * terms["action_rate"]
-                          + cfg.w_joint_limit * terms["joint_limit"] + anti_slip) * CONTROL_DT
-        if table_pen_weight > 0:
+                          + cfg.w_joint_limit * terms["joint_limit"] + gait) * CONTROL_DT
+        if "self_col_h_cost" in terms:
+            # Both student scores are rebuilt from unregularized tracking terms below.
+            penalty = (cfg.self_col_weight_h * terms["self_col_h_cost"]
+                       + cfg.self_col_weight_r * terms["self_col_r_cost"]
+                       + cfg.table_pen_weight * terms["table_pen_cost"])
+            regularization = regularization - penalty * CONTROL_DT
+        elif table_pen_weight > 0:
             active = ((stage == 0) | (stage == 2) if stage is not None else
                       (mode == CommandMode.APPROACH_LIFT) | (mode == CommandMode.LOWER_PLACE))
-            cost = self._table_penalty(terms["body_p"], scene, present)
+            cost = self._table_penalty(terms["body_p"], scene, present, table_meta)
             regularization = regularization - table_pen_weight * torch.where(present & active, cost, 0.) * CONTROL_DT
         both_hands = contacts[..., 2] * contacts[..., 3] if wrist_joint is None else wrist_joint[..., 3]
         # Recorded box geometry uses local Y as the vertical axis.
@@ -247,22 +294,24 @@ class CarryStudentTask:
         hold_distance = (dx - .25).square() + dy.square() + (dz - dz_target).square()
         carry_held = (level + _gaussian(hold_distance, .25)) * .5
         style = terms["body_style"]
-        absolute = terms["track"] - style + terms["box_track"]
+        if local_ref_reward and "local_track" in terms:
+            local_box = terms["local_box_track"] if "local_box_track" in terms else terms["box_track"]
+            absolute = terms["local_track"] - style + local_box
+        else:
+            absolute = terms["track"] - style + terms["box_track"]
         carrying = present & (mode == CommandMode.CARRY_MOVE)
         stable_box = torch.where(carrying, both_hands * carry_held, 0.) * CONTROL_DT
         reference_reward = style + .4 * absolute + stable_box
         if zero_cmd_cont_stab_weight > 0:
-            zero_mode = (mode == CommandMode.FREE_MOVE) | (mode == CommandMode.CARRY_MOVE)
-            active = zero_mode & (cmd[..., :2].square().sum(-1) < 1e-8) & (cmd[..., 2].abs() < 1e-4)
+            active = zero_move_command(cmd)
             if stop_active is not None:
                 active = active | stop_active
             speed_sq, yaw_sq = velocity[..., :2].square().sum(-1), angular_velocity[..., 2].square()
             upright_gate = torch.sigmoid((root_rot[..., 2, 2] - .85) / .03)
-            brake = _gaussian(speed_sq, .25) * _gaussian(yaw_sq, .35)
-            hold = (.35 * both_feet + .25 * _gaussian(feet_speed.mean(-1), .05)
-                    + .25 * _gaussian(speed_sq, .06) * _gaussian(yaw_sq, .10)
-                    + .15 * _gaussian(joint_velocity.square().mean(-1), .50))
-            cost = torch.where(active, upright_gate * (.4 * brake + .6 * hold - 1.), 0.)
+            drift_xy_sq, drift_yaw_sq = (None, None) if dwell_drift is None else dwell_drift
+            stability = stop_stability(speed_sq, yaw_sq, feet_speed, joint_velocity.square().mean(-1),
+                                       both_feet, carrying, drift_xy_sq, drift_yaw_sq)
+            cost = torch.where(active, upright_gate * stability, 0.)
             regularization = regularization + zero_cmd_cont_stab_weight * cost * CONTROL_DT
         if blend is None and override is None:
             return reference_reward + regularization
@@ -284,7 +333,9 @@ class CarryStudentTask:
             heading = yaw_mat(root_rot)
         local_velocity = mv3(heading.transpose(-1, -2), velocity)
         vel_error = (local_velocity[..., :2] - cmd[..., :2]).square().sum(-1)
-        yaw_error = (angular_velocity[..., 2] - cmd[..., 2]).square()
+        yaw_rate = (heading_yaw_rate(root_rot, angular_velocity)
+                    if cmd_causal_align and causal_heading is not None else angular_velocity[..., 2])
+        yaw_error = (yaw_rate - cmd[..., 2]).square()
         up = ((root_pos[..., 2] - .18) / .60).clamp(0, 1) * root_rot[..., 2, 2].clamp(0, 1)
         free_base = .9 * up + .1 * _gaussian(joint_velocity[..., self.arms].square().mean(-1), 2.)
 
@@ -300,15 +351,12 @@ class CarryStudentTask:
         lift = .32 * reach + .68 * grasp_gate * (.4 + .6 * _gaussian(lift_height, .22) * level)
         carry = both_hands * carry_held + (1. - both_hands) * (.15 * _gaussian(palm_error, .30))
 
-        table = scene[..., 7:10]
-        table_delta_xy = box_pos[..., :2] - table[..., :2]
+        table_delta_xy, half_xy, table_top, floor_target = place_geometry(box_pos, scene, table_meta)
         support_xy = table_delta_xy.square().sum(-1)
-        table_top = table[..., 2] + TABLE_HALF_SIZE[2]
-        floor_target = table_top <= .04
         support_height = torch.where(floor_target, 0., table_top)
         bottom = self.box_bottom(state, scene)
         support_z = (bottom - support_height).square()
-        overhang_sq = (table_delta_xy.abs() - .15).relu().square().sum(-1)
+        overhang_sq = (table_delta_xy.abs() - (half_xy - .05)).relu().square().sum(-1)
         xy_align = torch.where(floor_target, _gaussian(support_xy, .35),
                                _gaussian(support_xy, .20) * _gaussian(overhang_sq, .06))
         approach_xy = torch.where(floor_target, _gaussian(support_xy, .60), _gaussian(support_xy, .45))
@@ -344,7 +392,7 @@ class CarryStudentTask:
         style_cap = 2. * CONTROL_DT
         if track_cap is None:
             box_cap = (cfg.w_box_pos + cfg.w_box_ori + cfg.w_box_linvel + cfg.w_box_angvel) * CONTROL_DT
-            foot_cap = cfg.w_foot_pos * CONTROL_DT if len(self.feet) else 0.
+            foot_cap = cfg.foot_weight(present) * CONTROL_DT if len(self.feet) else 0.
             reference_cap = style_cap + .4 * (MAX_STEP_REWARD + foot_cap - style_cap + box_cap * present)
             reference_cap = reference_cap + carrying * CONTROL_DT
         else:
@@ -356,17 +404,15 @@ class CarryStudentTask:
             base = torch.where(override, reference_cap * (task / task_cap), base)
         return base + regularization
 
-    def physical_success(self, state, scene, contacts, stage, recovery_complete, lifted):
+    def physical_success(self, state, scene, contacts, stage, recovery_complete, lifted, table_meta=None):
         box_pos, _, box_vel, box_omega = state[6:]
         both = contacts[..., 2:].all(-1)
-        table = scene[..., 7:10]
-        dx, dy = (box_pos[..., :2] - table[..., :2]).abs().unbind(-1)
-        above_table = (dx <= TABLE_HALF_SIZE[0]) & (dy <= TABLE_HALF_SIZE[1])
+        delta, half, table_top, floor = place_geometry(box_pos, scene, table_meta)
+        above_table = (delta.abs() <= half).all(-1)
         bottom = self.box_bottom(state, scene)
-        table_top = table[..., 2] + TABLE_HALF_SIZE[2]
         on_table = above_table & ((bottom - table_top).abs() <= .04) & (box_vel.norm(dim=-1) <= .15)
         on_floor = (bottom <= .04) & (box_vel[..., 2].abs() <= .15)
-        supported = torch.where(table_top <= .04, on_floor, on_table)
+        supported = torch.where(floor, on_floor, on_table)
         placed = (scene[..., 0].bool() & supported & (box_omega.norm(dim=-1) <= .50)
                   & ~contacts[..., 2:].any(-1) & (~recovery_complete | self.upright(state)))
         upright = self.upright(state)
@@ -383,7 +429,15 @@ class CarryPhysicalStats:
     GRASP_ACQUIRE_CONSEC = 2
     SUSTAINED_LOST_GRIP_STREAK = 3
     MAX_RELATIVE_BOX_DROP_M = .04
+    MAX_HARD_BOX_DROP_M = .08
+    MAX_DROP_STREAK = 15
+    TERMINAL_DROP_WINDOW = 25
     MAX_RELATIVE_BOX_FALL_VEL_MPS = .35
+    MAX_INSTANT_FALL_VEL_MPS = .60
+    FALL_VEL_WINDOW = 3
+    GRASP_BASELINE_START = 5
+    GRASP_BASELINE_END = 15
+    MIN_BOX_BOTTOM_M = .03
 
     def __init__(self, task, clips, *, audit_safety: bool = False):
         motion = task.mdp.motion
@@ -425,6 +479,18 @@ class CarryPhysicalStats:
         self.nonfinite_failed = torch.zeros_like(self.active)
         self.safety_failed = torch.zeros_like(self.active)
         self.grasp_ref_cmd_dz = torch.zeros_like(self.grasp_ref_dz)
+        self.baseline_dz_sum = torch.zeros_like(self.grasp_ref_dz)
+        self.baseline_dz_count = torch.zeros_like(self.step_count)
+        self.drop_streak = torch.zeros_like(self.step_count)
+        self.max_drop_streak = torch.zeros_like(self.step_count)
+        self.drop_tail_ring = self.grasp_ref_dz.new_zeros((self.step_count.numel(), self.TERMINAL_DROP_WINDOW))
+        self.drop_tail_count = torch.zeros_like(self.step_count)
+        self._tail_slots = torch.arange(self.TERMINAL_DROP_WINDOW, device=self.step_count.device)[None, :]
+        self.vz_ring = self.grasp_ref_dz.new_zeros((self.step_count.numel(), self.FALL_VEL_WINDOW))
+        self.vz_count = torch.zeros_like(self.step_count)
+        self.in_drop_dip = torch.zeros_like(self.active)
+        self.recovered_dip_count = torch.zeros_like(self.step_count)
+        self.terminal_mean_drop_m = torch.zeros_like(self.grasp_ref_dz)
         self.loaded05_cmd_comp_slip_failed = torch.zeros_like(self.active)
         self.loaded05_vel_slip_failed = torch.zeros_like(self.active)
         self.clip_ids = torch.empty_like(clips)
@@ -447,19 +513,18 @@ class CarryPhysicalStats:
             self.carry_ever_dropped = torch.zeros_like(self.active)
             self.table_penetration_steps = torch.zeros_like(self.carry_steps)
             self.max_table_penetration_m = self.scenes.new_zeros(self.ends.shape)
-            self._tables = self.scenes[:, 4:10].unflatten(-1, (2, 3))
-            self._half = self.scenes.new_tensor(TABLE_HALF_SIZE)
-            table_top = self._tables[..., 2] + self._half[2]
-            self._valid_tables = self.scenes[:, :1].bool() & (table_top > .04)
-            # The offline audit treats the entire footprint from ground to tabletop as solid.
-            xy = self._tables[..., :2]
-            half_height = .5 * table_top.unsqueeze(-1)
-            self._table_col_center = torch.cat((xy, half_height), -1)
-            self._table_col_half = torch.cat((self._half[:2].expand_as(xy), half_height), -1)
+            self._valid_tables = self.table_meta.active
 
     def _set_reference(self, clips):
         motion = self.task.mdp.motion
         self.clip_ids.copy_(clips)
+        self.scenes.copy_(motion.scenes[clips])
+        tables = motion.table_meta[clips] if hasattr(motion, "table_meta") else scene_tables(self.scenes)
+        if hasattr(self, "table_meta"):
+            for name in tables.__annotations__:
+                getattr(self.table_meta, name).copy_(getattr(tables, name))
+        else:
+            self.table_meta = tables
         if hasattr(motion, "box_pos"):
             start = motion.clip_start[clips]
             height = (motion.box_rot[start, 2, :].abs() * self.scenes[:, 1:4]).sum(-1)
@@ -483,7 +548,10 @@ class CarryPhysicalStats:
                       self.max_liftoff_m, self.grasp_ref_cmd_dz, self.loaded05_cmd_comp_slip_failed,
                       self.loaded05_vel_slip_failed, self.dual_detach_streak, self.max_dual_detach_streak,
                       self.dual_detach_events, self.dual_detach_event_hist, self.max_cmd_comp_drop_m,
-                      self.min_rel_vz_mps, self.terminal_grasp_success):
+                      self.min_rel_vz_mps, self.terminal_grasp_success,
+                      self.baseline_dz_sum, self.baseline_dz_count, self.drop_streak, self.max_drop_streak,
+                      self.drop_tail_ring, self.drop_tail_count, self.vz_ring, self.vz_count,
+                      self.in_drop_dip, self.recovered_dip_count, self.terminal_mean_drop_m):
             field.zero_()
         for field in (self.t_first_both, self.t_consec2_both, self.t_true_liftoff, self.t_carry_mode,
                       self.t_first_phys_fail, self.first_phys_reason, self.t_legacy_lifted):
@@ -583,10 +651,57 @@ class CarryPhysicalStats:
         self.acquire_failed |= in_acquire & (self.step_count >= self.GRASP_ACQUIRE_WINDOW) & ~self.grasp_established
 
         in_post = act & loaded05 & self.grasp_established & ~newly_acquired
-        cmd_comp_drop = (self.grasp_ref_dz - self.grasp_ref_cmd_dz) - (cur_dz - cmd_dz)
-        self.loaded05_cmd_comp_slip_failed |= in_post & (cmd_comp_drop > self.MAX_RELATIVE_BOX_DROP_M)
-        self.loaded05_vel_slip_failed |= in_post & (rel_vz < -self.MAX_RELATIVE_BOX_FALL_VEL_MPS)
         self.post_grasp_steps += in_post
+        cur_comp_dz = cur_dz - cmd_dz
+        acquire_comp_dz = self.grasp_ref_dz - self.grasp_ref_cmd_dz
+        in_base_win = in_post & (self.post_grasp_steps >= self.GRASP_BASELINE_START) & (
+            self.post_grasp_steps <= self.GRASP_BASELINE_END)
+        baseline_dz = torch.where(
+            self.baseline_dz_count > 0,
+            self.baseline_dz_sum / self.baseline_dz_count.clamp_min(1),
+            acquire_comp_dz,
+        )
+        cmd_comp_drop = baseline_dz - cur_comp_dz
+        # Exclude hard drops inside frames 5-15 so a drop never poisons its own baseline.
+        sample_base = in_base_win & (cmd_comp_drop <= self.MAX_HARD_BOX_DROP_M)
+        self.baseline_dz_sum.add_(torch.where(sample_base, cur_comp_dz, 0.))
+        self.baseline_dz_count.add_(sample_base)
+        new_tail = torch.cat((self.drop_tail_ring[:, 1:], cmd_comp_drop[:, None]), dim=1)
+        self.drop_tail_ring.copy_(torch.where(in_post[:, None], new_tail, self.drop_tail_ring))
+        self.drop_tail_count.copy_(torch.where(
+            in_post, (self.drop_tail_count + 1).clamp_max(self.TERMINAL_DROP_WINDOW), self.drop_tail_count))
+        tail_mask = self._tail_slots >= (self.TERMINAL_DROP_WINDOW - self.drop_tail_count[:, None])
+        term_mean_drop = (torch.where(tail_mask, self.drop_tail_ring, 0.).sum(-1)
+                          / self.drop_tail_count.clamp_min(1))
+        self.terminal_mean_drop_m.copy_(torch.where(in_post & end, term_mean_drop, self.terminal_mean_drop_m))
+        new_vz = torch.cat((self.vz_ring[:, 1:], rel_vz[:, None]), dim=1)
+        self.vz_ring.copy_(torch.where(in_post[:, None], new_vz, self.vz_ring))
+        self.vz_count.copy_(torch.where(
+            in_post, (self.vz_count + 1).clamp_max(self.FALL_VEL_WINDOW), self.vz_count))
+        vz_mean3 = self.vz_ring.sum(-1) / self.FALL_VEL_WINDOW
+
+        bottom = self.task.box_bottom(state, self.scenes)
+        cur_deep = cmd_comp_drop > self.MAX_RELATIVE_BOX_DROP_M
+        prev_drop_streak = self.drop_streak
+        next_drop_streak = torch.where(in_post, torch.where(cur_deep, prev_drop_streak + 1, 0), prev_drop_streak)
+        self.drop_streak.copy_(next_drop_streak)
+        torch.maximum(self.max_drop_streak, next_drop_streak, out=self.max_drop_streak)
+        step_hard_drop = in_post & (cmd_comp_drop > self.MAX_HARD_BOX_DROP_M)
+        step_sustained_drop = in_post & (next_drop_streak >= self.MAX_DROP_STREAK)
+        step_bottom_drop = in_post & (bottom < self.MIN_BOX_BOTTOM_M)
+        step_terminal_drop = in_post & end & (term_mean_drop > self.MAX_RELATIVE_BOX_DROP_M)
+        step_vel_slip = in_post & (
+            (rel_vz < -self.MAX_INSTANT_FALL_VEL_MPS)
+            | ((self.vz_count >= self.FALL_VEL_WINDOW) & (vz_mean3 < -self.MAX_RELATIVE_BOX_FALL_VEL_MPS))
+        )
+        step_drop_geom = step_hard_drop | step_sustained_drop | step_bottom_drop | step_terminal_drop
+        step_slip_drop = step_drop_geom | step_vel_slip
+        closed_dip = in_post & self.in_drop_dip & ~cur_deep & ~step_slip_drop & (prev_drop_streak < self.MAX_DROP_STREAK)
+        self.recovered_dip_count.add_(closed_dip)
+        self.in_drop_dip.copy_(torch.where(in_post, cur_deep & ~step_slip_drop, self.in_drop_dip))
+
+        self.loaded05_cmd_comp_slip_failed |= step_drop_geom
+        self.loaded05_vel_slip_failed |= step_vel_slip
         self.single_hand_loss_steps += in_post & any_wrist & ~both
         self.dual_hand_detach_steps += in_post & neither
         self.non_both_streak.copy_(torch.where(in_post, torch.where(both, 0, self.non_both_streak + 1),
@@ -596,8 +711,6 @@ class CarryPhysicalStats:
         self.prev_both_post_grasp.copy_(torch.where(in_post, both, self.prev_both_post_grasp))
         step_sustained_loss = in_post & (self.non_both_streak >= self.SUSTAINED_LOST_GRIP_STREAK)
         step_dual_detach = in_post & neither
-        step_slip_drop = in_post & (((self.grasp_ref_dz - cur_dz) > self.MAX_RELATIVE_BOX_DROP_M)
-                                    | (rel_vz < -self.MAX_RELATIVE_BOX_FALL_VEL_MPS))
 
         # Physical failure is also the WM survival label. Contact safety has its own latch.
         self.lifted |= act & (state[6][..., 2] >= .65) & both
@@ -610,7 +723,7 @@ class CarryPhysicalStats:
         self.lost_grip |= act & loaded05 & ~both
 
         # Include failures on the terminal step in both completion definitions.
-        success = self.task.physical_success(state, self.scenes, contacts, self.stages, self.recovery_complete, self.lifted)
+        success = self.task.physical_success(state, self.scenes, contacts, self.stages, self.recovery_complete, self.lifted, self.table_meta)
         grasp_required_ok = ~loaded05 | self.grasp_established
         self._track_detach(in_post, step_dual_detach, act & (end | step_phys_fail), cmd_comp_drop, rel_vz)
         self.terminal_grasp_success |= act & end & loaded05 & grasp_required_ok & success
@@ -691,6 +804,7 @@ class CarryPhysicalStats:
             counts = self.loaded05_counts(full_rollout=full_rollout, group=group)
             mask = self.loaded05 if group is None else self.loaded05 & group
             counts["dual_detach_events_total"] = (mask * self.dual_detach_events).sum()
+            counts["recovered_dip_count"] = (mask * self.recovered_dip_count).sum()
             peaks = mask * self.max_dual_detach_streak
             counts["max_dual_detach_streak_max"] = peaks.max() if peaks.numel() else peaks.new_zeros(())
             if full_rollout:
@@ -716,11 +830,13 @@ class CarryPhysicalStats:
         self.carry_both_steps += (carry & both).long()
         self.carry_ever_dropped |= carry & ~both
 
-        # Distance from each tracked body center to the nearest face while inside either table.
-        body_p = self.task.mdp.kin.forward(*state[:6])[0]
-        q = (body_p[:, None] - self._table_col_center[:, :, None]).abs() - self._table_col_half[:, :, None]
-        penetration = (-q.amax(-1)).clamp_min(0.).amax(-1)
-        frame_pen_m = torch.where(self._valid_tables, penetration, 0.).amax(-1)
+        mdp = self.task.mdp
+        if getattr(mdp, "table_sampler", None) is not None and hasattr(mdp.motion, "table_meta"):
+            bp, bR = mdp.kin.forward(*state[:6], all_bodies=True)[:2]
+            frame_pen_m = mdp.table_sampler.penetration(bp, bR, self.table_meta)
+        else:
+            body_p = mdp.kin.forward(*state[:6])[0]
+            frame_pen_m = (-table_sdf(body_p, self.table_meta).amin(-1)).clamp_min(0.)
         self.table_penetration_steps += (self.active & (frame_pen_m > self.TABLE_PENETRATION_THRESHOLD_M)).long()
         torch.maximum(self.max_table_penetration_m, torch.where(self.active, frame_pen_m, 0.),
                       out=self.max_table_penetration_m)
@@ -750,7 +866,7 @@ class CarryPhysicalStats:
         summary.update(
             carry_clips=int((stages == 1).sum()), **contact,
             table_penetration_threshold_m=threshold,
-            table_volume_mode="solid_column",
+            table_volume_mode="oriented_slab_pedestal",
             table_penetration_rate=summary["table_penetration_clip_count"] / n if n else None,
             p95_table_penetration_m=float(torch.quantile(depths, .95)) if n else None,
             per_stage=per_stage,
@@ -767,9 +883,10 @@ class LocalTrackingLimits:
     xy_speed_rmse: float = .50
     yaw_rate_rmse: float = .80
     lift_tail_steps: int = 10
-    stand_tail_steps: int = 100
-    stand_speed_rmse: float = .15
-    stand_yaw_rmse: float = .30
+    stand_speed_rmse: float = LIMITS["A"].rms_mps
+    stand_yaw_rmse: float = LIMITS["A"].rms_rad_s
+    loaded_stand_speed_rmse: float = LIMITS["B"].rms_mps
+    loaded_stand_yaw_rmse: float = LIMITS["B"].rms_rad_s
 
 
 class UnifiedFiveTaskStats:
@@ -781,11 +898,26 @@ class UnifiedFiveTaskStats:
         self.clips = clips
         self.stage = task.stages[clips]
         self.scene = m.scenes[clips]
+        self.table_meta = m.table_meta[clips] if hasattr(m, "table_meta") else scene_tables(self.scene)
         self.start, self.end = m.clip_start[clips], m.clip_end[clips]
         self.recovery = m.recovery_complete[clips]
         self.present = self.scene[:, 0].bool()
         self.zero = (self.stage == 4) & ~task.recovery_clips[clips]
         self.loaded = self.zero & self.present
+        self.zero_ids = self.zero.nonzero().flatten()
+        cuts = getattr(getattr(m, "commands", None), "zero_start", None)
+        self.cut = (cuts if cuts is not None else zero_start_frames(m))[clips] - self.start
+        self.moving = self.zero & (self.cut > 0)
+        # Count policy transitions independently of the clamped reference index.
+        self.transitions = torch.where(self.moving, self.cut + EVAL_HOLD, self.end - self.start)
+        self.stand_length = int(self.transitions[self.zero_ids].max()) if len(self.zero_ids) else 0
+        self.stand_trace = []
+        self.stand_rows = []
+        self.stand_limits = {
+            kind: replace(lim, rms_mps=limits.loaded_stand_speed_rmse if kind in "BD" else limits.stand_speed_rmse,
+                          rms_rad_s=limits.loaded_stand_yaw_rmse if kind in "BD" else limits.stand_yaw_rmse)
+            for kind, lim in LIMITS.items()
+        }
         self.active = torch.ones_like(clips, dtype=torch.bool)
         self.prev_xy = m.root_p[self.start, :2]
         self.yaw_u = init_causal_yaw_u(m.root_R[self.start])
@@ -793,17 +925,70 @@ class UnifiedFiveTaskStats:
         half = (m.box_rot[self.start, 2].abs() * self.scene[:, 1:4]).sum(-1)
         self.init_box_bot = m.box_pos[self.start, 2] - half
         for name in ("failed", "nonfinite", "true_lifted", "acquired", "terminal_grasp", "upright",
-                     "placement_ok", "placement_and_recovery_ok", "lift_ok"):
+                     "placement_ok", "placement_and_recovery_ok", "lift_ok",
+                     "drop_failed", "vel_slip_failed", "in_drop_dip"):
             setattr(self, name, torch.zeros_like(self.active))
         for name in ("both_run", "release_run", "post_steps", "single_loss", "dual_loss", "dual_run",
-                     "max_dual_streak", "dual_detach_events", "loss_run", "max_loss_run", "samples"):
+                     "max_dual_streak", "dual_detach_events", "loss_run", "max_loss_run", "samples",
+                     "baseline_count", "drop_streak", "max_drop_streak", "drop_tail_count",
+                     "vz_count", "recovered_dip_count"):
             setattr(self, name, torch.zeros_like(clips))
-        for name in ("ref_path", "sim_path", "grasp_height", "max_drop", "min_rel_vz", "angle_ss", "pos_ss"):
+        for name in ("ref_path", "sim_path", "grasp_height", "baseline_sum", "max_drop", "min_rel_vz",
+                     "terminal_mean_drop", "angle_ss", "pos_ss"):
             setattr(self, name, torch.zeros_like(self.init_box_bot))
+        self.drop_tail_ring = self.init_box_bot.new_zeros((len(clips), CarryPhysicalStats.TERMINAL_DROP_WINDOW))
+        self._tail_slots = torch.arange(CarryPhysicalStats.TERMINAL_DROP_WINDOW, device=clips.device)[None, :]
+        self.vz_ring = self.init_box_bot.new_zeros((len(clips), CarryPhysicalStats.FALL_VEL_WINDOW))
         self.velocity_ss = torch.zeros_like(m.root_p[self.start])
         self.position_errors = []
 
-    def _grasp(self, both, neither, state, cmd, dest):
+    def begin(self, state):
+        """Capture the actual reset pose before the first action, including reset noise."""
+        if self.stand_length:
+            self._stand_sample(state, torch.zeros_like(self.zero), torch.zeros_like(self.zero))
+
+    def _stand_sample(self, state, unsafe, moving_cmd):
+        p, rot, v, w = state[:4]
+        i = self.zero_ids
+        yaw = torch.atan2(rot[i, 1, 0], rot[i, 0, 0])
+        vx, vy = v[i, :2].unbind(-1)
+        c, s = yaw.cos(), yaw.sin()
+        self.stand_trace.append(torch.stack((p[i, 0], p[i, 1], yaw, v[i, :2].norm(dim=-1), w[i, 2],
+                                             unsafe[i], moving_cmd[i], c * vx + s * vy, c * vy - s * vx), -1))
+
+    def _stand_scores(self, speed):
+        stopped = torch.zeros_like(self.zero)
+        if not self.stand_length:
+            return stopped
+        trace = torch.stack(self.stand_trace).cpu()
+        tail_rms = []
+        self.stand_rows = []
+        # Transfer the small 05 cohort once, outside the simulation loop.
+        info = torch.stack((self.clips, self.cut, self.transitions, self.loaded.long()), -1)[self.zero_ids]
+        for j, (i, (clip, cut, end, loaded)) in enumerate(zip(self.zero_ids.tolist(), info.tolist())):
+            kind = ("D" if loaded else "C") if cut else ("B" if loaded else "A")
+            segment = trace[cut:end + 1, j].numpy()
+            row = measure(kind, segment[:, :5], expected_steps=end - cut,
+                          safe=not segment[1:, 5].any(), limits=self.stand_limits[kind])
+            # Expose component diagnostics on exactly the same complete dwell tail as T_B.
+            if row["rms_mps"] is None:
+                tail_rms.append(trace.new_full((3,), torch.nan))
+            else:
+                tail_rms.append(trace[cut:end + 1, j][-TAIL:, [7, 8, 4]].square().mean(0).sqrt())
+            before = int(trace[1:cut + 1, j, 6].sum())
+            after = int(segment[1:, 6].sum())
+            if after or (cut and not before):
+                row["failures"].append("invalid_command")
+                row["passed"] = False
+            row.update(world=i, clip=self.motion.names[clip], cut=cut,
+                       moving_steps_before=before, moving_steps_after=after)
+            self.stand_rows.append(row)
+        speed[self.zero_ids] = torch.stack(tail_rms).to(speed)
+        stopped[self.zero_ids] = stopped.new_tensor([r["passed"] for r in self.stand_rows])
+        return stopped
+
+    def _grasp(self, both, neither, state, cmd, dest, bottom, end):
+        P = CarryPhysicalStats
         # For loaded standing use the legacy five-step acquisition window.
         self.both_run = torch.where(self.active & both, self.both_run + 1, 0)
         self.release_run = torch.where(self.active & neither, self.release_run + 1, 0)
@@ -821,14 +1006,56 @@ class UnifiedFiveTaskStats:
         self.max_loss_run = self.max_loss_run.maximum(self.loss_run)
         height = state[6][:, 2] - state[0][:, 2] - (cmd[:, 9] if cmd.shape[1] == 10 else 0.)
         self.grasp_height = torch.where(acquire, height, self.grasp_height)
-        self.max_drop = self.max_drop.maximum(torch.where(post, self.grasp_height - height, 0.))
-        self.min_rel_vz = self.min_rel_vz.minimum(torch.where(post, state[8][:, 2] - state[2][:, 2], 0.))
+        in_base_win = post & (self.post_steps >= P.GRASP_BASELINE_START) & (self.post_steps <= P.GRASP_BASELINE_END)
+        baseline = torch.where(self.baseline_count > 0,
+                               self.baseline_sum / self.baseline_count.clamp_min(1),
+                               self.grasp_height)
+        drop = baseline - height
+        sample_base = in_base_win & (drop <= P.MAX_HARD_BOX_DROP_M)
+        self.baseline_sum = self.baseline_sum + torch.where(sample_base, height, 0.)
+        self.baseline_count = self.baseline_count + sample_base
+        rel_vz = state[8][:, 2] - state[2][:, 2]
+        self.drop_tail_ring = torch.where(
+            post[:, None], torch.cat((self.drop_tail_ring[:, 1:], drop[:, None]), dim=1), self.drop_tail_ring)
+        self.drop_tail_count = torch.where(
+            post, (self.drop_tail_count + 1).clamp_max(P.TERMINAL_DROP_WINDOW), self.drop_tail_count)
+        tail_mask = self._tail_slots >= (P.TERMINAL_DROP_WINDOW - self.drop_tail_count[:, None])
+        term_mean = torch.where(tail_mask, self.drop_tail_ring, 0.).sum(-1) / self.drop_tail_count.clamp_min(1)
+        self.terminal_mean_drop = torch.where(post & end, term_mean, self.terminal_mean_drop)
+        self.vz_ring = torch.where(
+            post[:, None], torch.cat((self.vz_ring[:, 1:], rel_vz[:, None]), dim=1), self.vz_ring)
+        self.vz_count = torch.where(
+            post, (self.vz_count + 1).clamp_max(P.FALL_VEL_WINDOW), self.vz_count)
+        vz_mean3 = self.vz_ring.sum(-1) / P.FALL_VEL_WINDOW
+        cur_deep = drop > P.MAX_RELATIVE_BOX_DROP_M
+        prev_streak = self.drop_streak
+        self.drop_streak = torch.where(post, torch.where(cur_deep, prev_streak + 1, 0), prev_streak)
+        self.max_drop_streak = self.max_drop_streak.maximum(self.drop_streak)
+        step_drop_fail = post & (
+            (drop > P.MAX_HARD_BOX_DROP_M)
+            | (self.drop_streak >= P.MAX_DROP_STREAK)
+            | (bottom < P.MIN_BOX_BOTTOM_M)
+            | (end & (term_mean > P.MAX_RELATIVE_BOX_DROP_M))
+        )
+        step_vel_fail = post & (
+            (rel_vz < -P.MAX_INSTANT_FALL_VEL_MPS)
+            | ((self.vz_count >= P.FALL_VEL_WINDOW) & (vz_mean3 < -P.MAX_RELATIVE_BOX_FALL_VEL_MPS))
+        )
+        step_any = step_drop_fail | step_vel_fail
+        closed_dip = post & self.in_drop_dip & ~cur_deep & ~step_any & (prev_streak < P.MAX_DROP_STREAK)
+        self.recovered_dip_count = self.recovered_dip_count + closed_dip
+        self.in_drop_dip = torch.where(post, cur_deep & ~step_any, self.in_drop_dip)
+        self.drop_failed |= step_drop_fail
+        self.vel_slip_failed |= step_vel_fail
+        self.max_drop = self.max_drop.maximum(torch.where(post, drop, 0.))
+        self.min_rel_vz = self.min_rel_vz.minimum(torch.where(post, rel_vz, 0.))
 
     def _track(self, state, cmd, dest):
         m, lim = self.motion, self.limits
         valid = self.active & ~self.failed
         valid &= (self.stage != 0) | (self.end - dest < lim.lift_tail_steps)
-        valid &= ~self.zero | (self.end - dest < lim.stand_tail_steps)
+        # Keep native box diagnostics on the full zero-command phase, excluding the approach.
+        valid &= ~self.zero | (dest > self.start + self.cut)
         R = state[1]
         finite_R = torch.isfinite(R).all(dim=(-2, -1))
         R_safe = torch.where(finite_R[:, None, None], R, torch.eye(3, device=R.device, dtype=R.dtype))
@@ -855,8 +1082,8 @@ class UnifiedFiveTaskStats:
         dest = frame + 1
         terminal = self.active & (dest >= self.end)
         both, neither = contacts[:, 2:].all(-1), ~contacts[:, 2:].any(-1)
-        self._grasp(both, neither, state, cmd, dest)
         bottom = self.task.box_bottom(state, self.scene)
+        self._grasp(both, neither, state, cmd, dest, bottom, dest >= self.end)
         # Compare in the original height coordinates to avoid cancellation at exactly 5 cm.
         raised = bottom >= self.init_box_bot + .05
         self.true_lifted |= self.active & (self.stage == 0) & raised & (self.both_run >= 2)
@@ -870,7 +1097,12 @@ class UnifiedFiveTaskStats:
         tilt = (rzz < -.30) | ((rzz < .35) & ~(forward & bend))
         carrying = ((self.stage == 0) & self.true_lifted) | (self.stage == 1) | self.loaded
         drop = (bottom < .03) | ((box[:, :2] - p[:, :2]).norm(dim=-1) > .90)
-        self.failed |= self.active & (~finite | (p[:, 2] < .18) | tilt | (carrying & drop))
+        unsafe = ~finite | (p[:, 2] < .18) | tilt | (carrying & drop)
+        if len(self.stand_trace) <= self.stand_length and self.stand_length:
+            if not self.stand_trace:
+                raise RuntimeError("call begin(reset_state) before scoring zero stands")
+            self._stand_sample(state, ~finite | (~self.active & unsafe), (cmd[:, :3].abs() > 1e-6).any(-1))
+        self.failed |= self.active & unsafe
         self.sim_path += torch.where(self.active & finite, (p[:, :2] - self.prev_xy).norm(dim=-1), 0.)
         self.prev_xy = p[:, :2].clone()
         path_delta = self.motion.root_p[dest, :2] - self.motion.root_p[frame, :2]
@@ -879,12 +1111,11 @@ class UnifiedFiveTaskStats:
         self.upright |= terminal & self.task.upright(state)
         self.terminal_grasp |= terminal & both
         self.lift_ok |= terminal & self.true_lifted & raised & both & self.upright
-        table = self.scene[:, 7:10]
-        top = table[:, 2] + TABLE_HALF_SIZE[2]
+        delta, half_xy, top, is_floor = place_geometry(box, self.scene, self.table_meta)
         xy_err = (box[:, :2] - self.motion.box_pos[self.end, :2]).norm(dim=-1)
         floor = (bottom <= .04) & (xy_err <= .25)
-        on_table = ((box[:, :2] - table[:, :2]).abs() <= TABLE_HALF_SIZE[0]).all(-1) & ((bottom - top).abs() <= .04)
-        stable = torch.where(top <= .04, floor, on_table) & (vel.norm(dim=-1) <= .15) & (omega.norm(dim=-1) <= .50)
+        on_table = (delta.abs() <= half_xy).all(-1) & ((bottom - top).abs() <= .04)
+        stable = torch.where(is_floor, floor, on_table) & (vel.norm(dim=-1) <= .15) & (omega.norm(dim=-1) <= .50)
         self.placement_ok |= terminal & (self.stage == 2) & self.present & stable & (self.release_run >= 2)
         self.placement_and_recovery_ok = self.placement_ok & (~self.recovery | self.upright)
         self.active &= ~terminal
@@ -898,15 +1129,15 @@ class UnifiedFiveTaskStats:
         p95 = torch.nanquantile(torch.stack(self.position_errors), .95, dim=0)
         box_ok = (pos <= lim.box_rmse_m) & (p95 <= lim.box_p95_m) & (angle <= lim.box_angle_rmse_rad)
         vel_ok = (speed[:, :2].amax(-1) <= lim.xy_speed_rmse) & (speed[:, 2] <= lim.yaw_rate_rmse)
-        stopped = (speed[:, :2].norm(dim=-1) <= lim.stand_speed_rmse) & (speed[:, 2] <= lim.stand_yaw_rmse)
+        stopped = self._stand_scores(speed)
         tb = torch.where((self.stage == 0) | (self.stage == 2), box_ok,
                          torch.where(self.stage == 1, vel_ok & box_ok, torch.where(self.zero, stopped, vel_ok)))
-        tb &= self.samples > 0
+        tb &= self.zero | (self.samples > 0)
         checks = dict(acquired=self.acquired, terminal_load=self.terminal_grasp & self.upright,
                       safe=~self.failed, no_sustained_loss=self.max_loss_run < 3,
                       event_cap=self.dual_detach_events <= 2,
                       fraction_cap=(self.post_steps > 0) & (50 * self.dual_loss <= self.post_steps),
-                      descent_ok=self.min_rel_vz >= -.35, drop_ok=self.max_drop <= .04)
+                      descent_ok=~self.vel_slip_failed, drop_ok=~self.drop_failed)
         core = self.loaded & ~self.active & torch.stack(list(checks.values())).all(0)
         tiers = {f"S{k}": core & (self.max_dual_streak <= k) for k in range(3)}
         carry = self.acquired & self.terminal_grasp & self.upright & (self.max_dual_streak <= 2)
@@ -929,6 +1160,8 @@ class UnifiedFiveTaskStats:
                     single_loss_steps=self.single_loss, dual_loss_steps=self.dual_loss,
                     max_dual_streak=self.max_dual_streak, dual_detach_events=self.dual_detach_events,
                     max_cmd_comp_drop_m=self.max_drop, min_rel_vz_mps=self.min_rel_vz,
+                    max_drop_streak=self.max_drop_streak, recovered_dip_count=self.recovered_dip_count,
+                    terminal_mean_drop_m=self.terminal_mean_drop,
                     sim_path=self.sim_path, ref_path=self.ref_path, tracking_samples=self.samples,
                     vx_rmse=speed[:, 0], vy_rmse=speed[:, 1], wz_rmse=speed[:, 2],
                     box_pos_rmse_m=pos, box_pos_p95_m=p95, box_angle_rmse_rad=angle)
@@ -952,5 +1185,10 @@ class UnifiedFiveTaskStats:
             indices = mask.nonzero().flatten().tolist()
             counts[name] = dict(n=len(indices), **{k: sum(rows[k][i] for i in indices)
                                                    for k, v in scores.items() if v.dtype == torch.bool})
-        return dict(limits=asdict(self.limits), default_tier="S2", per_stage=counts,
+        for row in self.stand_rows:
+            row.update({key: rows[key][row["world"]] for key in ("P", "T_B", "Y", "S2", "max_dual_streak",
+                                                                    "dual_detach_fraction", "max_cmd_comp_drop_m")})
+        return dict(gate_scorer_version=VERSION, stand_by_kind=summarize(self.stand_rows), stand_worlds=self.stand_rows,
+                    stand_limits={k: asdict(v) for k, v in self.stand_limits.items()},
+                    limits=asdict(self.limits), default_tier="S2", per_stage=counts,
                     complete=(~self.active).tolist(), per_world=rows)

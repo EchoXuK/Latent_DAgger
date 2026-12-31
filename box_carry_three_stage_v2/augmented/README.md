@@ -17,11 +17,11 @@
 
 已删除命中轨迹开头双臂张开的 init 动作，以及它之前的等待/无用动作；从双臂收回并稳定后的第一帧开始。机器人、箱体、接触、桌面及来源时间索引同步裁剪，保留 50 Hz。训练直接读取本目录即可使用清理后的数据。
 
-全库裁剪 179 条，删除 551.92 秒前缀。[裁剪报告](../../logs/box_carry_init_cleanup_20261111/README.md)；原始文件备份：`/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_init_cleanup_20261111/backup`。
+全库裁剪 179 条，删除 551.92 秒前缀。[裁剪报告](../../logs/box_carry_init_cleanup_20261111/README.md)；原始文件备份：`/home/daji/users/Xukuan/Engineer/blinkmimic/logs/box_carry_init_cleanup_20261111/backup`。
 
 
 ## 2026-11-11：清除放置后的再次 init
 
-全库逐帧复扫后，266 条放置轨迹已裁掉再次张臂的尾段，共 195.54 秒。按用户要求保留轨迹及尽可能多的起身动作；本入口的三个搬箱阶段共 1,000 条。起身与张臂重叠时，在满足站高、躯干倾斜不超过 25° 后结束，或在手臂外展限幅前结束；无 init 前连续 0.5 秒稳定站姿的轨迹标记 recovery_complete=False，不再沿用完整起身标签。原 NPZ 保存在 `/home/daji/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111/backup`。
+全库逐帧复扫后，266 条放置轨迹已裁掉再次张臂的尾段，共 195.54 秒。按用户要求保留轨迹及尽可能多的起身动作；本入口的三个搬箱阶段共 1,000 条。起身与张臂重叠时，在满足站高、躯干倾斜不超过 25° 后结束，或在手臂外展限幅前结束；无 init 前连续 0.5 秒稳定站姿的轨迹标记 recovery_complete=False，不再沿用完整起身标签。原 NPZ 保存在 `/home/daji/users/Xukuan/Engineer/blinkmimic/logs/box_carry_terminal_init_cleanup_20261111/backup`。
 
 [全库清理与验证报告](../../logs/box_carry_terminal_init_cleanup_20261111/README.md) · [全部候选边界图](../../logs/box_carry_terminal_init_cleanup_20261111/review.html)
