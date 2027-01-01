@@ -1,14 +1,30 @@
 scene: table_carry
 physics_mode: hardware_500hz
 rates: {input: 100, policy: 50, heartbeat: 500, hud: 10, viewer: 50}
+viewer_camera:
+  elevation: -42.0  # degrees below the horizon
+  azimuth: -40.0    # degrees relative to the robot's heading
+  distance: 2.75    # metres from the look-at point
+  lookahead: 0.40   # metres ahead of the pelvis
 box:
+  preset: default
   half_size: [0.10, 0.10, 0.10]
   mass: 2.0
+table:
+  preset: default
+  heights: [0.43, 0.46]
 planner:
   approach_range_m: 0.85
-  place_range_m: 0.90
+  approach_stop_range_m: 0.38
+  place_range_m: 0.90  # visible table within reach when no table is directly underneath
+  place_settle_ticks: 15  # stop in carry before choosing the surface
   lift_ticks: 60
+  lift_stable_ticks: 30  # both wrists and upright
+  stand_stable_ticks: 25  # hands clear and upright
+  drop_ticks: 15  # ignore brief wrist contact gaps during pickup/carry
   release_ticks: 4
+  min_hand_distance_m: 0.15  # Hand FK pad distance below which a grasp is treated as missed (0 disables)
+  missed_grasp_ticks: 15  # 0.30 s consecutive close-hand ticks before aborting to FREE_MOVE
 gantry:
   height: 0.88
   lowered: 0.74
@@ -22,11 +38,14 @@ gantry:
 zero_lock: true
 velocity:
   limit: [0.8, 0.5, 1.0]
-  step: [0.1, 0.1, 0.15]
+  hold: [0.22, 0.25, 0.50]  # W/S m/s, A/D m/s, Q/E rad/s
+  adjust: [0.02, 0.05, 0.10]  # U/J, I/K, =/-
   acceleration: [1.0, 1.0, 2.0]
 safety:
   watchdog: 0.060
   tilt_deg: 55
+  pickup_bend_timeout_s: 3.0  # bounded forward bend window per pickup, 0 keeps the normal tilt limit
+  place_bend_timeout_s: 3.0  # bounded forward bend window per placement, 0 keeps the normal tilt limit
   hard_floor: 0.25
   stand_floor: 0.38
   torque_scale: 1.10

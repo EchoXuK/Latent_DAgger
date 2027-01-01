@@ -18,21 +18,30 @@ from deploy.sim.run_sim_loop import Simulator, viewer, pace
 
 
 class Script:
-    def __init__(self, name, hz):
+    def __init__(self, name, hz, scene="table_carry"):
         self.name = name
         self.phases = [("hover", .5, []), ("lock", 2, ["]"]), ("activate", .5, ["ENTER"])]
         if name == "estop":
-            self.phases += [("motion", .2, ["W"])]
+            self.phases += [("motion", .2, [])]
         else:
             self.phases += [("release", None, ["9"]),
                             ("empty_stand", 10 if name == "empty_stand" else 1, [])]
             if name == "full_cycle":
-                self.phases += [("approach_lift", 4.5, ["2", "W", "W"]),
-                                ("carry_move", 3., ["3", "X"]), ("lower_place", 3.5, ["4"])]
+                if scene == "floor_box":
+                    self.phases += [("floor_approach", 1.0, ["2"]),
+                                    ("approach_lift", 5.5, []),
+                                    ("carry_move", 3., ["3", "X"]),
+                                    ("lower_place", 7.0, ["4"])]
+                else:
+                    self.phases += [("approach_lift", 4.5, ["2"]),
+                                    ("carry_move", 3., ["3", "X"]),
+                                    ("lower_place", 5.2, ["4"])]
+                # Step back at 0.50 m/s from the default 0.22 m/s forward/back speed (+14 * 0.02).
+                self.phases += [("resume_move", 1.5, ["U"]*14+["S"]), ("stop", .5, ["-S"])]
         self.phases.append(("estop", 1, ["O"]))
         self.hz, self.index, self.start = hz, 0, 0
 
-    def step(self, i, gantry):
+    def step(self, i, gantry, manager):
         phase, duration, keys = self.phases[self.index]
         elapsed = i-self.start
         if duration is None and elapsed > 3*self.hz:
@@ -40,6 +49,17 @@ class Script:
         if (gantry == "SLACK" if duration is None else elapsed >= round(self.hz*duration)):
             self.start, self.index = i, self.index+1
             phase, _, keys = self.phases[self.index]
+        # Preserve the benchmark's original ramped commands independently of
+        # the interactive hold speeds. The grasp controller can still stop them.
+        if i == self.start:
+            if phase == "motion" or (phase == "approach_lift" and "2" in keys):
+                speed = .1 if phase == "motion" else .2
+                manager.request[0] = min(speed, manager.config["limit"][0])
+            elif phase == "floor_approach":
+                speed = min(.45, manager.config["limit"][0])
+                manager.request[0] = manager.velocity[0] = speed
+            elif phase == "approach_lift" and not keys:
+                manager._stop()
         return phase, keys if i == self.start else []
 
 
@@ -68,10 +88,20 @@ class Metrics:
                 self.locked_steps += 1
             if (len(self.rows[phase]) + 1) % sim.decimation == 0:
                 self.sample_stand(sim)
-        tilt = math.acos(np.clip(rotation(state.quat)[2, 2], -1, 1))
-        fell = state.pelvis_z < .25 or tilt > math.radians(55)
+        up = rotation(state.quat)[2]
+        tilt = math.acos(np.clip(up[2], -1, 1))
+        active = ctrl.state == "POLICY_ACTIVE"
+        placing = active and ctrl.manager.placing_box
+        picking = active and ctrl.manager.picking_floor
+        approaching = active and ctrl.manager.approaching_crouch
+        fell = (state.pelvis_z < ctrl.safety.cfg["hard_floor"]
+                or ctrl.safety.excessive_tilt(state, up, placing=placing,
+                                              picking=picking, approaching=approaching))
         self.falls += int(fell and not self.fallen)
-        self.fallen = fell
+        # A tumbling pelvis can cross the tilt limit repeatedly before hitting
+        # the ground. Count another fall only after getting back upright.
+        if fell or (state.pelvis_z >= .60 and up[2] >= .80):
+            self.fallen = fell
         c = state.contacts
         self.rows[phase].append((state.pelvis_z, tilt, int(c.left_wrist), int(c.right_wrist),
                                  sim.d.qpos[36:39].copy(), sim.d.qpos[:2].copy(), ctrl.state,
@@ -104,28 +134,28 @@ def run(args, cfg):
     server, client = InProcBridge.pair()
     keyboard = Keyboard(args.input_type == "keyboard")
     demo = args.scripted_demo
-    script = Script(demo, sim.hz) if demo else None
+    script = Script(demo, sim.hz, sim.scene) if demo else None
     metrics = Metrics()
     i = 0
     requested = None
     rates = cfg["rates"]
-    with viewer(sim, keyboard, args.headless) as view, keyboard.active():
+    with viewer(sim, keyboard, args.headless, ctrl) as view, keyboard.active():
         deadline = time.monotonic()
         try:
             while not ctrl.done(i/sim.hz):
                 t = i/sim.hz
-                phase, keys = script.step(i, sim.gantry.state) if demo else ("interactive", [])
-                if i % (sim.hz//rates["input"]) == 0:
-                    keys = keys + keyboard.poll()
+                phase, keys = script.step(i, sim.gantry.state, ctrl.manager) if demo else ("interactive", [])
                 if view and not view.is_running():
                     keys = ["O"]
+                elif i % (sim.hz//rates["input"]) == 0:
+                    keys = keys + keyboard.poll()
                 if "O" in keys:
                     keys = ["O"]
                     if requested is None:
                         requested = i
                 if "[" not in keys and ctrl.state != "ESTOP":
                     for k in keys:
-                        if k in ("0", "9", "8", "B", "P"):
+                        if k in ("0", "9", "8", "B", "P", "N", "M"):
                             client.send(SimControlMsg(k))
                             sim.control(server.recv().key)
                 policy = i % sim.decimation == 0

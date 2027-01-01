@@ -6,6 +6,8 @@ import onnxruntime as ort
 
 from deploy.config import MODEL, G1_JOINT_NAMES, MOTORS, Q0, SCALE
 
+ARMS = slice(G1_JOINT_NAMES.index("left_shoulder_pitch_joint"), None)
+
 
 def rotation(quat):
     r = np.empty(9)
@@ -52,7 +54,7 @@ class OnnxRunner:
                     command=np.asarray(cmd, np.float32).reshape(1, 10),
                     alpha_d=np.array([[self.alpha_d]], np.float32))
 
-    def step(self, state, depth, cmd):
+    def step(self, state, depth, cmd, *, arm_return=0.):
         inputs = self.inputs(state, depth, cmd)
         if self.has_roi:
             actions, z, roi = self.session.run(["actions", "latent_z_b", "roi"], inputs)
@@ -61,4 +63,10 @@ class OnnxRunner:
             actions, z = self.session.run(["actions", "latent_z_b"], inputs)
             self.last_roi = None
         self.previous = actions[0]
-        return Q0+SCALE*self.previous, self.previous, z[0]
+        if arm_return:
+            # Actions are offsets from Q0. Keep balance and gait under policy
+            # control, and feed the applied arm offsets into the next frame.
+            self.previous = self.previous.copy()
+            self.previous[ARMS] *= 1.-arm_return
+        # The safety supervisor must always see the unmodified network output.
+        return Q0+SCALE*self.previous, actions[0], z[0]

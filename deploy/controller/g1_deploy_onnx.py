@@ -1,5 +1,6 @@
 """Wall-clock controller for a local simulator peer."""
 import logging
+import sys
 import time
 from threading import Event, Lock, Thread
 
@@ -15,12 +16,15 @@ def hud(ctrl, state):
     alpha = ctrl.runner.alpha_d
     gate = "--" if alpha is None else f"{alpha:.2f}"
     z, pitch, dz = ctrl.cmd[7:10]
+    forward, lateral, yaw = ctrl.manager.hold_speed
     wrists = state.contacts
-    print(f"\r{ctrl.state:19} {state.gantry:10} z={state.pelvis_z:.3f} "
-          f"{'Auto' if ctrl.manager.auto else 'Manual':6} mode={ctrl.manager.mode+1} "
+    dist = ctrl.hand_distance
+    hands = "--" if dist is None else f"{dist:.2f}m"
+    print(f"\r{state.gantry:10} {ctrl.display_status} z={state.pelvis_z:.3f} "
+          f"hold=[{forward:.2f},{lateral:.2f},{yaw:.2f}] "
           f"v={ctrl.cmd[:3].round(2)} alpha_d={gate} pose=[{z:.2f},{pitch:.2f},{dz:.2f}] "
-          f"W={int(wrists.left_wrist)}/{int(wrists.right_wrist)} {ctrl.reason or '':20}",
-          end="", flush=True)
+          f"W={int(wrists.left_wrist)}/{int(wrists.right_wrist)} H={hands}",
+          end="\033[K" if sys.stdout.isatty() else "", flush=True)
 
 
 class StateWatchdog:
@@ -60,14 +64,22 @@ class Heartbeat:
         self.thread = Thread(target=self.run)
         self.latest = None
         self.failure = None
+        self.display_speed = None
+        self.display_status = None
 
-    def publish(self, command, keys):
+    def publish(self, command, keys, hold_speed=None, status=None):
         with self.lock:
             if self.failure:
                 raise self.failure
             for k in keys:
-                if k in ("9", "8", "P", "B", "0"):
+                if k in ("9", "8", "P", "B", "0", "N", "M"):
                     self.link.send(SimControlMsg(k))
+            if hold_speed is not None and tuple(hold_speed) != self.display_speed:
+                self.display_speed = tuple(hold_speed)
+                self.link.send(SimControlMsg("HOLD:" + ",".join(map(str, self.display_speed))))
+            if status is not None and status != self.display_status:
+                self.display_status = status
+                self.link.send(SimControlMsg("STATUS:" + status))
             self.latest = (time.monotonic(), command)
 
     def run(self):
@@ -134,8 +146,11 @@ def main():
                     if policy:
                         infer = max(infer, now-.002)+1/rates["policy"]
                     low = ctrl.tick(now, state, pending, policy)
-                    controls = [] if ctrl.state == "ESTOP" or "[" in pending else pending
-                    beat.publish(low, controls)
+                    if ctrl.state == "ESTOP":
+                        beat.publish(low, [])
+                    else:
+                        beat.publish(low, [] if "[" in pending else pending, ctrl.manager.hold_speed,
+                                     ctrl.display_status)
                     pending.clear()
                     if ctrl.done(now):
                         with beat.lock:

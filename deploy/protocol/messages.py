@@ -21,6 +21,9 @@ class DepthFrame:
     place_table_height: float = 0.
     place_table_range: float = 0.
     pickup_visible: bool = False
+    # Simulated surface height under the box center, even when occluded.
+    support_height: float = 0.
+    box_half_height: float = 0.
 
 
 @dataclass

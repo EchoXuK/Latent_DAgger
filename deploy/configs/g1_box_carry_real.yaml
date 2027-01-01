@@ -1,0 +1,103 @@
+physics_mode: hardware_500hz
+rates: {input: 100, policy: 50, heartbeat: 500, hud: 10}
+box:
+  preset: default
+  half_size: [0.10, 0.10, 0.10]
+  mass: 2.0
+planner:
+  direct_mode_select: true
+  approach_range_m: 0.85
+  approach_stop_range_m: 0.38
+  place_range_m: 0.90
+  place_settle_ticks: 15
+  lift_ticks: 60
+  lift_stable_ticks: 30
+  stand_stable_ticks: 25
+  drop_ticks: 15
+  release_ticks: 4
+  min_hand_distance_m: 0.15
+  missed_grasp_ticks: 15
+zero_lock: false
+velocity:
+  limit: [0.80, 0.50, 1.00]
+  hold: [0.70, 0.50, 1.00]   # left stick full-throw vx/vy (m/s), right stick wz (rad/s)
+  backward_limit: 0.35       # cap reverse speed (-vx) to reduce rear-stumble risk
+  adjust: [0.05, 0.05, 0.10]
+  acceleration: [1.0, 1.0, 2.0]
+  ramp_motion: true
+gamepad:
+  stick_engage: 0.85
+  stick_release: 0.70
+  trigger_threshold: 0.50
+safety:
+  watchdog: 0.25
+  blackbox_frames: 2000
+  tilt_deg: 55
+  pickup_bend_timeout_s: 3.0
+  place_bend_timeout_s: 3.0
+  hard_floor: 0.25
+  stand_floor: 0.38
+  torque_scale: 1.10
+  torque_streak: 5
+  # 29-DoF in G1_JOINT_NAMES order: legs x2, waist, arms x2
+  damping_kd:
+    - 8.0
+    - 8.0
+    - 6.0
+    - 8.0
+    - 4.0
+    - 4.0
+    - 8.0
+    - 8.0
+    - 6.0
+    - 8.0
+    - 4.0
+    - 4.0
+    - 5.0
+    - 4.0
+    - 4.0
+    - 3.0
+    - 3.0
+    - 3.0
+    - 3.0
+    - 2.0
+    - 1.5
+    - 1.5
+    - 3.0
+    - 3.0
+    - 3.0
+    - 3.0
+    - 2.0
+    - 1.5
+    - 1.5
+  passive_kd:
+    - 4.0
+    - 4.0
+    - 3.0
+    - 4.0
+    - 2.0
+    - 2.0
+    - 4.0
+    - 4.0
+    - 3.0
+    - 4.0
+    - 2.0
+    - 2.0
+    - 2.5
+    - 2.0
+    - 2.0
+    - 1.5
+    - 1.5
+    - 1.5
+    - 1.5
+    - 1.0
+    - 1.0
+    - 1.0
+    - 1.5
+    - 1.5
+    - 1.5
+    - 1.5
+    - 1.0
+    - 1.0
+    - 1.0
+  log_dir: blackbox_real

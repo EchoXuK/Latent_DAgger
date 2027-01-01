@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "models/g1_student_v4_9450.onnx"
 CONFIG = ROOT / "configs/g1_box_carry_sim2sim.yaml"
 MODES = {"hardware_500hz": 500, "train_parity_200hz": 200}
-SCENES = ("table_carry", "floor_box", "empty")
+SCENES = ("table_carry", "floor_box", "empty", "multi_box", "box_34_30_29", "long_table")
+BOX_PRESET_NAMES = ("default", "small", "wide", "tall", "large", "box34_w30", "box34_w34", "box34_w29")
+TABLE_PRESET_NAMES = ("default", "low", "mid_low", "mid_high", "high")
 
 
 def config(path=CONFIG):
@@ -42,8 +44,13 @@ def arguments(role):
     p.add_argument("--transport", choices=["tcp", "unix", "inproc"], default="inproc" if role == "local" else "tcp")
     p.add_argument("--endpoint")
     p.add_argument("--scene", choices=SCENES)
+    p.add_argument("--box-preset", choices=BOX_PRESET_NAMES)
+    p.add_argument("--table-preset", choices=TABLE_PRESET_NAMES)
     p.add_argument("--physics-mode", choices=MODES)
     p.add_argument("--headless", action="store_true")
+    if role != "controller":
+        p.add_argument("--viewer", choices=["control", "native"], default="control",
+                       help="robot hotkeys in control view, terminal-only control with native MuJoCo UI")
     p.add_argument("--input-type", choices=["keyboard", "none"], default="keyboard")
     p.add_argument("--onnx", type=Path, default=MODEL)
     p.add_argument("--auto-engage", action="store_true")
@@ -55,6 +62,8 @@ def arguments(role):
     if (role == "local") != (args.transport == "inproc") or (args.scripted_demo and role != "local"):
         p.error("use deploy.run_sim2sim for inproc and scripted demos, tcp/unix for separate peers")
     cfg = config(args.config)
+    if role != "controller":
+        cfg["viewer"] = args.viewer
     if args.scene:
         cfg["scene"] = args.scene
     elif args.scripted_demo == "empty_stand":
@@ -63,6 +72,14 @@ def arguments(role):
         cfg["physics_mode"] = args.physics_mode
     if args.safety_harness:
         cfg["gantry"]["safety_harness"] = True
+    if args.box_preset or args.table_preset:
+        from deploy.sim.scene_builder import BOX_PRESETS, TABLE_PRESETS
+        if args.box_preset:
+            preset = BOX_PRESETS[args.box_preset]
+            cfg["box"] = dict(preset=args.box_preset, half_size=list(preset["half_size"]),
+                              mass=float(preset["mass"]), rgba=list(preset["rgba"]))
+        if args.table_preset:
+            cfg["table"] = dict(preset=args.table_preset, heights=list(TABLE_PRESETS[args.table_preset]))
     if cfg["rates"]["policy"] != 50:
         p.error("the exported history and planner require 50 Hz")
     return args, cfg
