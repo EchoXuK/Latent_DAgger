@@ -13,7 +13,7 @@ import torch
 from mjlab.entity import EntityCfg
 
 from .table_geom import DEFAULT_SLAB, TableSpec, reference_table_spec
-from .cmd_gen import CommandLib, reference_modes
+from .cmd_gen import CommandLib, reference_modes, zero_start_frames
 from .dr import DomainRandCfg
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec, get_robot
@@ -141,7 +141,7 @@ def task_robot(name: str, task: str, *, dr_profile: str = "base") -> RobotSpec:
         robot = replace(robot, dr=dr, com_range=((-0.03, .03), (-.05, .05), (-.05, .05)))
     bodies = tuple(name.replace("wrist_yaw", "palm") for name in robot.tracked_bodies)
     return replace(robot, mjcf_path=str(CARRY_ASSET), robot_cfg=robot_cfg, tracked_bodies=bodies,
-                   motion_dir=str(DEFAULT_MOTIONS), njmax=2000, nconmax=512)
+                   motion_dir=str(DEFAULT_MOTIONS), njmax=2000, nconmax=128)
 
 
 def scene_entities(clutter_count: int = 0) -> dict[str, EntityCfg]:
@@ -286,11 +286,32 @@ class CarryMotionLib(MotionLib):
         self.box_rot = quat_to_mat(quat)
         self.commands = (CommandLib(self, torch.cat(mode_ids), cmd_dim=cmd_dim, safe_yaw_cmd=safe_yaw_cmd)
                          if with_commands else None)
+        self.empty_arm_rest_q = self._empty_arm_rest(joint_names)
         if with_commands:
             self.recovery_complete = torch.tensor(
                 [(row.get("recovery_complete") or "").strip().lower() == "true" for row in records.values()],
                 device=device,
             )
+
+    def _empty_arm_rest(self, joint_names):
+        """Mirror the median pose of empty stands, excluding the braking prefix."""
+        empty = (self.clip_stage == 4) & ~self.is_recovery_stage & ~self.scenes[:, 0].bool()
+        frames = torch.arange(self.num_frames, device=self.q.device)
+        mask = empty[self.clip_id] & (frames >= zero_start_frames(self)[self.clip_id])
+        if not mask.any():
+            return None
+        arm_idx = [i for i, name in enumerate(joint_names)
+                   if any(part in name for part in ("shoulder", "elbow", "wrist"))]
+        positions = {joint_names[i]: j for j, i in enumerate(arm_idx)}
+        median = self.q[mask][:, arm_idx].median(dim=0).values
+        sym = torch.empty_like(median)
+        for name, left in positions.items():
+            if name.startswith("left_"):
+                right = positions[name.replace("left_", "right_", 1)]
+                sign = -1 if "roll" in name or "yaw" in name else 1
+                sym[left] = .5 * (median[left] + sign * median[right])
+                sym[right] = sign * sym[left]
+        return sym.detach().clone()
 
     def scene(self, f):
         """Per-clip presence, half size and two support centers."""

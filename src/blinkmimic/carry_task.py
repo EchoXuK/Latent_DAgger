@@ -44,19 +44,37 @@ def zero_move_command(cmd):
 
 
 def stop_stability(speed_sq, yaw_sq, feet_speed, joint_speed_sq, both_feet, carrying,
-                   drift_xy_sq=None, drift_yaw_sq=None):
+                   drift_xy_sq=None, drift_yaw_sq=None, empty_pose_score=None, empty_pose_weight: float = 0.,
+                   v4_zero_stop: bool = False):
     """Non-positive student cost before the upright mask and time integration."""
-    brake = _gaussian(speed_sq, torch.where(carrying, .40, .25)) * _gaussian(yaw_sq, .35)
+    if v4_zero_stop:
+        brake_speed = (.50 * _sharp(speed_sq, torch.where(carrying, .60, .45))
+                       + .50 * _gaussian(speed_sq, torch.where(carrying, .40, .25)))
+        brake_yaw = .50 * _sharp(yaw_sq, .50) + .50 * _gaussian(yaw_sq, .35)
+        brake = brake_speed * brake_yaw
+    else:
+        brake = _gaussian(speed_sq, torch.where(carrying, .40, .25)) * _gaussian(yaw_sq, .35)
     root = _sharp(speed_sq, torch.where(carrying, .015, .020)) * _sharp(yaw_sq, .012)
     if drift_xy_sq is not None and drift_yaw_sq is not None:
         anchor = _sharp(drift_xy_sq, .010, eps=2e-4) * _sharp(drift_yaw_sq, .008, eps=2e-4)
         root = .4 * root + .6 * (root * anchor)
     joint = _gaussian(joint_speed_sq, .40)
-    hold = .20 * _gaussian(feet_speed.mean(-1), .04) + torch.where(
+    feet_still = _gaussian(feet_speed.mean(-1), .04)
+    if v4_zero_stop:
+        feet_still = .50 * feet_still + .50 * _sharp(feet_speed.mean(-1), .025)
+    hold = .20 * feet_still + torch.where(
         carrying, .30 * both_feet + .40 * root + .10 * joint, .20 * both_feet + .45 * root + .15 * joint)
-    t = ((.10 - speed_sq.clamp_min(1e-12).sqrt()) / .02).clamp(0., 1.)
+    onset, width = (.16, .06) if v4_zero_stop else (.10, .02)
+    t = ((onset - speed_sq.clamp_min(1e-12).sqrt()) / width).clamp(0., 1.)
     # Gate positive hold credit, so increasing speed cannot erase a penalty.
-    return (.35 * brake + .65 * (t.square() * (3. - 2. * t)) * hold - 1.).clamp_max(0.)
+    smooth = t.square() * (3. - 2. * t)
+    legacy = (.35 * brake + .65 * smooth * hold - 1.).clamp_max(0.)
+    if empty_pose_score is None or empty_pose_weight <= 0.:
+        return legacy
+    w_p = min(max(float(empty_pose_weight), 0.), .45)
+    empty_cost = ((.35 * (1. - w_p)) * brake + (.65 * (1. - w_p)) * smooth * hold
+                  + w_p * empty_pose_score - 1.).clamp_max(0.)
+    return torch.where(carrying, legacy, empty_cost)
 
 
 class CarryStudentTask:
@@ -68,6 +86,13 @@ class CarryStudentTask:
         self.feet = [bodies.index(f"{side}_ankle_roll_link") for side in ("left", "right")]
         self.arms = [i for i, name in enumerate(joint_names)
                      if any(part in name for part in ("shoulder", "elbow", "wrist"))]
+        self.waist = [i for i, name in enumerate(joint_names) if "waist" in name]
+        rest = getattr(motion, "empty_arm_rest_q", None)
+        # Physical-only evaluation stubs have no joint defaults or posture reward.
+        self.arm_rest_q = None
+        if hasattr(mdp, "default_q"):
+            self.arm_rest_q = (rest.detach().to(mdp.default_q).clone() if rest is not None
+                               else mdp.default_q[self.arms].clone())
         self.stages = torch.tensor([stage_index(stage) for stage in motion.stages], device=motion.scenes.device)
         self.recovery_clips = getattr(motion, "is_recovery_stage", self.stages == 4)
 
@@ -188,7 +213,7 @@ class CarryStudentTask:
                 | (carrying & ((bottom < .03) | (xy > .75) | (dz_err > .35)))
                 | ~torch.isfinite(p).all(-1) | ~torch.isfinite(R).all((-2, -1)))
 
-    def student_tracking(self, state, frame, strict, stages, *, soft, stop_active=None, ramp_active=None,
+    def student_tracking(self, state, frame, strict, stages, *, soft, stop_active=None, ramp_active=None, vel_active=None,
                          keep_local_safety=False, cmd=None, causal_heading=None, ref_heading=None):
         tracking = strict
         if any(stages) or (keep_local_safety and ramp_active is not None):
@@ -203,10 +228,13 @@ class CarryStudentTask:
             tracking = torch.where(local, safety, strict)
         if ramp_active is not None:
             tracking = torch.where(ramp_active, safety if keep_local_safety else torch.zeros_like(tracking), tracking)
-        if stop_active is not None:
+        if stop_active is not None or vel_active is not None:
             stop = (self.stop_safety(state, self.mdp.motion.scene(frame), cmd, soft=soft)
                     if keep_local_safety else torch.zeros_like(tracking))
-            tracking = torch.where(stop_active, stop, tracking)
+            if vel_active is not None:
+                tracking = torch.where(vel_active, stop, tracking)
+            if stop_active is not None:
+                tracking = torch.where(stop_active, stop, tracking)
         return tracking
 
     def track_cap(self, frame):
@@ -223,9 +251,14 @@ class CarryStudentTask:
                zero_cmd_stab_weight: float = 0., table_pen_weight: float = 0., stage=None, recovery=None,
                loaded05_slip_weight: float = 0., loaded05_detach_weight: float = 0.,
                loaded05_box_still_weight: float = 0., wrist_joint=None,
-               zero_cmd_cont_stab_weight: float = 0., stop_active=None, ramp_active=None,
+               zero_cmd_cont_stab_weight: float = 0., stop_active=None, ramp_active=None, vel_active=None,
                pure_cmd_override: bool = False, both_feet_prob=None, causal_heading=None, ramp_aligned=False,
-               dwell_drift=None, table_meta=None, cmd_causal_align: bool = False, local_ref_reward: bool = False):
+               dwell_drift=None, table_meta=None, cmd_causal_align: bool = False, local_ref_reward: bool = False,
+               v4_idle_posture: bool = False, idle_arm_rest_weight: float = .25,
+               idle_waist_zero_weight: float = .15, idle_stop_pose_weight: float = .35,
+               idle_arm_quad_weight: float = .8, v4_table_clearance: bool = False,
+               v4_zero_stop: bool = False, zero_cmd_action_rate_mult: float = 2.5,
+               v4_cmd_decouple: bool = False):
         root_pos, root_rot, velocity, angular_velocity, _, joint_velocity = state[:6]
         box_pos, box_rot, box_vel, box_omega = state[6:10]
         present = scene[..., 0].bool()
@@ -238,7 +271,15 @@ class CarryStudentTask:
             gait = terms["gait_slip"] + terms["gait_phase"] + move * terms["gait_clear"]
         else:
             gait = contact_weight * (contacts[..., :2] * (_gaussian(feet_speed, .30) - 1.)).mean(-1)
-        regularization = (cfg.w_action_rate * terms["action_rate"]
+        scale_rate = v4_zero_stop and zero_cmd_action_rate_mult != 1.
+        if scale_rate or zero_cmd_cont_stab_weight > 0:
+            active_zero = zero_move_command(cmd)
+            if stop_active is not None:
+                active_zero = active_zero | stop_active
+        action_rate = terms["action_rate"]
+        if scale_rate:
+            action_rate = action_rate * torch.where(active_zero, float(zero_cmd_action_rate_mult), 1.)
+        regularization = (cfg.w_action_rate * action_rate
                           + cfg.w_joint_limit * terms["joint_limit"] + gait) * CONTROL_DT
         if "self_col_h_cost" in terms:
             # Both student scores are rebuilt from unregularized tracking terms below.
@@ -257,6 +298,8 @@ class CarryStudentTask:
         override = None
         if pure_cmd_override:
             override = stop_active
+            if vel_active is not None:
+                override = vel_active if override is None else override | vel_active
             if ramp_active is not None and not ramp_aligned:
                 override = ramp_active if override is None else override | ramp_active
         heading = yaw_mat(root_rot)
@@ -302,17 +345,31 @@ class CarryStudentTask:
         carrying = present & (mode == CommandMode.CARRY_MOVE)
         stable_box = torch.where(carrying, both_hands * carry_held, 0.) * CONTROL_DT
         reference_reward = style + .4 * absolute + stable_box
+        empty_pose_score = None
+        if v4_idle_posture:
+            torso_R = terms.get("torso_R", root_rot)
+            q_cur = state[4]
+            torso_up = torso_R[..., 2, 2].clamp(0., 1.)
+            arm_rest = self.arm_rest_q.to(device=q_cur.device, dtype=q_cur.dtype)
+            arm_mse = (q_cur[..., self.arms] - arm_rest).square().mean(-1)
+            r_arm_pose = (.50 * _sharp(arm_mse, .65) + .35 * _gaussian(arm_mse, .35)
+                          + .15 * _gaussian(arm_mse, .15))
+            r_waist_zero = (_gaussian(q_cur[..., self.waist].square().mean(-1), .12)
+                            if self.waist else torch.ones_like(r_arm_pose))
+            empty_pose_score = .60 * r_arm_pose + .25 * r_waist_zero + .15 * torso_up.square()
         if zero_cmd_cont_stab_weight > 0:
-            active = zero_move_command(cmd)
-            if stop_active is not None:
-                active = active | stop_active
             speed_sq, yaw_sq = velocity[..., :2].square().sum(-1), angular_velocity[..., 2].square()
             upright_gate = torch.sigmoid((root_rot[..., 2, 2] - .85) / .03)
             drift_xy_sq, drift_yaw_sq = (None, None) if dwell_drift is None else dwell_drift
             stability = stop_stability(speed_sq, yaw_sq, feet_speed, joint_velocity.square().mean(-1),
-                                       both_feet, carrying, drift_xy_sq, drift_yaw_sq)
-            cost = torch.where(active, upright_gate * stability, 0.)
+                                       both_feet, carrying, drift_xy_sq, drift_yaw_sq,
+                                       empty_pose_score=empty_pose_score, empty_pose_weight=idle_stop_pose_weight,
+                                       v4_zero_stop=v4_zero_stop)
+            cost = torch.where(active_zero, upright_gate * stability, 0.)
             regularization = regularization + zero_cmd_cont_stab_weight * cost * CONTROL_DT
+            if v4_idle_posture and idle_arm_quad_weight > 0:
+                arm_quad_cost = -float(idle_arm_quad_weight) * arm_mse.clamp_max(2.5)
+                regularization = regularization + torch.where(active_zero & ~carrying, upright_gate * arm_quad_cost, 0.) * CONTROL_DT
         if blend is None and override is None:
             return reference_reward + regularization
 
@@ -337,7 +394,15 @@ class CarryStudentTask:
                     if cmd_causal_align and causal_heading is not None else angular_velocity[..., 2])
         yaw_error = (yaw_rate - cmd[..., 2]).square()
         up = ((root_pos[..., 2] - .18) / .60).clamp(0, 1) * root_rot[..., 2, 2].clamp(0, 1)
-        free_base = .9 * up + .1 * _gaussian(joint_velocity[..., self.arms].square().mean(-1), 2.)
+        if v4_idle_posture:
+            up_torso = ((root_pos[..., 2] - .18) / .60).clamp(0, 1) * torch.minimum(
+                root_rot[..., 2, 2], torso_R[..., 2, 2]).clamp(0, 1)
+            r_arm_still = _gaussian(joint_velocity[..., self.arms].square().mean(-1), 2.)
+            w_a, w_w, w_s = float(idle_arm_rest_weight), float(idle_waist_zero_weight), .15
+            w_u = max(0., 1. - w_a - w_w - w_s)
+            free_base = w_u * up_torso + w_a * r_arm_pose + w_w * r_waist_zero + w_s * r_arm_still
+        else:
+            free_base = .9 * up + .1 * _gaussian(joint_velocity[..., self.arms].square().mean(-1), 2.)
 
         palms = terms["body_p"][..., self.palms, :] - box_pos[..., None, :]
         local_palms = mv3(box_rot.transpose(-1, -2).unsqueeze(-3), palms)
@@ -347,7 +412,11 @@ class CarryStudentTask:
         reach = (.20 * _gaussian(palm_error, .75) + .80 * _gaussian(palm_error, .18)) * (.8 + .2 * _gaussian(palm_mid_sq, .20))
         analytic_grasp = _gaussian(per_palm_err[..., 0], .05) * _gaussian(per_palm_err[..., 1], .05) * _gaussian(palm_mid_sq, .14)
         grasp_gate = .80 * both_hands + .20 * analytic_grasp
-        lift_height = (box_pos[..., 2] - box_pos[..., 2].clamp(.75, .90)).square()
+        if v4_table_clearance and cmd.shape[-1] == 10:
+            target_z = (cmd[..., 7] + cmd[..., 9]).clamp(.68, .92)
+            lift_height = (box_pos[..., 2] - box_pos[..., 2].clamp(target_z - .05, target_z + .10)).square()
+        else:
+            lift_height = (box_pos[..., 2] - box_pos[..., 2].clamp(.75, .90)).square()
         lift = .32 * reach + .68 * grasp_gate * (.4 + .6 * _gaussian(lift_height, .22) * level)
         carry = both_hands * carry_held + (1. - both_hands) * (.15 * _gaussian(palm_error, .30))
 
@@ -377,13 +446,22 @@ class CarryStudentTask:
 
         skills = torch.stack((free, lift * present, carry * present, place * present), -1)
         skill = (skills * cmd[..., 3:7]).sum(-1)
-        task = _gaussian(vel_error, .25) + .5 * _gaussian(yaw_error, .4) + skill
+        if v4_cmd_decouple:
+            r_vel = .35 * _gaussian(vel_error, .50) + .40 * _gaussian(vel_error, .20) + .25 * _sharp(vel_error, .10)
+            r_yaw = .40 * _gaussian(yaw_error, .60) + .35 * _gaussian(yaw_error, .25) + .25 * _sharp(yaw_error, .12)
+            task = r_vel + .5 * r_yaw + skill
+        else:
+            task = _gaussian(vel_error, .25) + .5 * _gaussian(yaw_error, .4) + skill
         if cmd.shape[-1] == 10:
             pitch = torch.atan2(-root_rot[..., 2, 0], root_rot[..., 2, 2])
+            if v4_idle_posture:
+                torso_pitch = torch.atan2(-torso_R[..., 2, 0], torso_R[..., 2, 2])
+                pitch = torch.where(mode == CommandMode.FREE_MOVE, torso_pitch, pitch)
             box_z_rel = torch.where(present, box_pos[..., 2] - root_pos[..., 2], 0.)
-            posture = (.5 * _gaussian((root_pos[..., 2] - cmd[..., 7]).square(), .12)
-                       + .5 * _gaussian((pitch - cmd[..., 8]).square(), .25)
-                       + torch.where(present, .5 * _gaussian((box_z_rel - cmd[..., 9]).square(), .12), 0.))
+            z_width, pitch_width = (.16, .35) if v4_cmd_decouple else (.12, .25)
+            posture = (.5 * _gaussian((root_pos[..., 2] - cmd[..., 7]).square(), z_width)
+                       + .5 * _gaussian((pitch - cmd[..., 8]).square(), pitch_width)
+                       + torch.where(present, .5 * _gaussian((box_z_rel - cmd[..., 9]).square(), z_width), 0.))
             task = task + posture
             task_cap = 3.5 + .5 * present.to(task.dtype)
         else:

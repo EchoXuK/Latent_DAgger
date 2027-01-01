@@ -47,7 +47,7 @@ def p2_contact_options(weights):
             raise ValueError(f"incompatible P2 WM {prefix}, expected {width} outputs")
     return dict(legacy_wrist_geometry=key == "wrist_head.2.weight",
                 joint_wrist_contact=n != 2, wrist_contact_modes=residual, joint_contact_modes=n == 16,
-                joint_prior_head="prior_head.weight" in weights)
+                joint_prior_head="prior_head.weight" in weights, table_meta="table_in_norm.mean" in weights)
 
 
 def tri_world_kwargs(variant, kin=None, *, wm_weights=None):
@@ -99,6 +99,35 @@ def student_depth(z_d, cmd, alpha_d=None):
     return z_d * gate.to(z_d.dtype)
 
 
+def corrupt_student_depth(depth: torch.Tensor, prob: float) -> torch.Tensor:
+    """Corrupt selected depth images without changing the teacher input or batch shape."""
+    if prob <= 0.:
+        return depth
+    B, _, H, W = depth.shape
+    dev, dtype = depth.device, depth.dtype
+
+    def per_image():
+        return torch.rand((B, 1, 1, 1), device=dev)
+
+    apply = per_image() < prob
+    scale = .95 + .10 * per_image()
+    bias = -.02 + .04 * per_image()
+    aug = depth * scale + bias + .03 * torch.randn(depth.shape, device=dev)
+    u = torch.rand((B, 1, H, W), device=dev)
+    aug = torch.where(u < .04, 0., torch.where(u > .96, 1., aug))
+
+    ys = torch.arange(H, device=dev).view(1, 1, H, 1)
+    xs = torch.arange(W, device=dev).view(1, 1, 1, W)
+    for _ in range(2):
+        cy, cx = per_image() * H, per_image() * W
+        hh, hw = 1. + 2.5 * per_image(), 1.5 + 3.5 * per_image()
+        patch = ((ys - cy).abs() <= hh) & ((xs - cx).abs() <= hw)
+        pval = torch.where(per_image() < .5, 1., .15 + .85 * per_image())
+        aug = torch.where(patch, pval, aug)
+    aug = aug.clamp(0., 1.)
+    return torch.where(apply, aug, depth).to(dtype)
+
+
 def masked_mean(values, valid):
     return torch.where(valid, values, 0.0).sum(0) / valid.sum(0).clamp_min(1)
 
@@ -109,13 +138,16 @@ def depth_latent_cosine(student, teacher):
 
 
 def command_alignment(policy, teacher, body, depth, cmd, priv, scale, *, shared_depth=False, alpha_d=None,
-                      live_actor_policy=None, live_actor_target=False):
+                      live_actor_policy=None, live_actor_target=False, student_depth_input=None):
     """Compare the student action to a frozen target, retaining input gradients only."""
     body = body.detach()
     with torch.no_grad():
         z_a = teacher.encode_priv(priv)
         depth_a = teacher.encode_depth(depth)
-        depth_b = depth_a if shared_depth else policy.encode_depth(depth)
+        if student_depth_input is None:
+            depth_b = depth_a if shared_depth else policy.encode_depth(depth)
+        else:
+            depth_b = teacher.encode_depth(student_depth_input) if shared_depth else policy.encode_depth(student_depth_input)
         depth_cosine = depth_latent_cosine(depth_b, depth_a)
         target_actor = (live_actor_policy if live_actor_target and live_actor_policy is not None and policy.causal_carry
                         else teacher)
@@ -225,12 +257,38 @@ def command_aux_loss(pred, box, visible, contact, contact_valid, sample_mask=Non
 
 DEPTH_GEOMETRY_METRICS = ("visibility_bce", "box_center_mae_m", "box_yaw_double_angle_mae",
                           "box_half_size_mae_m", "table_height_mae_m")
+ROI_METRICS = (
+    "roi_box_vis_bce", "roi_box_height_mae_m", "roi_box_range_mae_m",
+    "roi_table_vis_bce", "roi_table_height_mae_m", "roi_table_range_mae_m",
+)
+
+
+def _visible_support(box, table_visible, is_place):
+    table = box[:, 22:25]
+    return table_visible & is_place & box[:, 0].bool() & (table[:, 0] > 0) & (table[:, :2].norm(dim=-1) <= 1.5)
+
+
+def roi_geometry_errors(pred, box, visible, table_visible, pelvis_z, is_place, table_half_height):
+    box_vis, box_h, box_r, tbl_vis, tbl_h, tbl_r = pred.unbind(-1)
+    table = box[:, 22:25]
+    support = _visible_support(box, table_visible, is_place)
+    box_height = box[:, 3] + pelvis_z
+    table_height = (table[:, 2] + pelvis_z + table_half_height).clamp_min(0.)
+    ones = torch.ones_like(visible, dtype=torch.bool)
+    valid = torch.stack((ones, visible, visible, ones, support, support), -1)
+    errors = torch.stack((
+        F.binary_cross_entropy_with_logits(box_vis, visible.float(), reduction="none"),
+        (box_h - box_height).abs(), (box_r - box[:, 1:3].norm(dim=-1)).abs(),
+        F.binary_cross_entropy_with_logits(tbl_vis, support.float(), reduction="none"),
+        (tbl_h - table_height).abs(), (tbl_r - table[:, :2].norm(dim=-1)).abs(),
+    ), -1)
+    return torch.where(valid, errors, 0.), valid
 
 
 def depth_geometry_errors(pred, box, visible, table_visible, pelvis_z, ankle_z, is_place, table_half_height):
     logit, center, yaw, half_size, height = pred.split((1, 3, 2, 3, 1), -1)
     table = box[:, 22:25]
-    support = table_visible & is_place & box[:, 0].bool() & (table[:, 0] > 0) & (table[:, :2].norm(dim=-1) <= 1.5)
+    support = _visible_support(box, table_visible, is_place)
     table_height = table[:, 2] + pelvis_z + table_half_height - ankle_z
     yaw_target = _box_yaw_double_angle(box)
     yaw_error = (yaw - yaw_target).abs().mean(-1)
@@ -250,9 +308,84 @@ def expand_rel_root_rows(value, param):
     return value
 
 
+def perturb_depth_v4(depth, foreground=None, *, bg_patch_prob=.85, bg_patches=2,
+                     hole_patch_prob=.80, hole_patches=2, pixel_drop_prob=.12,
+                     jitter=True, generator=None):
+    """Add background clutter, missing returns and sensor noise to normalized depth."""
+    out = depth.float()
+    batch, _, height, width = out.shape
+    dev = out.device
+    per_image = (batch, 1, 1, 1)
+
+    def rand(shape):
+        return torch.rand(shape, device=dev, generator=generator)
+
+    bg_eligible = (out > .65) | (out < .04)
+    if foreground is not None:
+        bg_eligible = bg_eligible & (foreground.reshape_as(out) == 0)
+    yy = torch.arange(height, device=dev).view(1, 1, height, 1)
+    xx = torch.arange(width, device=dev).view(1, 1, 1, width)
+
+    def patch(prob, min_h, span_h, min_w, span_w):
+        active = rand(per_image) < prob
+        ph = min_h + span_h * rand(per_image)
+        pw = min_w + span_w * rand(per_image)
+        cy, cx = rand(per_image) * height, rand(per_image) * width
+        return active & ((yy - cy).abs() < .5 * ph) & ((xx - cx).abs() < .5 * pw)
+
+    for _ in range(bg_patches):
+        mask = patch(bg_patch_prob, 3., 6., 4., 8.)
+        fill = .35 + .65 * rand(per_image)
+        out = torch.where(mask & bg_eligible, fill, out)
+    for _ in range(hole_patches):
+        out = torch.where(patch(hole_patch_prob, 2., 3., 3., 4.), 0., out)
+    if pixel_drop_prob > 0.:
+        out = torch.where(rand(out.shape) < pixel_drop_prob, 0., out)
+    if jitter:
+        bias = (rand(per_image) * 2. - 1.) * .015
+        noise = torch.randn(out.shape, device=dev, generator=generator) * .01
+        out = torch.where(out > .04, (out + bias + noise).clamp(.045, 1.), out)
+    return out.clamp(0., 1.)
+
+
+class DepthEncoderV4(nn.Module):
+    def __init__(self, depth_dim=64):
+        super().__init__()
+        self.register_buffer("grid_y", torch.linspace(-1., 1., 18).view(1, 1, 18, 1), persistent=False)
+        self.register_buffer("grid_x", torch.linspace(-1., 1., 32).view(1, 1, 1, 32), persistent=False)
+        self.stem = nn.Sequential(
+            nn.Conv2d(2, 32, 3, padding=1), nn.SiLU(),
+            nn.Conv2d(32, 32, 3, padding=1), nn.SiLU(),
+        )
+        self.attn = nn.Sequential(nn.Conv2d(32, 16, 1), nn.SiLU(), nn.Conv2d(16, 1, 1), nn.Sigmoid())
+        self.down = nn.Sequential(
+            nn.Conv2d(32, 48, 3, stride=2, padding=1), nn.SiLU(),
+            nn.Conv2d(48, 48, 3, stride=2, padding=1), nn.SiLU(),
+        )
+        self.proj = nn.Sequential(nn.Linear(48 * 5 * 8 + 32 + 3, 128), nn.LayerNorm(128), nn.SiLU(),
+                                  nn.Linear(128, depth_dim))
+
+    def forward(self, x):
+        f = self.stem(x)
+        g = self.attn(f)
+        fg = f * g
+        spatial = self.down(fg).flatten(1)
+        g_sum = g.sum((-2, -1)).clamp_min(1e-3).reshape(-1, 1)
+        g_pool = fg.sum((-2, -1)) / g_sum
+        cy = (g * self.grid_y).sum((-2, -1)).reshape(-1, 1) / g_sum
+        cx = (g * self.grid_x).sum((-2, -1)).reshape(-1, 1) / g_sum
+        g_mean = g.mean((-2, -1)).reshape(-1, 1)
+        return self.proj(torch.cat((spatial, g_pool, cy, cx, g_mean), -1))
+
+
+def policy_arch_options(pi_weights) -> dict:
+    actor_ln = "actor.1.weight" in pi_weights and pi_weights["actor.1.weight"].ndim == 1
+    return dict(v4_depth_encoder="roi_head.0.weight" in pi_weights, v4_actor_layernorm=actor_ln)
+
+
 class TriLatentPolicy(nn.Module):
     def __init__(self, hist=10, variant="original", *, with_commands=False, predict_rel_root: bool = False,
-                 cmd_dim: int = 7):
+                 cmd_dim: int = 7, v4_depth_encoder: bool = False, v4_actor_layernorm: bool = False):
         super().__init__()
         if cmd_dim not in (7, 10):
             raise ValueError(f"Unsupported cmd_dim={cmd_dim}; expected 7 or 10")
@@ -262,6 +395,10 @@ class TriLatentPolicy(nn.Module):
         self.latent_dims = LATENT_DIMS[variant]
         self.direct_body = variant in DIRECT_VARIANTS
         self.causal_carry = variant in CAUSAL_VARIANTS
+        self.v4_depth_encoder = bool(v4_depth_encoder)
+        self.v4_actor_layernorm = bool(v4_actor_layernorm)
+        if self.v4_depth_encoder and not self.causal_carry:
+            raise ValueError("v4_depth_encoder requires a causal carry variant")
         self.predict_rel_root = predict_rel_root
         self.body_dim = BODY_WITH_ROOT if self.causal_carry else BODY
         self.goal_offset = BOX_PRIV + BODY_WITH_ROOT - self.body_dim
@@ -277,16 +414,20 @@ class TriLatentPolicy(nn.Module):
             from .robot import get_robot
             self.register_buffer("action_scale", torch.tensor(get_robot("g1").action_scale_list()))
         elif not self.direct_body:
-            self.body_encoder = mlp(hist * BODY, vector_hidden, self.latent_dims[0])
-        self.priv_encoder = mlp(self.goal_offset + GOAL_DIM, vector_hidden, priv_dim)
-        self.depth_encoder = nn.Sequential(
-            nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(),
-            nn.Conv2d(32, channels, 3, padding=1), nn.ReLU(), nn.Flatten(),
-            nn.Linear(channels * 18 * 32, projection), nn.ReLU(), nn.Linear(projection, depth_dim),
-        ).to(memory_format=torch.channels_last)
+            self.body_encoder = mlp(hist * BODY, vector_hidden, self.latent_dims[0], layer_norm=self.v4_actor_layernorm)
+        self.priv_encoder = mlp(self.goal_offset + GOAL_DIM, vector_hidden, priv_dim, layer_norm=self.v4_actor_layernorm)
+        if self.v4_depth_encoder:
+            self.depth_encoder = DepthEncoderV4(depth_dim).to(memory_format=torch.channels_last)
+            self.roi_head = mlp(depth_dim, [64], 6)
+        else:
+            self.depth_encoder = nn.Sequential(
+                nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(),
+                nn.Conv2d(32, channels, 3, padding=1), nn.ReLU(), nn.Flatten(),
+                nn.Linear(channels * 18 * 32, projection), nn.ReLU(), nn.Linear(projection, depth_dim),
+            ).to(memory_format=torch.channels_last)
         actor_hidden = [2048, 1024, 512, 256] if expanded else [512, 256, 128]
         actor_dim = sum(self.latent_dims) + (hist * self.body_dim if self.direct_body else 0)
-        self.actor = mlp(actor_dim, actor_hidden, 29)
+        self.actor = mlp(actor_dim, actor_hidden, 29, layer_norm=self.v4_actor_layernorm)
         if self.causal_carry:
             self.register_buffer("rel_root_identity6", mat_to_6d(torch.eye(3)), persistent=False)
             self.depth_ln = nn.LayerNorm(depth_dim)
@@ -301,11 +442,12 @@ class TriLatentPolicy(nn.Module):
                 raise ValueError("The command encoder requires a direct-body variant and ten history frames")
             cont_dim = 6 if cmd_dim == 10 else 3
             self.cmd_norm = RunningNorm(cont_dim)
-            self.cmd_encoder = mlp(cmd_dim + hist * BODY + depth_dim, [1536, 768], priv_dim)
+            self.cmd_encoder = mlp(cmd_dim + hist * BODY + depth_dim, [1536, 768], priv_dim,
+                                   layer_norm=self.v4_actor_layernorm)
             if self.causal_carry:
                 self.cmd_ln = nn.LayerNorm(priv_dim)
             if predict_rel_root:
-                self.hat_rel = mlp(BODY + priv_dim, [128], REL_ROOT_FRAMES * 6)
+                self.hat_rel = mlp(BODY + priv_dim, [128], REL_ROOT_FRAMES * 6, layer_norm=self.v4_actor_layernorm)
                 nn.init.zeros_(self.hat_rel[-1].weight)
                 nn.init.zeros_(self.hat_rel[-1].bias)
 
@@ -346,10 +488,26 @@ class TriLatentPolicy(nn.Module):
                           self._masked_goal(y[..., self.goal_offset:], present)), -1)
 
     def encode_depth(self, image):
+        if self.v4_depth_encoder:
+            raw = image.float()
+            if raw.ndim == 3:
+                raw = raw.unsqueeze(1)
+            valid = ((raw > .04) & (raw < .985)).to(raw.dtype)
+            d_norm = self.depth_norm(raw.flatten(1)).view(-1, 1, 18, 32) * valid
+            x = torch.cat((d_norm, valid), 1).contiguous(memory_format=torch.channels_last)
+            with torch.autocast(x.device.type, dtype=networks.AMP_DTYPE, enabled=networks.AMP_DTYPE is not None):
+                z = self.depth_encoder(x).float()
+            return self.depth_ln(z).tanh()
         d = self.depth_norm(image.float().flatten(1)).view(-1, 1, 18, 32)
         with torch.autocast(d.device.type, dtype=networks.AMP_DTYPE, enabled=networks.AMP_DTYPE is not None):
             z = self.depth_encoder(d.contiguous(memory_format=torch.channels_last)).float()
         return self.depth_ln(z).tanh() if self.causal_carry else z
+
+    def predict_roi(self, z_d, *, probs: bool = True):
+        raw = run_mlp(self.roi_head, z_d)
+        if not probs:
+            return raw
+        return torch.cat((raw[..., :1].sigmoid(), raw[..., 1:3], raw[..., 3:4].sigmoid(), raw[..., 4:6]), -1)
 
     def encode_priv(self, priv):
         z = run_mlp(self.priv_encoder, self.normalize_priv(priv))
@@ -487,7 +645,7 @@ class TriLatentPolicy(nn.Module):
 
 class ReconstructionHeads(nn.Module):
     def __init__(self, hist, variant="original", *, with_commands=False, cmd_dim: int = 7,
-                 with_event_head=False, event_hidden_dim=2048):
+                 with_event_head=False, event_hidden_dim=2048, v4_depth_encoder=False):
         super().__init__()
         if with_event_head:
             with torch.random.fork_rng(devices=[]):
@@ -505,7 +663,7 @@ class ReconstructionHeads(nn.Module):
             nn.ConvTranspose2d(32, 16, 3, stride=2, padding=1, output_padding=(1, 1)), nn.ELU(),
             nn.Conv2d(16, 1, 3, padding=1), nn.Sigmoid(),
         ).to(memory_format=torch.channels_last)
-        if with_commands or self.geometry_supervision:
+        if with_commands or self.geometry_supervision or v4_depth_encoder:
             self.depth_box_head = mlp(depth_dim, [128], 10)
         if with_commands:
             aux_dim = (18 if cmd_dim == 10 else 14) if variant in CAUSAL_VARIANTS else 17

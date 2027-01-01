@@ -101,6 +101,12 @@ class GateController:
     stage2_min_dagger_frac: float = .2
     local_tracking_gate: bool = False
     rung3_max_windows: int = 3
+    stage3_blend_end: float | None = None
+    stage3_dagger_end: float | None = None
+    stage1_survival_min: float = .80
+    rung3_a_drop_max: float = .025
+    stage3_wm_lr_min: float | None = None
+    stage3_critic_lr_min: float | None = None
     cmd_cosine_min = .82
     cmd_action_rms_max = .19
 
@@ -197,10 +203,13 @@ class GateController:
             return 0., WM_PEAK_LR * warmup
         if self.stage == 3:
             if self.stage3_decay_iters > 0 and self.stage3_lr_min < 2e-5:
-                start = self.entered if self.stage3_decay_start is None else self.stage3_decay_start
-                progress = min(1., max(0., (iteration - start) / self.stage3_decay_iters))
-                rate = self.stage3_lr_min + (2e-5 - self.stage3_lr_min) * .5 * (1 + math.cos(math.pi * progress))
-                return rate, rate
+                cos_w = self._stage3_cosine_weight(iteration)
+                pi_rate = self.stage3_lr_min + (2e-5 - self.stage3_lr_min) * cos_w
+                wm_rate = pi_rate
+                if self.stage3_wm_lr_min is not None:
+                    wm_floor = min(2e-5, max(self.stage3_lr_min, self.stage3_wm_lr_min))
+                    wm_rate = wm_floor + (2e-5 - wm_floor) * cos_w
+                return pi_rate, wm_rate
             return 2e-5, 2e-5
 
         def decay(start, high):
@@ -211,6 +220,19 @@ class GateController:
         pi_lr *= min(1., self.pi_warmup_step / max(1, self.pi_warmup_total - 1))
         return pi_lr, decay(self.stage2_entered, WM_PEAK_LR)
 
+    def _stage3_cosine_weight(self, iteration):
+        start = self.entered if self.stage3_decay_start is None else self.stage3_decay_start
+        progress = min(1., max(0., (iteration - start) / self.stage3_decay_iters))
+        return .5 * (1 + math.cos(math.pi * progress))
+
+    def stage3_critic_lr(self, iteration, base_lr: float = 3e-4) -> float:
+        floor = self.stage3_critic_lr_min
+        if self.stage != 3 or floor is None or floor >= base_lr:
+            return base_lr
+        if self.stage3_decay_iters == 0:
+            return floor
+        return floor + (base_lr - floor) * self._stage3_cosine_weight(iteration)
+
     def stage3_cmd_bptt_lr(self, iteration, pi_lr, *, warmup_iters: int = 50) -> float:
         if self.stage != 3:
             return 0.
@@ -218,9 +240,21 @@ class GateController:
         warmup = min(1., (max(0, iteration - start) + 1) / max(1, warmup_iters))
         return pi_lr * warmup
 
+    def _stage3_linear(self, iteration, initial, end):
+        if self.stage != 3 or end is None:
+            return initial
+        if self.stage3_decay_iters == 0:
+            return end
+        start = self.entered if self.stage3_decay_start is None else self.stage3_decay_start
+        progress = min(1., max(0., (iteration - start) / self.stage3_decay_iters))
+        return initial + (end - initial) * progress
+
+    def stage3_dagger_at(self, iteration) -> float:
+        return self._stage3_linear(iteration, self.stage3_dagger_weight, self.stage3_dagger_end)
+
     def reward_blend(self, iteration, command_reward):
         if self.model_b:
-            return self.student_reward_blend
+            return self._stage3_linear(iteration, self.student_reward_blend, self.stage3_blend_end)
         if self.stage == 3 and command_reward:
             return min(1., max(0., (iteration - self.entered) / RUNG_STEPS))
         return 0.
@@ -255,7 +289,7 @@ class GateController:
                 ready = (passes("cosine", lambda x: x >= .82)
                          and passes("action_rms", lambda x: x <= .19)
                          and passes("physical_survival", lambda x: x >= .92)
-                         and passes("survival_50", lambda x: x >= .80))
+                         and passes("survival_50", lambda x: x >= self.stage1_survival_min))
                 self.passed_windows = self.passed_windows + 1 if ready else 0
                 if self.passed_windows >= 2:
                     return self._move(1.5, 0, iteration, "shadow_alignment_passed")
@@ -276,8 +310,7 @@ class GateController:
                     metrics.get("nonfinite_failed") not in (None, 0)
                     or (metrics.get("safety_survival") is not None and not _within(metrics, "safety_survival", .85))
                 )
-                # Rung 0-2 guard against teacher collapse (0.020); Rung 3 allows student autonomy (0.025).
-                drop_limit = .025 if self.rung == len(RUNGS) - 1 else .020
+                drop_limit = self.rung3_a_drop_max if self.rung == len(RUNGS) - 1 else .020
                 if (unsafe or passes("a_drop", lambda x: x > drop_limit)
                         or passes("real_vs_imag_gap", lambda x: abs(x) > .15)):
                     stage, rung = (2, self.rung - 1) if self.rung else (1, 0)

@@ -75,8 +75,16 @@ for key in "critic_target_tau critic_weight_decay self_col_weight_h self_col_wei
 for key in "sugar_gait wm_prior_detach_multistep wm_aux_event_detach actor_wrist_geom_grad".split():
     if args.get(key) is not None:
         print(("--" if args[key] else "--no_") + key)
-if args.get("wm_joint_prior_head"):
-    print("--wm_joint_prior_head")
+for key in ("wm_joint_prior_head", "wm_table_meta", "v4_all_stage_gait", "v4_table_clearance",
+            "v4_depth_encoder", "v4_actor_layernorm", "v4_stage3_deploy_rank", "stage3_wm_norm_all"):
+    if args.get(key):
+        print(f"--{key}")
+for key in ("carry_gait_phase_scale", "table_pen_clearance_m", "table_pen_ref_cap_m",
+            "depth_inv_weight", "student_depth_dropout", "student_depth_aug_prob",
+            "rung3_a_drop_max", "stage3_wm_lr_min", "stage3_critic_lr_min",
+            "place_table_clearance_m", "joint_replay_stage34_floor"):
+    if args.get(key) is not None:
+        print(f"--{key}={args[key]}")
 if args.get("tri_variant") == "direct_body_p2" and (args.get("student_mode") or "off") == "off":
     # Fast and standard teachers share a variant. Recover the actual schedule even without --preset.
     if args.get("wm_joint_contact_modes"):
@@ -100,7 +108,7 @@ elif args.get("tri_variant") == "direct_body_p2" and args.get("student_mode") in
         # Missing fields inherit the requested preset, or the legacy parser defaults without one.
         options += " zero_cmd_sym_weight zero_cmd_empty_sym_mult stage2_min_dagger_frac stage3_min_iters"
         options += " stage2_zero_decouple_rung stage3_zero_dagger_scale stage3_zero_fit_act_scale stage3_zero_fit_latent_scale"
-    options += " zero_cmd_stab_weight student_reward_blend stage3_dagger_weight tracking_gate_min"
+    options += " zero_cmd_stab_weight student_reward_blend stage3_dagger_weight tracking_gate_min stage1_survival_min"
     options += " l05_fit_latent_scale l05_fit_act_scale l05_dagger_scale loaded05_slip_weight loaded05_detach_weight"
     options += " loaded05_box_still_weight place_tilt_mode place_tilt_margin student_local_term_stages"
     options += " online_zero_cmd_prob online_zero_hold_steps causal_ramp_aug_prob stage2_loaded05_p_min"

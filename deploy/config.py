@@ -5,7 +5,7 @@ import numpy as np
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "models/g1_student_v3_7985.onnx"
+MODEL = ROOT / "models/g1_student_v4_9450.onnx"
 CONFIG = ROOT / "configs/g1_box_carry_sim2sim.yaml"
 MODES = {"hardware_500hz": 500, "train_parity_200hz": 200}
 SCENES = ("table_carry", "floor_box", "empty")

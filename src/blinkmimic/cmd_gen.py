@@ -130,12 +130,14 @@ class CommandLib:
 
     @torch.no_grad()
     def __init__(self, motion: MotionLib, mode_ids: torch.Tensor, *, cmd_dim: int = 7,
-                 safe_yaw_cmd: bool = False, causal_yaw_cmd: bool = False, cmd_causal_align: bool = False):
+                 safe_yaw_cmd: bool = False, causal_yaw_cmd: bool = False, cmd_causal_align: bool = False,
+                 v4_cmd_decouple: bool = False):
         if cmd_dim not in (7, 10):
             raise ValueError(f"Unsupported cmd_dim={cmd_dim}; expected 7 or 10")
         self.cmd_causal_align = bool(cmd_causal_align)
         self.cmd_dim = cmd_dim
         self.extended = cmd_dim == 10
+        self.v4_cmd_decouple = bool(v4_cmd_decouple and self.extended)
         self._clip_id = motion.clip_id
         self._clip_start = motion.clip_start
         self._clip_end = motion.clip_end
@@ -147,8 +149,8 @@ class CommandLib:
         self._onehot = torch.eye(len(CommandMode), dtype=torch.float32, device=self.device)
         frames = torch.arange(motion.num_frames, device=self.device)
         if self.extended:
-            self._noise_std = torch.tensor([0.015, 0.015, 0.025, 0.012, 0.020, 0.012],
-                                           dtype=torch.float32, device=self.device)
+            pose_noise = [.025, .045, .025] if self.v4_cmd_decouple else [.012, .020, .012]
+            self._noise_std = torch.tensor([.015, .015, .025, *pose_noise], dtype=torch.float32, device=self.device)
             self._quant_step = torch.tensor([0.05, 0.05, 0.08, 0.04, 0.05, 0.04],
                                             dtype=torch.float32, device=self.device)
             self._xy_deadzone, self._yaw_deadzone = 0.015, 0.02
@@ -156,6 +158,9 @@ class CommandLib:
             self._win_range = (5, 13)
             self._hold_prob, self._quant_prob = 0.25, 0.10
             self._long_hold, self._short_hold = (5, 16), (5, 12)
+            if self.v4_cmd_decouple:
+                self._hold_prob = .65
+                self._long_hold, self._short_hold = (25, 101), (10, 31)
         else:
             self._noise_std = torch.tensor([0.03, 0.03, 0.05], dtype=torch.float32, device=self.device)
             self._quant_step = torch.tensor([0.10, 0.10, 0.15], dtype=torch.float32, device=self.device)
@@ -327,6 +332,9 @@ class CommandLib:
         remaining = torch.where(refresh, hold_ticks, state.hold_left)
         state.hold_left.copy_(torch.where(state.use_hold & ~quiet, remaining - 1, 0))
         state.last_frame.copy_(f)
+        if self.v4_cmd_decouple:
+            vel_out = torch.where(state.use_hold[:, None], state.held_velocity[:, :3], cont[:, :3])
+            return torch.cat((vel_out, cont[:, 3:]), dim=-1)
         return torch.where(state.use_hold[:, None], state.held_velocity, cont)
 
 

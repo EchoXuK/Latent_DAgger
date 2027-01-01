@@ -168,14 +168,17 @@ class WristReplay:
                 prev = data["a_prev"][rows, extra_env[:, None]]
                 xi = fit.normalize_xi(data["xi"][rows, extra_env[:, None]])
                 target = data["contact"][rows, extra_env[:, None], 2:].float()
+        table_args = {}
+        if getattr(fit.world, "use_table_meta", False):
+            table_args["table_meta"] = fit.window_table_meta(w["f"][:, 0] if fit.direct else f[:, 0])
         outputs = []
         for j in range(k):
             if fit.policy.causal_carry:
                 state, contact = fit.step_carry_dynamics(
-                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, compiled=True)
+                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, compiled=True, **table_args)
             else:
                 state, contact, z = fit.step_world_dynamics(
-                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j], compiled=True)
+                    state, actions[:, j], prev[:, j], xi[:, j], scene_aux, z, ref[:, j], compiled=True, **table_args)
             outputs.append(contact[:, 2:])
         if fit.world.joint_wrist_contact:
             aux = joint_wrist_loss(torch.stack(outputs, 1), target)

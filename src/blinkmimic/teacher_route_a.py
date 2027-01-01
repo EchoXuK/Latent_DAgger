@@ -267,6 +267,8 @@ def teacher_wrist_pd_penalty(q_src, qd_src, qd_next, a_cur, a_prev, xi_raw, layo
 def freeze_teacher_backbones(policy):
     for module in (policy.depth_encoder, policy.depth_ln, policy.priv_encoder, policy.priv_ln):
         module.requires_grad_(False).eval()
+    if hasattr(policy, "roi_head"):
+        policy.roi_head.requires_grad_(False).eval()
 
 
 @dataclass(frozen=True)
@@ -359,12 +361,15 @@ def _rollout(world, cohort, indices, horizon, mode, std, box_std):
 
     state = unflatten_state(cohort["s"][indices], object_state=True)
     scene, xi, lag = (cohort[k][indices] for k in ("scene", "xi_n", "lag"))
+    table_args = {}
+    if getattr(world, "use_table_meta", False) and "table_meta" in cohort:
+        table_args["table_meta"] = cohort["table_meta"][indices]
     errors, probs, finite = {}, [], []
     phys32 = None
     for j in range(horizon):
         a, ap = route_dynamics_actions(cohort["a"][j, indices], cohort["a_prev"][j, indices],
                                        lag[:, None], mode, 0., 4.)
-        state, logits = world.step_carry(state, a, ap, xi, scene)
+        state, logits = world.step_carry(state, a, ap, xi, scene, **table_args)
         finite.append(torch.isfinite(torch.cat([x.flatten(1) for x in (*state, logits)], -1)).all())
         if getattr(world, "joint_wrist_contact", False):
             joint = world.contact_probabilities(logits)[1]

@@ -34,6 +34,7 @@ yaw_options.add_argument("--safe_yaw_cmd", action="store_true", default=None,
                          help="interpolate unreliable command headings (default follows checkpoint)")
 yaw_options.add_argument("--no-safe_yaw_cmd", dest="safe_yaw_cmd", action="store_false")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
+parser.add_argument("--eval_depth_stress", action="store_true", help="Add depth clutter, holes and sensor noise")
 parser.add_argument("--eval_clutter", action="store_true",
                     help="enable non-colliding 3D visual clutter during evaluation even without --dr_from")
 parser.add_argument("--dr_from", type=str, default=None, help="evaluate under this robot's training randomization ('self': own)")
@@ -102,7 +103,7 @@ from blinkmimic.robot import RobotSpec, get_robot
 from blinkmimic.rotations import mat_to_quat
 from blinkmimic.tri_latent import (
     DEPTH_GEOMETRY_METRICS, GEOMETRY_VARIANTS, SHADOW_VERSION, ReconstructionHeads, TriLatentPolicy, command_alignment,
-    depth_geometry_errors, init_depth_gate, step_depth_gate,
+    ROI_METRICS, depth_geometry_errors, init_depth_gate, perturb_depth_v4, roi_geometry_errors, step_depth_gate,
 )
 
 
@@ -232,6 +233,8 @@ if args.eval_box_mass_range and task != "box_carry":
     parser.error("--eval_box_mass_range requires box_carry")
 if args.eval_clutter and task != "box_carry":
     parser.error("--eval_clutter requires box_carry")
+if args.eval_depth_stress and task != "box_carry":
+    parser.error("--eval_depth_stress requires box_carry")
 student_branch = args.eval_branch == "student"
 command_run = run_args.get("student_mode") in ("shadow", "alternating")
 if (args.eval_branch != "teacher" or args.eval_hold) and not command_run:
@@ -298,9 +301,11 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     if camera is not None:
         policy_commands = with_commands and not open_loop
         eval_cmd_dim = int(a_.get("cmd_dim", 7))
+        arch = dict(v4_depth_encoder=bool(a_.get("v4_depth_encoder", False)),
+                    v4_actor_layernorm=bool(a_.get("v4_actor_layernorm", False)))
         pi = TriLatentPolicy(Hh, a_.get("tri_variant", "original"), with_commands=policy_commands,
                              predict_rel_root=policy_commands and a_.get("predict_rel_root", False),
-                             cmd_dim=eval_cmd_dim if policy_commands else 7).to(dev)
+                             cmd_dim=eval_cmd_dim if policy_commands else 7, **arch).to(dev)
     else:
         pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                     dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
@@ -313,20 +318,29 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     if open_loop:
         student = TriLatentPolicy(Hh, a_["tri_variant"], with_commands=True,
                                   predict_rel_root=a_.get("predict_rel_root", False),
-                                  cmd_dim=int(a_.get("cmd_dim", 7))).to(dev).eval()
+                                  cmd_dim=int(a_.get("cmd_dim", 7)), **arch).to(dev).eval()
         student.load_state_dict(evaluation_weights(ck, args.online))
         scale = ck["command_scale"].to(dev)
         alignment = torch.zeros((len(STAGES), 5), device=dev, dtype=torch.float64)
+    depth_policy = student if open_loop else pi
+    has_roi = camera is not None and getattr(depth_policy, "v4_depth_encoder", False)
+    stress_gen = None
+    if getattr(args, "eval_depth_stress", False):
+        stress_gen = torch.Generator(device=dev).manual_seed(args.seed + 7919)
+    if has_roi:
+        roi_names = (*ROI_METRICS, "roi_box_vis_acc", "roi_table_vis_acc")
+        roi_sum = torch.zeros(len(roi_names), device=dev, dtype=torch.float64)
+        roi_count = torch.zeros_like(roi_sum)
     decoders = None
     if camera is not None and not student_branch and "decoders" in ck and (
-        (open_loop and ck.get("shadow_version", 1) >= SHADOW_VERSION) or a_.get("tri_variant") in GEOMETRY_VARIANTS
+        has_roi or (open_loop and ck.get("shadow_version", 1) >= SHADOW_VERSION) or a_.get("tri_variant") in GEOMETRY_VARIANTS
     ):
         has_command_aux = any(key.startswith("cmd_aux_head.") for key in ck["decoders"])
         decoders = ReconstructionHeads(Hh, a_["tri_variant"], with_commands=has_command_aux,
+                                       v4_depth_encoder=has_roi,
                                        cmd_dim=int(a_.get("cmd_dim", 7))).to(dev).eval()
         # Event prediction is training-only. Still check every evaluation weight strictly.
         decoders.load_state_dict({k: v for k, v in ck["decoders"].items() if not k.startswith("contact_event_head.")})
-        depth_policy = student if open_loop else pi
         geometry_sum = torch.zeros(len(DEPTH_GEOMETRY_METRICS), device=dev, dtype=torch.float64)
         geometry_count = torch.zeros_like(geometry_sum)
     ids = torch.arange(N, device=dev)
@@ -372,6 +386,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                                        approach_range_m=args.causal_approach_range_m,
                                        place_range_m=args.causal_place_range_m)
     hist = None
+    with_targets = decoders is not None or planner is not None or has_roi or stress_gen is not None
     alpha_d = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     box_traj = {"box_pos": [], "box_quat": [], "box_linvel": [], "box_angvel": []} if stage_stats else {}
@@ -390,7 +405,13 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             obs = sensors.body_step(obs, fresh)
         hist = obs[:, None].expand(-1, Hh, -1) if hist is None else torch.cat((hist[:, 1:], obs[:, None]), 1)
         if camera is not None:
-            images = camera.images(with_targets=decoders is not None or planner is not None)
+            images = camera.images(with_targets=with_targets)
+            targets = images[-1] if with_targets else None
+            eval_img = images[0]
+            if stress_gen is not None:
+                eval_img = perturb_depth_v4(
+                    eval_img, targets.foreground, bg_patch_prob=1., bg_patches=3,
+                    hole_patch_prob=1., hole_patches=2, pixel_drop_prob=.25, jitter=True, generator=stress_gen)
         if motion.object_state:
             if planner is None:
                 cmd = motion.commands.sample_cmd(env.f, train=False, eval_hold=args.eval_hold)
@@ -413,7 +434,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             if args.pair_details and stage_stats is not None:
                 stage_stats.add_commands(slice(None), a, alive)
         else:
-            depth = images[0] if sensors is None else sensors.depth_step(images[0], fresh)
+            depth = eval_img if sensors is None else sensors.depth_step(eval_img, fresh)
             if student_branch or open_loop:
                 if alpha_d is None:
                     alpha_d = init_depth_gate(cmd)
@@ -438,17 +459,29 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                 )
                 batch_metrics = torch.stack((latent, cosine, action, depth_cosine, torch.ones_like(action)), -1)
                 alignment.index_add_(0, stages, torch.where(alive[:, None], batch_metrics, 0.).double())
-            if decoders is not None:
-                targets = images[-1]
+            if decoders is not None or has_roi:
                 state = env.state()
                 box = box_features(state, motion.scene(env.f))
-                pred = run_mlp(decoders.depth_box_head, depth_policy.encode_depth(images[0]))
+                z_depth = depth_policy.encode_depth(eval_img)
                 visible = targets.visible & box[:, 0].bool()
+                is_place = motion.place_clips[motion.clip_id[env.f]]
+            if decoders is not None:
+                pred = run_mlp(decoders.depth_box_head, z_depth)
                 error, valid = depth_geometry_errors(pred, box, visible, targets.table_visible, state[0][:, 2],
-                    targets.ankle_height, motion.place_clips[motion.clip_id[env.f]], SLAB_HZ)
+                    targets.ankle_height, is_place, SLAB_HZ)
                 valid &= alive[:, None]
                 geometry_sum += torch.where(valid, error, 0.).sum(0, dtype=torch.float64)
                 geometry_count += valid.sum(0)
+            if has_roi:
+                raw = depth_policy.predict_roi(z_depth, probs=False)
+                error, valid = roi_geometry_errors(raw, box, visible, targets.table_visible, state[0][:, 2],
+                                                   is_place, SLAB_HZ)
+                # The table height validity mask is also the table visibility label.
+                correct = torch.stack(((raw[:, 0] > 0) == visible, (raw[:, 3] > 0) == valid[:, 4]), -1)
+                values = torch.cat((error, correct.float()), -1)
+                masks = torch.cat((valid, valid[:, ::3]), -1) & alive[:, None]
+                roi_sum += torch.where(masks, values, 0.).sum(0, dtype=torch.float64)
+                roi_count += masks.sum(0)
         step += 1
         if record:
             S = env.state()
@@ -531,6 +564,11 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                    causal_place_range_m=getattr(args, "causal_place_range_m", .90))
     if args.eval_clutter:
         res["eval_clutter"] = True
+    if stress_gen is not None:
+        res["eval_depth_stress"] = True
+    if has_roi:
+        res["roi_metrics"] = {key: dict(samples=int(count), mean=value / count if count else None)
+            for key, value, count in zip(roi_names, roi_sum.tolist(), roi_count.tolist())}
     if args.pair_details:
         res["weights"] = "online" if args.online else "deployed"
         res["evaluation_seed"] = args.seed
@@ -613,6 +651,8 @@ if motion.object_state or run_args.get("policy_mode") == "tri_latent":
     if run_args.get("policy_mode") == "tri_latent":
         camera = contact_sensor
 override_suffix = "" if args.eval_sensor_profile == "default" else f"_{args.eval_sensor_profile}"
+if args.eval_depth_stress:
+    override_suffix += "_depth_stress"
 if args.zero_stands_only:
     override_suffix += "_abcd"
 if args.safe_yaw_cmd != run_args.get("safe_yaw_cmd", False):

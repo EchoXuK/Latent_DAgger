@@ -23,6 +23,8 @@ class OnnxRunner:
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         self.session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+        self.output_names = [output.name for output in self.session.get_outputs()]
+        self.has_roi = "roi" in self.output_names
         meta = self.session.get_modelmeta().custom_metadata_map
         if json.loads(meta["joint_names"]) != G1_JOINT_NAMES or any(
                 not np.allclose(json.loads(meta[k]), v) for k, v in MOTORS.items()):
@@ -31,6 +33,7 @@ class OnnxRunner:
         self.reset()
 
     def reset(self, state=None):
+        self.last_roi = None
         self.alpha_d = None
         self.previous = np.zeros(29, np.float32)
         self.history[:] = 0 if state is None else proprioception(state, self.previous)
@@ -40,16 +43,22 @@ class OnnxRunner:
         free = float(cmd[3] > .5)
         if self.alpha_d is None:
             self.history[:] = frame
-            self.alpha_d = 1.-free
+            self.alpha_d = 1. - free
         else:
             self.history[:, :-1] = self.history[:, 1:]
             self.history[:, -1] = frame
-        self.alpha_d = float(np.clip(self.alpha_d+.1*(1-2*free), 0, 1))
+            self.alpha_d = float(np.clip(self.alpha_d + .1 * (1 - 2 * free), 0, 1))
         return dict(body_history=self.history, depth_image=depth.image,
                     command=np.asarray(cmd, np.float32).reshape(1, 10),
                     alpha_d=np.array([[self.alpha_d]], np.float32))
 
     def step(self, state, depth, cmd):
-        actions, z = self.session.run(["actions", "latent_z_b"], self.inputs(state, depth, cmd))
+        inputs = self.inputs(state, depth, cmd)
+        if self.has_roi:
+            actions, z, roi = self.session.run(["actions", "latent_z_b", "roi"], inputs)
+            self.last_roi = roi[0].astype(np.float32, copy=True)
+        else:
+            actions, z = self.session.run(["actions", "latent_z_b"], inputs)
+            self.last_roi = None
         self.previous = actions[0]
         return Q0+SCALE*self.previous, self.previous, z[0]

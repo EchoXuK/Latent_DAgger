@@ -34,7 +34,8 @@ class ReplayBuffer:
                  tri_variant: str = "original", mirror_depth: bool = False, with_commands: bool = False,
                  with_student: bool = False, cmd_dim: int = 7, store_policy_depth: bool = False,
                  store_stop_state: bool = False, store_ramp_state: bool = False, sensor_fields=None, image_labels=False, store_depth_age=False,
-                 causal_heading=False, aligned_ramp=False):
+                 causal_heading=False, aligned_ramp=False, store_vel_state: bool = False,
+                 stratified_starts: bool = False, v4_depth_encoder: bool = False):
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, object_state)
         self.object_state = object_state
@@ -43,8 +44,15 @@ class ReplayBuffer:
         self.causal_carry = tri_variant in CAUSAL_VARIANTS
         self.mirror_depth = mirror_depth
         self.with_commands = with_commands
-        self.with_depth_targets = with_commands or tri_variant in GEOMETRY_VARIANTS
+        self.with_depth_targets = with_commands or tri_variant in GEOMETRY_VARIANTS or v4_depth_encoder
         self.with_student = with_student
+        if stratified_starts:
+            self.fields.update(stage_id=((), torch.uint8), is_transition=((), torch.bool))
+            self._start_s34_cdf = torch.empty(T * N, dtype=torch.int32, device=device)
+            self._start_tr_cdf = torch.empty_like(self._start_s34_cdf)
+            self._start_s34_count = self._start_s34_cdf[-1]
+            self._start_tr_count = self._start_tr_cdf[-1]
+            self._start_rows = torch.arange(T, device=device)
         if with_student:
             if not with_commands:
                 raise ValueError("A/B replay requires command observations")
@@ -89,6 +97,9 @@ class ReplayBuffer:
         if store_stop_state:
             online.update(stop_active=((), torch.bool), stop_mode=((), torch.uint8),
                           stop_cmd=(3, torch.float32), stop_remaining=((), torch.int16))
+        if store_vel_state:
+            online.update(vel_active=((), torch.bool), vel_mode=((), torch.uint8), vel_cmd=(3, torch.float32),
+                          vel_pose=(3, torch.float32), vel_remaining=((), torch.int16))
         if store_ramp_state:
             online.update(ramp_active=((), torch.bool), ramp_target=(3, torch.float32))
             for k in ("pose", "start", "roi", "roi_range"):
@@ -241,6 +252,8 @@ class ReplayBuffer:
         eligible = ~self.data["is_student"] | domain
         if "stop_active" in self.data:
             eligible &= ~self.data["stop_active"]
+        if "vel_active" in self.data:
+            eligible &= ~self.data["vel_active"]
         if "ramp_active" in self.data and not self.aligned_ramp:
             eligible &= ~self.data["ramp_active"]
         eligible &= ((ages >= first) & (ages < size))[:, None]
@@ -289,6 +302,38 @@ class ReplayBuffer:
     def start_indices(self, B: int, hist: int):
         """Sample a one-step window, retaining at least the newest start even if hist exceeds capacity."""
         return self.window_indices(B, k=1, hist=min(max(1, hist), self.T))
+
+    def prepare_start_sampling(self, hist: int):
+        """Refresh both CDFs in storage order, excluding overwritten histories."""
+        size = self.size_t if self.size_t is not None else self.size
+        ages = (self._start_rows - self._row(0)) % self.T
+        first = (size == self.T) * (min(max(1, hist), self.T) - 1)
+        valid = ((ages >= first) & (ages < size))[:, None]
+        torch.cumsum((valid & (self.data["stage_id"] >= 3)).flatten(), 0,
+                     dtype=torch.int32, out=self._start_s34_cdf)
+        torch.cumsum((valid & self.data["is_transition"]).flatten(), 0,
+                     dtype=torch.int32, out=self._start_tr_cdf)
+
+    def stratified_start_indices(self, B: int, hist: int, *, stage34_frac: float = .15, trans_frac: float = .25):
+        n34, ntr = int(B * stage34_frac), int(B * trans_frac)
+        if min(n34, ntr) < 0 or n34 + ntr > B:
+            raise ValueError("invalid start quotas")
+        u_age, u_env = self.start_indices(B, hist)
+        oldest = self._row(0)
+
+        def draw(cdf, count, n, fb_age, fb_env):
+            if n == 0:
+                return fb_age[:0], fb_env[:0]
+            picks = (torch.rand(n, device=self.device) * count).int().clamp_max((count - 1).clamp_min(0))
+            flat = torch.searchsorted(cdf, picks, right=True).clamp_max(self.T * self.N - 1)
+            age, env = (flat // self.N - oldest) % self.T, flat % self.N
+            has = count > 0
+            return torch.where(has, age, fb_age), torch.where(has, env, fb_env)
+
+        tail = n34 + ntr
+        a34, e34 = draw(self._start_s34_cdf, self._start_s34_count, n34, u_age[:n34], u_env[:n34])
+        atr, etr = draw(self._start_tr_cdf, self._start_tr_count, ntr, u_age[n34:tail], u_env[n34:tail])
+        return torch.cat((a34, atr, u_age[tail:])), torch.cat((e34, etr, u_env[tail:]))
 
     def sample_starts(self, B: int, hist: int, with_depth=True):
         """Start points for imagination plus the indices of their observation history (oldest first)."""

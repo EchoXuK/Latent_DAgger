@@ -18,11 +18,11 @@ import torch
 from torch import nn
 
 from blinkmimic import networks
-from blinkmimic.tri_latent import TriLatentPolicy, student_depth
+from blinkmimic.tri_latent import TriLatentPolicy, policy_arch_options, student_depth
 from deploy.config import ROOT, MODEL, MOTORS, G1_JOINT_NAMES
 from blinkmimic.camera_spec import FOV_XY, MOUNT_POS, MOUNT_QUAT, SENSOR_NEAR, SENSOR_FAR
 
-CHECKPOINT = ROOT.parent / "logs/alternating_p2_deploy_v3_s1/ckpt_007985.pt"
+CHECKPOINT = ROOT.parent / "logs/v4_student_s1/ckpt_009450.pt"
 INPUTS = ["body_history", "depth_image", "command", "alpha_d"]
 
 
@@ -33,10 +33,14 @@ class StudentDeployONNXWrapper(nn.Module):
 
     def forward(self, body_history, depth_image, command, alpha_d):
         p = self.policy
-        depth = student_depth(p.encode_depth(depth_image), command, alpha_d)
+        z_d = p.encode_depth(depth_image)
+        depth = student_depth(z_d, command, alpha_d)
         z = p.encode_cmd(body_history, depth, command)
         body = p.student_actor_body(body_history, z)
-        return p.actor_from_student_latent(body, depth, z).clamp(-20., 20.), z
+        actions = p.actor_from_student_latent(body, depth, z).clamp(-20., 20.)
+        if getattr(p, "v4_depth_encoder", False):
+            return actions, z, p.predict_roi(z_d, probs=True)
+        return actions, z
 
 
 def training_contract():
@@ -90,9 +94,15 @@ def load(ckpt, best=False):
     entry = ck.get("best_deploy_policy") if best else None
     if best and not entry:
         raise ValueError("checkpoint contains no best_deploy_policy")
+    weights = entry["weights"] if entry else ck["pi"]
+    arch = policy_arch_options(weights)
+    saved = ck.get("args", {})
+    for key, enabled in arch.items():
+        if key in saved and bool(saved[key]) != enabled:
+            raise ValueError(f"checkpoint {key} contradicts its policy weights")
     p = TriLatentPolicy(hist=10, variant="direct_body_p2", with_commands=True,
-                        predict_rel_root=True, cmd_dim=10)
-    p.load_state_dict(entry["weights"] if entry else ck["pi"], strict=True)
+                        predict_rel_root=True, cmd_dim=10, **arch)
+    p.load_state_dict(weights, strict=True)
     iteration = (entry or ck).get("iteration", ck.get("it", ck.get("iter", -1)))
     return StudentDeployONNXWrapper(p.float()).eval(), int(iteration)
 
@@ -116,18 +126,24 @@ def verify(wrapper, path):
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-    errors, times = np.zeros(2), []
+    names = ["actions", "latent_z_b"] + (["roi"] if wrapper.policy.v4_depth_encoder else [])
+    if [output.name for output in session.get_outputs()] != names:
+        raise ValueError(f"expected ONNX outputs {names}")
+    errors, times = np.zeros(len(names)), []
     for sample in samples():
         ref = wrapper(*map(torch.from_numpy, sample))
         inputs = dict(zip(INPUTS, sample))
         start = time.perf_counter_ns()
         out = session.run(None, inputs)
         times.append((time.perf_counter_ns()-start)*1e-6)
-        if len(out) != 2 or any(x.dtype != np.float32 or not np.isfinite(x).all()
-                                for x in (*sample, *out, *(t.numpy() for t in ref))):
+        if len(out) != len(ref) or any(t.shape != x.shape for t, x in zip(ref, out)):
+            raise ValueError("ONNX output shape mismatch")
+        if any(x.dtype != np.float32 or not np.isfinite(x).all()
+               for x in (*sample, *out, *(t.numpy() for t in ref))):
             raise ValueError("non-finite or non-FP32 I/O")
         errors = np.maximum(errors, [np.max(np.abs(t.numpy()-x)) for t, x in zip(ref, out)])
-    print(f"64 samples max_abs_diff actions={errors[0]:.9g} latent_z_b={errors[1]:.9g} "
+    summary = " ".join(f"{name}={error:.9g}" for name, error in zip(names, errors))
+    print(f"64 samples max_abs_diff {summary} "
           f"CPU median={np.median(times):.4f}ms mean={np.mean(times):.4f}ms")
     if errors.max() >= 1e-5:
         raise AssertionError(errors)
@@ -141,9 +157,11 @@ def main():
     parser.add_argument("--use-best-deploy", action="store_true")
     args = parser.parse_args()
     wrapper, iteration = load(args.ckpt, args.use_best_deploy)
+    has_roi = bool(wrapper.policy.v4_depth_encoder)
+    output_names = ["actions", "latent_z_b"] + (["roi"] if has_roi else [])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(wrapper, tuple(map(torch.from_numpy, next(samples()))), str(args.out),
-                      input_names=INPUTS, output_names=["actions", "latent_z_b"],
+                      input_names=INPUTS, output_names=output_names,
                       opset_version=18, dynamo=False)
     model = onnx.load(args.out)
     meta = dict(joint_names=G1_JOINT_NAMES, **{k: v.tolist() for k, v in MOTORS.items()},
@@ -151,6 +169,8 @@ def main():
                 camera_mount_quat=MOUNT_QUAT, camera_fov_xy=FOV_XY, sensor_near=SENSOR_NEAR,
                 sensor_far=SENSOR_FAR, source_ckpt=str(args.ckpt), iteration=iteration,
                 tri_variant="direct_body_p2", predict_rel_root=True, depth_crop_pad=0,
+                v4_depth_encoder=has_roi, v4_actor_layernorm=bool(wrapper.policy.v4_actor_layernorm),
+                has_roi_head=has_roi,
                 depth_raw_hw=[27, 48], depth_out_hw=[18, 32], use_best_deploy=args.use_best_deploy)
     onnx.helper.set_model_props(model, {k: v if isinstance(v, str) else json.dumps(v)
                                         for k, v in meta.items()})

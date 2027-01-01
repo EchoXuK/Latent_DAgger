@@ -2,6 +2,7 @@
 
 import copy
 import ctypes as ct
+import math
 import os
 import threading
 import time
@@ -17,6 +18,7 @@ from .carry_task import CarryPhysicalStats, CarryStudentTask, UnifiedFiveTaskSta
 from .deploy_gate import paired_survival_scores
 from .env import TrackingSim, make_sim
 from .mdp import unflatten_state
+from .table_geom import pack_table_meta
 from .tri_latent import P2_VARIANT, TriLatentPolicy, command_alignment, init_depth_gate, step_depth_gate
 
 
@@ -45,6 +47,40 @@ def score_five_task_snapshot(unified_summary, *, hard_nonfinite=0, min_safety=.9
     return dict(safe=nonfinite == 0 and safety >= min_safety, safety=safety, nonfinite=nonfinite,
                 worst_margin=min(rates[k] - targets[k] for k in rates), mean_Y=sum(rates.values()) / len(rates),
                 per_task_Y=rates, targets=targets)
+
+
+def score_v4_deploy_snapshot(unified_summary, *, hard_nonfinite=0, min_safety=.92, max_table_pen=.05,
+                             idle_arm_err=None, max_idle_arm_err=.35, table_pen_rate: float | None = None):
+    """Rank V4 deployments by weighted task success and pooled penetration rate."""
+    if table_pen_rate is not None:
+        table_pen_rate = float(table_pen_rate)
+        if not math.isfinite(table_pen_rate) or table_pen_rate < 0:
+            raise ValueError("table_pen_rate must be finite and nonnegative")
+    groups = unified_summary.get("per_stage", unified_summary)
+    weights = {"01_approach_lift": .25, "02_carry_move": .20, "03_lower_place": .25,
+               "04_locomotion": .10, "empty05": .10, "loaded05": .10}
+    rates, total, unsafe, nonfinite, table_pen_total = {}, 0, 0, hard_nonfinite, 0
+    for key in FIVE_TASK_GROUPS:
+        row = groups.get(key) or {}
+        n, y = row.get("n"), row.get("Y")
+        if (not isinstance(n, (int, float)) or not math.isfinite(n) or n <= 0
+                or not isinstance(y, (int, float)) or not 0 <= y <= n):
+            return dict(safe=False, composite_score=None, safety=None, table_pen_rate=None,
+                        nonfinite=hard_nonfinite, per_task_Y={}, idle_arm_err=idle_arm_err, missing_group=key)
+        rates[key] = y / n
+        total += n
+        unsafe += row.get("unsafe", row.get("hard_failure", 0) + row.get("fail_streak_s2", 0))
+        nonfinite += row.get("nonfinite", 0)
+        if table_pen_rate is None:
+            table_pen_total += row.get("table_pen_failed", row.get("table_pen", 0))
+    if table_pen_rate is None:
+        table_pen_rate = table_pen_total / total
+    safety = 1. - unsafe / total
+    composite_score = sum(weights[k] * rates[k] for k in FIVE_TASK_GROUPS) - .50 * table_pen_rate
+    safe = (nonfinite == 0 and safety >= min_safety and table_pen_rate <= max_table_pen
+            and (idle_arm_err is None or idle_arm_err <= max_idle_arm_err))
+    return dict(safe=safe, composite_score=composite_score, safety=safety, table_pen_rate=table_pen_rate,
+                nonfinite=nonfinite, per_task_Y=rates, idle_arm_err=idle_arm_err)
 
 
 def stratified_gate_clips(stages, length_order, count):
@@ -147,12 +183,21 @@ class CarryGateProbe:
         self.worlds = self.ends = self.valid = self.tracking_failed = self.physical_failed = None
 
     def _snapshot(self, source, commands):
-        if commands not in self.models:
-            self.models[commands] = TriLatentPolicy(self.hist, source.variant, with_commands=bool(commands),
-                                                     predict_rel_root=bool(commands) and source.predict_rel_root,
-                                                     cmd_dim=getattr(source, "cmd_dim", 7) if commands else 7,
-                                                     ).to(self.device).eval().requires_grad_(False)
-        model = self.models[commands]
+        depth = getattr(source, "v4_depth_encoder", False)
+        layernorm = getattr(source, "v4_actor_layernorm", False)
+        model = self.models.get(commands)
+        if model is None or (model.v4_depth_encoder, model.v4_actor_layernorm) != (depth, layernorm):
+            if model is not None:
+                # Captured predictions reference the previous snapshot's parameter addresses.
+                self.graphs.clear()
+                if self.long_probe is not None:
+                    self.long_probe.graphs.clear()
+            model = self.models[commands] = TriLatentPolicy(
+                self.hist, source.variant, with_commands=bool(commands),
+                predict_rel_root=bool(commands) and source.predict_rel_root,
+                cmd_dim=getattr(source, "cmd_dim", 7) if commands else 7,
+                v4_depth_encoder=depth, v4_actor_layernorm=layernorm,
+            ).to(self.device).eval().requires_grad_(False)
         weights = source.state_dict()
         model.load_state_dict({name: weights[name] for name in model.state_dict()})
         return model
@@ -282,6 +327,9 @@ class CarryGateProbe:
         env, motion = self.env, self.motion
         state, previous, f = env.state(), env.a_prev, env.f
         scene = motion.scene(f)
+        table_args = {}
+        if getattr(world, "use_table_meta", False) and hasattr(motion, "table_meta"):
+            table_args["table_meta"] = pack_table_meta(motion.table_meta[motion.clip_id[f]])
         xi = normalize_xi(env.xi)
         route = getattr(self, "dynamics_actions", None)
         depth = policy.encode_depth(self.camera.eval_depth())
@@ -293,7 +341,7 @@ class CarryGateProbe:
             alpha = step_depth_gate(alpha, cmd)
             action = policy.command_encoded(history, depth, cmd, alpha).clamp(-20, 20)
             a_dyn, ap_dyn = route(action, previous, xi) if route is not None else (action, previous)
-            next_state, _ = world.step_carry(state, a_dyn, ap_dyn, xi, scene)
+            next_state, _ = world.step_carry(state, a_dyn, ap_dyn, xi, scene, **table_args)
             depth = world.step_depth(state, next_state, scene, depth)
             f = (f + 1).minimum(self.ends - 1)
             obs = self.mdp.obs(next_state, action, env.xi, f)
@@ -358,6 +406,8 @@ class CarryGateProbe:
         chunks = self.chunks if self.fast_clips is None else [(self.fast_clips, self.fast_steps)]
         groups = {key: defaultdict(int) for key in FIVE_TASK_GROUPS}
         stand_rows = []
+        measure_pen = getattr(self.mdp, "table_sampler", None) is not None and hasattr(self.motion, "table_meta")
+        pen_clips = total_clips = 0
         for clips, length in chunks:
             if steps is not None:
                 clips = clips[self.motion.clip_len[clips] - 1 <= steps]
@@ -367,20 +417,35 @@ class CarryGateProbe:
             self._reset(clips, deploy=True)
             stats = UnifiedFiveTaskStats(self.task, clips)
             n = len(clips)
+            total_clips += n
+            max_pen = None
+            if measure_pen:
+                stage = self.motion.clip_stage[clips]
+                check_mask = ((stage == 0) | (stage == 2)) & stats.present
+                if bool(check_mask.any()):
+                    max_pen = stats.scene.new_zeros(n)
             stats.begin(self.env.state(slice(0, n)))
             for _ in range(max(length, stats.stand_length)):
                 frame = self.env.f[:n].clone()
                 self._predict(policy, deploy=True, alignment=False)
                 self._simulate()
                 state = self.env.state(slice(0, n))
+                if max_pen is not None:
+                    # stats.table_meta is sliced to clips. add() clears active on the terminal tick.
+                    body_p, body_R = self.mdp.kin.forward(*state[:6], all_bodies=True)[:2]
+                    depth = self.mdp.table_sampler.penetration(body_p, body_R, stats.table_meta)
+                    max_pen = torch.maximum(max_pen, torch.where(check_mask & stats.active, depth, 0.))
                 stats.add(state, self.camera.contacts()[:n], self.commands[:n], frame,
                           action_finite=self.raw_action_finite[:n])
+            if max_pen is not None:
+                pen_clips += int((max_pen > .01).sum())
             result = stats.summary(self.env.failed_eval[:n])
             stand_rows.extend(result["stand_worlds"])
             for key, group in groups.items():
                 for metric, value in result["per_stage"].get(key, {}).items():
                     group[metric] += value
         return dict(gate_scorer_version=VERSION, stand_by_kind=summarize(stand_rows),
+                    table_pen_clips=pen_clips, table_pen_rate=pen_clips / max(total_clips, 1) if measure_pen else None,
                     per_stage={k: dict(v) for k, v in groups.items()})
 
     @torch.inference_mode()

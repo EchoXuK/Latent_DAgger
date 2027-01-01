@@ -83,11 +83,15 @@ def draw(q, n):
 
 
 class JointReplay:
-    def __init__(self, batch, k, proposal_mode="legacy", proposal_kappa=4., mode_score_mode="rsqrt"):
+    def __init__(self, batch, k, proposal_mode="legacy", proposal_kappa=4., mode_score_mode="rsqrt",
+                 stage34_floor: float = 0.0):
         if (proposal_mode not in ("legacy", "support") or mode_score_mode not in ("rsqrt", "inv_freq")
                 or not 1 <= proposal_kappa < float("inf")):
             raise ValueError("invalid JointReplay proposal")
         self.options = proposal_mode, proposal_kappa, mode_score_mode
+        if not 0. <= stage34_floor <= .30:
+            raise ValueError("stage34_floor must be finite and in [0, 0.30]")
+        self.stage34_floor = float(stage34_floor)
         if batch < 8 or batch % 8:
             raise ValueError("joint_importance needs a positive multiple of 8 for even mirror strata")
         self.batch, self.k = batch, k
@@ -101,7 +105,25 @@ class JointReplay:
         modes, changes, mixture = proposals(mode_counts(mode), events, *self.options)
         # Conditional on the unordered IID pool, the prefix is a uniform sample without replacement.
         # Keep it first: depth reconstruction and failure diagnostics use natural starts.
-        picks = torch.cat((torch.arange(b // 2, device=age.device), draw(modes, b // 4), draw(changes, b // 4)))
+        if self.stage34_floor == 0.:
+            picks = torch.cat((torch.arange(b // 2, device=age.device), draw(modes, b // 4), draw(changes, b // 4)))
+        else:
+            n_nat = b // 2
+            n_s34 = min(b // 2, 2 * int(round(b * self.stage34_floor / 2)))
+            rem = b - n_nat - n_s34
+            n_mode = (rem // 4) * 2
+            n_chg = rem - n_mode
+            if hasattr(motion, "clip_stage"):
+                frames = buffer.data["f"][buffer._row(age), env]
+                is_s34 = (motion.clip_stage[motion.clip_id[frames]] >= 3).float()
+            else:
+                is_s34 = torch.zeros(len(age), device=age.device, dtype=torch.float32)
+            s34_q = bounded_proposal_support(is_s34, self.options[1])
+            # Weight the mixture by actual draw counts after rounding each stratum to mirror pairs.
+            mixture = ((n_nat / b) / len(age) + (n_mode / b) * modes
+                       + (n_chg / b) * changes + (n_s34 / b) * s34_q)
+            picks = torch.cat((torch.arange(n_nat, device=age.device), draw(modes, n_mode),
+                               draw(changes, n_chg), draw(s34_q, n_s34)))
         weights = (len(age) * mixture[picks]).reciprocal()
         selected_age, selected_env = age[picks], env[picks]
         # Materialize only the selected images. These tensors also track the latest CUDA graph replay.

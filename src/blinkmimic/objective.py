@@ -56,9 +56,10 @@ def rollout_frames(start, last, horizon):
     f = start["f"]
     remaining = last - f
     frames = (f + t).minimum(last)
-    if "stop_active" in start:
-        stop = start["stop_active"]
-        budget = start["stop_remaining"].long()
-        remaining = torch.where(stop, budget, remaining)
-        frames = torch.where(stop & (budget - t > 0), frames.minimum(last - 1), frames)
+    for prefix in ("stop", "vel"):
+        if prefix + "_active" in start:
+            active = start[prefix + "_active"]
+            budget = start[prefix + "_remaining"].long()
+            remaining = torch.where(active, budget, remaining)
+            frames = torch.where(active & (budget - t > 0), frames.minimum(last - 1), frames)
     return frames, (frames[:-1] + 1).minimum(last), remaining

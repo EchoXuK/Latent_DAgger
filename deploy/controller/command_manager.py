@@ -21,6 +21,7 @@ class CommandManager:
         self.config = config
         self.planner_cfg = dict(planner_cfg or {})
         self.approach_range_m = float(self.planner_cfg.get("approach_range_m", .85))
+        self.approach_stop_range_m = float(self.planner_cfg.get("approach_stop_range_m", 0.38))
         self.place_range_m = float(self.planner_cfg.get("place_range_m", .90))
         self.lift_ticks = int(self.planner_cfg.get("lift_ticks", 60))
         self.release_ticks = int(self.planner_cfg.get("release_ticks", 4))
@@ -106,6 +107,9 @@ class CommandManager:
             self.held = True
         if self.auto and self.mode == APPROACH_LIFT:
             if not self.lifting:
+                if (self.approach_stop_range_m > 0 and self.roi_range[0] is not None
+                        and self.roi_range[0] <= self.approach_stop_range_m and self.request[0] > 0.):
+                    self.request[0] = 0.
                 box_near = self.roi_range[0] is None or self.roi_range[0] <= self.approach_range_m
                 if not self.crouching and box_near:
                     self.crouching = True

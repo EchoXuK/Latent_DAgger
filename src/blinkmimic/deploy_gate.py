@@ -15,6 +15,7 @@ from types import MappingProxyType, SimpleNamespace
 import torch
 
 from .mdp import unflatten_state
+from .table_geom import WM_TABLE_FEATURE_DIM, pack_table_meta
 from .networks import WorldModel, route_dynamics_actions
 
 
@@ -81,6 +82,10 @@ def _template_version(template):
 wm_arch_version = _template_version
 
 
+def _expected_first_width(template):
+    return 376 + (WM_TABLE_FEATURE_DIM if "table_in_norm.mean" in template else 0)
+
+
 def _check_weights(weights, template, wm_arch_version=1):
     if type(wm_arch_version) is not int or wm_arch_version != _template_version(template):
         raise ValueError("deploy WM architecture version mismatch")
@@ -90,8 +95,9 @@ def _check_weights(weights, template, wm_arch_version=1):
         if (not torch.is_tensor(value) or value.shape != template[key].shape or value.dtype != template[key].dtype
                 or not torch.isfinite(value).all()):
             raise ValueError(f"invalid deploy WM tensor {key}")
-    if weights["in_norm.mean"].numel() != 351 or weights["net.0.weight"].shape[1] != 376:
-        raise ValueError("deploy WM requires input 351 and first layer width 376")
+    width = _expected_first_width(template)
+    if weights["in_norm.mean"].numel() != 351 or weights["net.0.weight"].shape[1] != width:
+        raise ValueError(f"deploy WM requires input 351 and first layer width {width}")
 
 
 def _cpu_snapshot(state):
@@ -141,7 +147,7 @@ def resolve_teacher_wm_ref(args, student, robot, layout, wm, err_floor, *, fresh
 
     if student is not None:
         check_checkpoint(student)
-    expected = dict(deploy_gate_version=1, wm_in_dim=351, wm_first_width=376, xi_slices=slices)
+    expected = dict(deploy_gate_version=1, wm_in_dim=351, wm_first_width=_expected_first_width(template), xi_slices=slices)
     embedded = student is not None and "teacher_wm_ref" in student
     if embedded:
         if migrate is not None:
@@ -299,6 +305,9 @@ def _paired_rollout(world, cohort, valid8, valid32, mode):
     state = unflatten_state(cohort["s"][valid8], object_state=True)
     scene, xi, lag = (cohort[k][valid8] for k in ("scene", "xi_n", "lag"))
     a, ap = (cohort[k][:32, valid8] for k in ("a", "a_prev"))
+    table_args = {}
+    if getattr(world, "use_table_meta", False) and "table_meta" in cohort:
+        table_args["table_meta"] = cohort["table_meta"][valid8]
     wrist, errors = [], {}
     for tick in range(32):
         if tick == 8:
@@ -308,9 +317,11 @@ def _paired_rollout(world, cohort, valid8, valid32, mode):
             state = tuple(t[keep] for t in state)
             scene, xi, lag = scene[keep], xi[keep], lag[keep]
             a, ap = a[:, keep], ap[:, keep]
+            if table_args:
+                table_args["table_meta"] = table_args["table_meta"][keep]
         action, previous = _routed_actions(a[tick], ap[tick], lag, mode)
         if tick < 8:
-            state, logits = world.step_carry(state, action, previous, xi, scene)
+            state, logits = world.step_carry(state, action, previous, xi, scene, **table_args)
             if getattr(world, "joint_wrist_contact", False):
                 contacts, joint = world.contact_probabilities(logits)
                 # Sum over the four foot modes before measuring establish/release.
@@ -319,7 +330,7 @@ def _paired_rollout(world, cohort, valid8, valid32, mode):
             else:
                 wrist.append(logits[..., 2:].sigmoid())
         else:
-            state = world.step(state, action, previous, xi, scene)
+            state = world.step(state, action, previous, xi, scene, **table_args)
         if tick + 1 in (8, 32):
             target = cohort["s1"][tick, valid8 if tick == 7 else valid32]
             errors[tick + 1] = world.state_error(state, unflatten_state(target, object_state=True)).cpu()
@@ -507,6 +518,9 @@ def _imagined_deploy_survival(env, policy, wm, task, physical, history, depth, m
 
     motion, f, previous, state = env.motion, env.f, env.a_prev, env.state()
     scene, xi = physical.scenes, env.layout.normalize(env.xi)
+    table_args = {}
+    if getattr(wm, "use_table_meta", False) and hasattr(motion, "table_meta"):
+        table_args["table_meta"] = pack_table_meta(motion.table_meta[motion.clip_id[f]])
     lag = env.layout.get(env.xi, "action_lag").squeeze(-1)
     alive = torch.ones_like(f, dtype=torch.float32)
     latent = policy.encode_depth(depth)
@@ -516,7 +530,7 @@ def _imagined_deploy_survival(env, policy, wm, task, physical, history, depth, m
         alpha = step_depth_gate(alpha, cmd)
         action = policy.command_encoded(history, latent, cmd, alpha).clamp(-20, 20)
         a, ap = _routed_actions(action, previous, lag, mode)
-        nxt = wm.step(state, a, ap, xi, scene)
+        nxt = wm.step(state, a, ap, xi, scene, **table_args)
         latent = wm.step_depth(state, nxt, scene, latent)
         alive *= 1 - task.failure(nxt, scene, cmd[:, 3:7].argmax(-1), physical.recovery, soft=True)
         f = (f + 1).minimum(physical.ends - 1)
@@ -655,6 +669,8 @@ def evaluate_deploy_snapshot(args, gate, probe, teacher, student, command_scale,
             mode = args.wm_lag_mode
 
             def paired(data, name):
+                if getattr(wm, "use_table_meta", False) and hasattr(probe.motion, "table_meta"):
+                    data["table_meta"] = pack_table_meta(probe.motion.table_meta[data["clip"]])
                 return evaluate_wm_paired_cohort(wm, frozen, data, ref["inc_std"], ref["box_inc_std"],
                                                  ref["err_floor"], source_name=name,
                                                  teacher_lag_mode=ref.get("wm_input_semantics", "legacy"))
@@ -666,9 +682,11 @@ def evaluate_deploy_snapshot(args, gate, probe, teacher, student, command_scale,
             clean_world = wm
             if mode == "layer2_structural" and getattr(probe, "dynamics_actions", None) is None:
                 # The clean simulator has zero actuation lag on every row.
-                def immediate_step(state, action, previous, xi, scene):
-                    return wm.step_carry(state, action, action, xi, scene)
-                clean_world = SimpleNamespace(step_carry=immediate_step, step_depth=wm.step_depth)
+                def immediate_step(state, action, previous, xi, scene, table_meta=None):
+                    table_args = {} if table_meta is None else dict(table_meta=table_meta)
+                    return wm.step_carry(state, action, action, xi, scene, **table_args)
+                clean_world = SimpleNamespace(step_carry=immediate_step, step_depth=wm.step_depth,
+                                              use_table_meta=getattr(wm, "use_table_meta", False))
             metrics["clean"] = probe.run(policy, "student", steps=50, world=clean_world, horizon=32,
                                          normalize_xi=layout.normalize)
             _seed_probe(seed, probe.device)

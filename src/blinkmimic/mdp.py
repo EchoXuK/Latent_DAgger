@@ -16,6 +16,7 @@ from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, safe_yaw_mat, so3_exp, yaw_mat
 from .sensing import SensingCfg, obs_noise
+from .table_geom import place_geometry, scene_tables
 from .teacher_route_a import bounded_hinge
 
 
@@ -78,6 +79,12 @@ class RewardCfg:
     max_sole_clearance: float = 0.180
     w_high_kick: float = 0.35
     local_ref_reward: bool = False
+    v4_table_clearance: bool = False
+    table_pen_clearance_m: float = .005
+    table_pen_ref_cap_m: float = .003
+    v4_all_stage_gait: bool = False
+    carry_gait_phase_scale: float = .5
+    place_table_clearance_m: float | None = None
 
     def foot_weight(self, present):
         return self.w_foot_pos * ~present if self.sugar_gait else self.w_foot_pos
@@ -108,9 +115,13 @@ def gait_terms(cfg, sole_z, velocity_xy, foot_contacts, ref_contact, stage, weig
         upper = (ref_sole_z + .030).clamp_min(upper)
     high = bounded_hinge((sole_z - upper) / .050)
     clear = torch.where(active, -cfg.w_clear * (low_mask * low).mean(-1), 0.)
-    clear = clear + torch.where(locomotion, -cfg.w_high_kick * (swing * high).mean(-1), 0.)
+    high_mask = active if cfg.v4_all_stage_gait else locomotion
+    clear = clear + torch.where(high_mask, -cfg.w_high_kick * (swing * high).mean(-1), 0.)
     # Keep phase supervision differentiable, including through the Joint16 marginals.
     phase = -weight * (foot_contacts - ref_contact).square().mean(-1)
+    if cfg.v4_all_stage_gait:
+        phase_scale = torch.where(locomotion, 1., torch.where(active, cfg.carry_gait_phase_scale, 0.))
+        return slip, clear, phase * phase_scale
     return slip, clear, torch.where(locomotion, phase, 0.)
 
 
@@ -177,6 +188,8 @@ class MDP:
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
         self.obs_noise = obs_noise(sensing, J).to(dev)
         self.obs_scale = obs_scale(J).to(dev)
+        tracked = [kin.body_names[index] for index in kin.tracked_idx]
+        self.torso_idx = tracked.index("torso_link") if "torso_link" in tracked else 0
         if motion.object_state:
             # Real carry libraries bind these to their FK order. Export stubs need neither model.
             self.self_col_model = getattr(motion, "self_col_model", None)
@@ -185,7 +198,6 @@ class MDP:
             self.critic_extra += BOX_FEATURE_DIM
             self.obs_noise = torch.cat((self.obs_noise, self.obs_noise.new_zeros(BOX_FEATURE_DIM)))
             self.obs_scale = torch.cat((self.obs_scale, self.obs_scale.new_ones(BOX_FEATURE_DIM)))
-            tracked = [kin.body_names[index] for index in kin.tracked_idx]
             self.term_bodies = torch.tensor([tracked.index(name) for name in CARRY_TERMINATION_BODIES], device=dev)
             # Offline evaluators can switch termination per checkpoint with fixed reward weights.
             self.sugar_termination = cfg.sugar_gait
@@ -383,7 +395,8 @@ class MDP:
                 "joint_limit": r_lim,
             }
             if kinematic_terms:
-                detail.update(body_style=body_style * CONTROL_DT, body_p=bp, body_v=bv)
+                detail.update(body_style=body_style * CONTROL_DT, body_p=bp, body_v=bv,
+                              torso_R=bR[..., self.torso_idx, :, :], q=q)
                 if c.local_ref_reward:
                     # Body style and foot positions already use pelvis XY and relative yaw.
                     local_dR = safe_yaw_mat(mm3(R, rR.transpose(-1, -2)))
@@ -451,9 +464,18 @@ class MDP:
                     hard = soft = torch.zeros_like(r)
                 if c.table_pen_weight > 0:
                     meta = m.table_meta[m.clip_id[f]]
-                    depth = self.table_sampler.penetration(pos, rot, meta)
-                    excess = (depth - m.ref_table_pen[f].clamp_min(.010)).relu()
-                    table = torch.where(present & meta.active.any(-1), (excess / .05).clamp_max(2.).square(), 0.)
+                    if c.v4_table_clearance:
+                        depth = self.table_sampler.signed_penetration(pos, rot, meta)
+                        clearance = c.table_pen_clearance_m
+                        if c.place_table_clearance_m is not None:
+                            is_place = m.clip_stage[m.clip_id[f]] == 2
+                            clearance = torch.where(is_place, float(c.place_table_clearance_m), float(clearance))
+                        excess = (depth + clearance - m.ref_table_pen[f].clamp_max(c.table_pen_ref_cap_m)).relu()
+                        table = torch.where(present & meta.active.any(-1), (excess / .03).clamp_max(2.5).square(), 0.)
+                    else:
+                        depth = self.table_sampler.penetration(pos, rot, meta)
+                        excess = (depth - m.ref_table_pen[f].clamp_min(.010)).relu()
+                        table = torch.where(present & meta.active.any(-1), (excess / .05).clamp_max(2.).square(), 0.)
                 else:
                     table = torch.zeros_like(r)
                 r = r - (c.self_col_weight_h * hard + c.self_col_weight_r * soft + c.table_pen_weight * table) * CONTROL_DT
@@ -505,6 +527,47 @@ class MDP:
             present = self.motion.scene(f)[..., 0].bool()
             alive = alive * root_alive * body_alive * torch.where(present, box_pos_alive * box_ori_alive, 1.0)
         return 1 - alive
+
+    @property
+    def student_critic_dim(self) -> int:
+        geometry = BOX_FEATURE_DIM + 8 if self.motion.object_state else 0
+        return inv_dim(self.num_j) + self.xi_dim + geometry + 4 + 3 + 5
+
+    def student_critic_features(self, S, f, xi, contacts, *, stop_active=None, vel_active=None,
+                                ramp_active=None) -> torch.Tensor:
+        """Local state and current context only. Commands are normalized separately by Critic."""
+        m = self.motion
+        parts = [invariant_features(S), xi]
+        if m.object_state:
+            scene = m.scene(f)
+            present = scene[..., 0].bool()
+            parts.append(box_features(S, scene))  # masks all 24 payload channels when absent
+            meta = m.table_meta[m.clip_id[f]] if hasattr(m, "table_meta") else scene_tables(scene)
+            _, place_half_xy, place_top, place_floor = place_geometry(S[6], scene, meta)
+            use_pickup = meta.active[..., 0] & ~meta.active[..., 1]
+            center = torch.where(use_pickup[..., None], meta.center[..., 0, :], meta.center[..., 1, :])
+            half_xy = torch.where(use_pickup[..., None], meta.slab_half[..., 0, :2], place_half_xy)
+            top = torch.where(use_pickup, meta.top[..., 0], place_top)
+            floor = torch.where(use_pickup, torch.zeros_like(place_floor), place_floor)
+            # place_geometry returns table-axis deltas. Start in world axes for the robot heading.
+            delta = S[6] - center
+            local = mv3(safe_yaw_mat(S[1]).transpose(-1, -2), delta)
+            bottom = S[6][..., 2] - (S[7][..., 2, :].abs() * scene[..., 1:4]).sum(-1)
+            support = torch.where(floor, 0., top)
+            table = torch.stack((meta.active.any(-1).to(top.dtype), floor.to(top.dtype),
+                                 local[..., 0], local[..., 1], half_xy[..., 0], half_xy[..., 1],
+                                 top, bottom - support), -1)
+            parts.append(torch.where(present[..., None], table, 0.))
+        zero = xi.new_zeros(xi.shape[:-1])
+        flags = torch.stack([zero if x is None else x.to(xi.dtype)
+                             for x in (stop_active, vel_active, ramp_active)], -1)
+        if hasattr(m, "clip_stage"):
+            # Fixed classes avoid the scalar range checks in eager one_hot.
+            index = m.clip_stage[m.clip_id[f]].long().clamp(0, 4)
+            stage = (index[..., None] == torch.arange(5, device=index.device)).to(xi.dtype)
+        else:
+            stage = xi.new_zeros((*xi.shape[:-1], 5))
+        return torch.cat((*parts, contacts.to(xi.dtype), flags, stage), -1)
 
     def critic_features(self, S, f, xi) -> torch.Tensor:
         """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""

@@ -10,6 +10,8 @@ import mujoco as mj
 import numpy as np
 
 
+WM_TABLE_PACKED_DIM = 16
+WM_TABLE_FEATURE_DIM = 20
 SLAB_HZ = .015
 RECORDED_HZ = .01
 # Augmented library: highest low pickup/place is .0943, next support is .1149.
@@ -112,6 +114,48 @@ def scene_tables(scene):
     return TableSpec(active, center, torch.zeros_like(top), half,
                      torch.cat((center[..., :2], h), -1),
                      torch.cat((torch.full_like(center[..., :2], .055), h), -1), active & (top > .05))
+
+
+def pack_table_meta(meta: TableSpec) -> torch.Tensor:
+    """Store two world-space supports per clip for reuse across a rollout."""
+    import torch
+    dtype = meta.center.dtype
+    return torch.stack((meta.active.to(dtype), meta.center[..., 0], meta.center[..., 1], meta.top,
+                        meta.slab_half[..., 0], meta.slab_half[..., 1], meta.yaw,
+                        meta.pedestal_active.to(dtype)), -1).flatten(-2)
+
+
+def mirror_packed_table_meta(packed: torch.Tensor) -> torch.Tensor:
+    import torch
+    active, x, y, top, hx, hy, yaw, ped = packed.unflatten(-1, (2, 8)).unbind(-1)
+    return torch.stack((active, x, -y, top, hx, hy, -yaw, ped), -1).flatten(-2)
+
+
+def table_meta_features(S, scene, table_meta=None) -> torch.Tensor:
+    """Heading-relative slab geometry and signed box clearance for each visible support."""
+    import torch
+    from .rotations import mv3, yaw_mat
+
+    if table_meta is None:
+        table_meta = scene_tables(scene)
+    if isinstance(table_meta, TableSpec):
+        table_meta = pack_table_meta(table_meta)
+    packed = table_meta.expand(*scene.shape[:-1], WM_TABLE_PACKED_DIM)
+    active, cx, cy, top_z, hx, hy, yaw, ped = packed.unflatten(-1, (2, 8)).unbind(-1)
+    slot_active = scene[..., :1].bool() & (active > .5)
+    H = yaw_mat(S[1])
+    top_world = torch.stack((cx, cy, top_z), -1)
+    local_top = mv3(H.transpose(-1, -2).unsqueeze(-3), top_world - S[0].unsqueeze(-2))
+    # A rectangular slab is unchanged by a half turn. Encode twice the relative angle.
+    c_r, s_r = H[..., 0, 0].unsqueeze(-1), H[..., 1, 0].unsqueeze(-1)
+    c_t, s_t = yaw.cos(), yaw.sin()
+    c_rel, s_rel = c_t * c_r + s_t * s_r, s_t * c_r - c_t * s_r
+    cos2, sin2 = c_rel * c_rel - s_rel * s_rel, 2. * s_rel * c_rel
+    box_bottom = S[6][..., 2] - (S[7][..., 2, :].abs() * scene[..., 1:4]).sum(-1)
+    gap_z = (box_bottom.unsqueeze(-1) - top_z).clamp(-1., 2.)
+    cont = torch.cat((local_top, torch.stack((hx, hy, cos2, sin2, ped, gap_z), -1)), -1)
+    mask = slot_active.unsqueeze(-1)
+    return torch.cat((mask.to(cont.dtype), torch.where(mask, cont, 0.)), -1).flatten(-2)
 
 
 def place_geometry(box, scene, meta):
@@ -281,6 +325,7 @@ def _init_table_witness_op():
         ped_center: wp.array2d[wp.vec3],
         ped_half: wp.array2d[wp.vec3],
         yaw: wp.array2d[float],
+        initial_pen: float,
         win_pt_out: wp.array[int],
         win_box_out: wp.array[int],
     ):
@@ -306,7 +351,7 @@ def _init_table_witness_op():
         ph0 = ped_half[row, 0]
         ph1 = ped_half[row, 1]
 
-        best_pen = float(0.0)
+        best_pen = initial_pen
         best_pt = int(0)
         best_box = int(0)
         for m in range(n_pts):
@@ -345,7 +390,7 @@ def _init_table_witness_op():
         mutates_args=(),
         schema="(Tensor bp, Tensor bR, Tensor body, Tensor local_pts, Tensor rad, Tensor active, "
                "Tensor center, Tensor slab_half, Tensor ped_active, Tensor ped_center, "
-               "Tensor ped_half, Tensor yaw) -> (Tensor, Tensor)",
+               "Tensor ped_half, Tensor yaw, bool signed) -> (Tensor, Tensor)",
     )
     def _table_sampler_witness(
         bp: torch.Tensor,
@@ -360,6 +405,7 @@ def _init_table_witness_op():
         ped_center: torch.Tensor,
         ped_half: torch.Tensor,
         yaw: torch.Tensor,
+        signed: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         N = bp.shape[0]
         if bp.is_cuda:
@@ -382,6 +428,7 @@ def _init_table_witness_op():
                     wp.from_torch(ped_center.detach().contiguous().float(), dtype=wp.vec3, requires_grad=False),
                     wp.from_torch(ped_half.detach().contiguous().float(), dtype=wp.vec3, requires_grad=False),
                     wp.from_torch(yaw.detach().contiguous().float(), requires_grad=False),
+                    -float("inf") if signed else 0.,
                     wp.from_torch(win_pt),
                     wp.from_torch(win_box),
                 ],
@@ -416,7 +463,10 @@ def _init_table_witness_op():
                 q = loc.abs() - hlf.unsqueeze(-2)
                 out_sq = q.clamp_min(0.).square().sum(-1)
                 sdf = torch.where(out_sq > 0, (out_sq + 1e-12).sqrt(), out_sq) + q.amax(-1).clamp_max(0.)
-                pen = torch.where(act.unsqueeze(-1), (rad - sdf).relu(), torch.zeros_like(sdf))
+                if signed:
+                    pen = torch.where(act.unsqueeze(-1), rad - sdf, -torch.inf)
+                else:
+                    pen = torch.where(act.unsqueeze(-1), (rad - sdf).relu(), torch.zeros_like(sdf))
                 pens.append(pen)
             # Shape (M_rows, 4, M): box order matches Warp kernel (0=t0_slab, 1=t1_slab, 2=t0_ped, 3=t1_ped).
             all_pen = torch.cat(pens, dim=-2)
@@ -431,7 +481,7 @@ def _init_table_witness_op():
 
     @_table_sampler_witness.register_fake
     def _table_sampler_witness_fake(bp, bR, body, local_pts, rad, active, center, slab_half,
-                                    ped_active, ped_center, ped_half, yaw):
+                                    ped_active, ped_center, ped_half, yaw, signed):
         N = bp.shape[0]
         return bp.new_empty((N,), dtype=torch.int32), bp.new_empty((N,), dtype=torch.int32)
 
@@ -439,7 +489,7 @@ def _init_table_witness_op():
         pass
 
     def _no_grad_table_backward(ctx, g0, g1):
-        return (None,) * 12
+        return (None,) * 13
 
     _table_sampler_witness.register_autograd(_no_grad_table_backward, setup_context=_no_grad_table_setup)
     return _table_sampler_witness
@@ -490,6 +540,13 @@ class RobotTableSampler:
         _get_table_witness_op()
 
     def penetration(self, bp, bR, table_meta):
+        return self._penetration(bp, bR, table_meta, signed=False)
+
+    def signed_penetration(self, body_p, body_R, meta):
+        """Positive overlap or negative gap to the nearest active table part."""
+        return self._penetration(body_p, body_R, meta, signed=True)
+
+    def _penetration(self, bp, bR, table_meta, *, signed):
         import torch
         from .rotations import mv3
         lead = bp.shape[:-2]
@@ -506,7 +563,7 @@ class RobotTableSampler:
 
         win_pt, win_box = _get_table_witness_op()(
             flat_p, flat_R, self.body_i32, self.local_pts, self.rad,
-            active, center, slab_half, ped_active, ped_center, ped_half, yaw,
+            active, center, slab_half, ped_active, ped_center, ped_half, yaw, signed,
         )
         win_pt_l = win_pt.long()
         win_box_l = win_box.long()
@@ -533,5 +590,7 @@ class RobotTableSampler:
         q = local.abs() - b_hlf
         out_sq = q.clamp_min(0.).square().sum(-1)
         sdf = torch.where(out_sq > 0, (out_sq + 1e-12).sqrt(), out_sq) + q.amax(-1).clamp_max(0.)
+        if signed:
+            return torch.where(b_act, r_w - sdf, -torch.inf).reshape(lead)
         pen = torch.where(b_act, (r_w - sdf).relu(), torch.zeros_like(sdf))
         return pen.reshape(lead)

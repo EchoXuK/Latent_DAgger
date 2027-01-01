@@ -13,7 +13,7 @@ from .dr import DeploySensorBuffer, XiLayout
 from .env import TrackingSim, make_sim
 from .kinematics import Kinematics
 from .mdp import MDP
-from .tri_latent import TriLatentPolicy, init_depth_gate, step_depth_gate
+from .tri_latent import TriLatentPolicy, init_depth_gate, policy_arch_options, step_depth_gate
 
 
 def add_probe_arguments(parser):
@@ -64,15 +64,20 @@ class Deployment:
         dev = args.device
         ck = torch.load(args.ckpt, map_location="cpu", mmap=True, weights_only=False)
         cfg = ck["args"]
+        arch = dict(v4_depth_encoder=bool(cfg.get("v4_depth_encoder", False)),
+                    v4_actor_layernorm=bool(cfg.get("v4_actor_layernorm", False)))
+        for key, enabled in policy_arch_options(ck["pi"]).items():
+            if arch[key] != enabled:
+                raise ValueError(f"checkpoint {key} contradicts its policy weights")
         self.is_teacher = cfg.get("student_mode", "off") == "off" and cfg.get("policy_mode") == "tri_latent"
         if self.is_teacher:
             self.goal_frames = cfg["goal_frames"]
-            self.policy = TriLatentPolicy(cfg["hist"], cfg["tri_variant"], with_commands=False)
+            self.policy = TriLatentPolicy(cfg["hist"], cfg["tri_variant"], with_commands=False, **arch)
         else:
             if cfg.get("cmd_dim") != 10 or cfg.get("student_mode") not in ("shadow", "alternating"):
                 raise ValueError("expected a 10D student or standalone teacher checkpoint")
             self.policy = TriLatentPolicy(cfg["hist"], cfg["tri_variant"], with_commands=True,
-                                          predict_rel_root=cfg.get("predict_rel_root", False), cmd_dim=10)
+                                          predict_rel_root=cfg.get("predict_rel_root", False), cmd_dim=10, **arch)
         self.policy.load_state_dict(ck["pi"])
         self.policy.to(dev).eval()
         robot = task_robot("g1", "box_carry", dr_profile="deploy_v1")
